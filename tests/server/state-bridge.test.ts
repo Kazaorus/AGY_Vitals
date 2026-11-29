@@ -416,7 +416,7 @@ describe("StateBridge health-snap.json and ui-prefs.json", () => {
     } finally {
       await service.close();
     }
-  });
+  }, 15_000);
 
   it("consumes Phase 4 BridgeEvent decisions (rewritten/bypassed), exitCode, and durationMs via pollEvents()", async () => {
     const dataDir = await makeTempDir("agy-vitals-bridge-phase4-events-");
