@@ -16,4 +16,5 @@ release/
 .DS_Store
 Thumbs.db
 *.log
+!tests/fixtures/telemetry/task-log-ansi-sample.log
 npm-debug.log*

@@ -1,0 +1,11 @@
+[36mStarting build pipeline for agy-vitals[0m
+[1;34mStep 1/3:[0m Analyze task output
+[2mInspecting source files[0m
+C:\Users\alice\AppData\Local\Temp\task-3.log
+[33m[WARN] Retry scheduled[0m
+[31m[ERROR] Build failed: missing dependency[0m
+[90m[DEBUG] Starting recovery[0m
+]0;Task terminal title[2JLink
+[33mProgress: 10%Progress: 50%Progress: 100%[0m
+[35mPreparing[36m package[0m
+Done

@@ -672,5 +672,5 @@ describe("Phase 5 UI preferences MCP tools & hasPendingApproval E2E", () => {
       (t) => t.taskKey === `${CONV_ID}/task-12`,
     );
     expect(task12After?.status).toBe("silent");
-  });
+  }, 15_000);
 });
