@@ -167,7 +167,7 @@ flowchart TD
 
 ### 方式一：从 GitHub Release 直接安装（零 `node_modules`）
 
-1. 前往 [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases) 下载 `agy-vitals-v1.0.0.zip`。
+1. 前往 [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases) 下载最新版 `agy-vitals-v*.zip`（例如 `agy-vitals-v1.0.1.zip`）。
 2. 解压至插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\agy-vitals\`
    - **macOS / Linux**：`~/.gemini/config/plugins/agy-vitals/`

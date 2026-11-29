@@ -471,11 +471,12 @@ export function fuseTelemetryState(input: FuseTelemetryInput): TelemetrySnapshot
 
     const fusedTasks: TelemetryTask[] = fsSession.tasks.map((task) => {
       const correlation = hookCorrelations.get(task.taskKey);
+      const taskUndeliveredCount = task.undeliveredCount ?? fsSession.undeliveredCount;
       let discrepancy = detectTaskDiscrepancy(
         lsRunState,
         task,
         sessionHasActiveTasks,
-        fsSession.undeliveredCount,
+        taskUndeliveredCount,
       );
 
       if (discrepancy && correlation?.postToolError) {
@@ -516,7 +517,7 @@ export function fuseTelemetryState(input: FuseTelemetryInput): TelemetrySnapshot
         ...(logFileUri !== undefined ? { logFileUri } : {}),
         ...(sessionTitle !== undefined ? { sessionTitle } : {}),
         ...(parentConversationId !== undefined ? { parentConversationId } : {}),
-        undeliveredCount: fsSession.undeliveredCount,
+        undeliveredCount: taskUndeliveredCount,
         dualSource,
         ...(correlation?.toolCallId !== undefined
           ? { hookToolCallId: correlation.toolCallId }

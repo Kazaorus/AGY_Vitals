@@ -4,6 +4,13 @@ All notable changes to **AGY Vitals** (`agy-vitals`) are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-11-29
+
+### Fixed
+
+- **Per-Task Undelivered Message Attribution**: `readUndeliveredMessages()` now resolves each `.system_generated/messages/undelivered/<id>` marker against its sibling `messages/<id>.json` `sender` field so subagent replies and unrelated messages remain visible in the session header (`N undelivered`) without falsely flagging older completed/failed shell tasks as `Wakeup Needed (undelivered_messages)`.
+- **CI Test Fixture & Timeout Stability**: Restored `tests/fixtures/telemetry/task-log-ansi-sample.log` via `.gitignore` negation and increased Windows telemetry integration test timeouts to `15s`.
+
 ## [1.0.0] - 2026-11-29
 
 ### Added

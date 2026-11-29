@@ -733,4 +733,97 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(canceledTask?.finishedAt).toBe("2026-11-29T04:06:51Z");
     expect(canceledTask?.isApprovalPending).toBe(false);
   });
+
+  it("attributes messages/undelivered/<id> strictly by sender so subagent replies never flag unrelated old tasks as Wakeup Needed", async () => {
+    const brainRoot = await makeTempDir("agy-undelivered-sender-");
+    const convDir = path.join(brainRoot, CONV_ID);
+    const sysGen = path.join(convDir, ".system_generated");
+    const messagesDir = path.join(sysGen, "messages");
+    const undeliveredDir = path.join(messagesDir, "undelivered");
+    await fs.mkdir(undeliveredDir, { recursive: true });
+
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-29T13:57:00Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-3\nTask Description: Old failed task`,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-11-29T13:57:04Z",
+        content: `[Message] sender=${CONV_ID}/task-3 content=Task id "${CONV_ID}/task-3" finished with result:\nCommand exited with code 1.`,
+      }),
+      JSON.stringify({
+        step_index: 27,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-29T14:12:00Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-27\nTask Description: Recent done task`,
+      }),
+      JSON.stringify({
+        step_index: 28,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-11-29T14:12:27Z",
+        content: `[Message] sender=${CONV_ID}/task-27 content=Task id "${CONV_ID}/task-27" finished with result:\nCommand exited with code 0.`,
+      }),
+    ]);
+
+    // Case 1: Subagent reply sits in messages/undelivered/<id> with sibling <id>.json having subagent UUID sender
+    const subagentMsgId = "1498009e-38c9-4515-a47a-b37a3ecc9ec3";
+    await fs.writeFile(path.join(undeliveredDir, subagentMsgId), "", "utf8");
+    await fs.writeFile(
+      path.join(messagesDir, `${subagentMsgId}.json`),
+      JSON.stringify({
+        id: subagentMsgId,
+        recipient: CONV_ID,
+        sender: "4f6f2d0a-70d5-44ce-8e22-9ef5fcb0df2a",
+        content: "Subagent finished approval command",
+      }),
+      "utf8",
+    );
+
+    const snap1 = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir: convDir,
+      brainRoot,
+      state,
+    });
+    expect(snap1.undeliveredCount).toBe(1);
+    expect(snap1.tasks.find((t) => t.taskStepIndex === 3)?.undeliveredCount).toBe(0);
+    expect(snap1.tasks.find((t) => t.taskStepIndex === 27)?.undeliveredCount).toBe(0);
+
+    // Case 2: Task-27 itself has an undelivered completion message -> only task-27 gets undeliveredCount=1
+    const task27MsgId = "d4a43651-5dd2-4a22-a11e-a5a0e5734ef0";
+    await fs.writeFile(path.join(undeliveredDir, task27MsgId), "", "utf8");
+    await fs.writeFile(
+      path.join(messagesDir, `${task27MsgId}.json`),
+      JSON.stringify({
+        id: task27MsgId,
+        recipient: CONV_ID,
+        sender: `${CONV_ID}/task-27`,
+        content: `Task id "${CONV_ID}/task-27" finished with result:\nCommand exited with code 0.`,
+      }),
+      "utf8",
+    );
+
+    const snap2 = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir: convDir,
+      brainRoot,
+      state,
+    });
+    expect(snap2.undeliveredCount).toBe(2);
+    expect(snap2.tasks.find((t) => t.taskStepIndex === 3)?.undeliveredCount).toBe(0);
+    expect(snap2.tasks.find((t) => t.taskStepIndex === 27)?.undeliveredCount).toBe(1);
+  });
 });

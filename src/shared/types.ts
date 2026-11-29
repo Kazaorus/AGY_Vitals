@@ -408,6 +408,7 @@ export interface FsTaskTelemetry {
   quietDurationMs: number;
   recentBytesPerSec: number;
   isApprovalPending?: boolean;
+  undeliveredCount?: number;
 }
 
 export interface FsSessionTelemetry {

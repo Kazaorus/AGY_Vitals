@@ -1122,21 +1122,92 @@ async function readSubagentSummaries(subagentsDir: string): Promise<SubagentSumm
   return summaries;
 }
 
-async function countUndeliveredMessages(undeliveredDir: string): Promise<number> {
+interface UndeliveredMessagesSummary {
+  totalCount: number;
+  byTaskKey: Map<string, number>;
+  unattributedCount: number;
+}
+
+const UNDELIVERED_TASK_CONTENT_RE = /Task id "([^"/]+\/task-(\d+))"/;
+
+async function readUndeliveredMessageMetadata(
+  messagesDir: string,
+  undeliveredDir: string,
+  msgId: string,
+): Promise<Record<string, unknown> | null> {
+  const candidates = [path.join(messagesDir, `${msgId}.json`), path.join(undeliveredDir, msgId)];
+  for (const candidatePath of candidates) {
+    let raw: string;
+    try {
+      raw = await fs.readFile(candidatePath, "utf8");
+    } catch {
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{")) {
+      continue;
+    }
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isRecord(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // Ignore invalid JSON and try next fallback.
+    }
+  }
+  return null;
+}
+
+async function readUndeliveredMessages(
+  messagesDir: string,
+  conversationId: string,
+): Promise<UndeliveredMessagesSummary> {
+  const undeliveredDir = path.join(messagesDir, "undelivered");
+  const byTaskKey = new Map<string, number>();
+
   let entries: import("node:fs").Dirent[];
   try {
     entries = await fs.readdir(undeliveredDir, { withFileTypes: true });
   } catch {
-    return 0;
+    return { totalCount: 0, byTaskKey, unattributedCount: 0 };
   }
 
-  let count = 0;
+  let totalCount = 0;
+  let unattributedCount = 0;
+
   for (const entry of entries) {
-    if (entry.isFile() && !entry.name.endsWith(".json")) {
-      count += 1;
+    if (!entry.isFile() || entry.name.endsWith(".json")) {
+      continue;
+    }
+    totalCount += 1;
+
+    const meta = await readUndeliveredMessageMetadata(messagesDir, undeliveredDir, entry.name);
+    const sender = typeof meta?.sender === "string" ? meta.sender.trim() : "";
+    const content = typeof meta?.content === "string" ? meta.content : "";
+
+    let attributedTaskKey: string | undefined;
+    if (sender) {
+      attributedTaskKey = parseOwnedTaskKey(sender, conversationId)?.taskKey;
+    }
+    if (!attributedTaskKey && content) {
+      const contentMatch = UNDELIVERED_TASK_CONTENT_RE.exec(content);
+      if (contentMatch) {
+        attributedTaskKey = parseOwnedTaskKey(contentMatch[1], conversationId)?.taskKey;
+      }
+    }
+
+    if (attributedTaskKey) {
+      byTaskKey.set(attributedTaskKey, (byTaskKey.get(attributedTaskKey) ?? 0) + 1);
+    } else if (sender.length > 0) {
+      // Explicitly attributed to a non-task sender (e.g. subagent conversation reply or system notice).
+      // Keep it in session totalCount without falsely flagging unrelated background shell tasks.
+    } else {
+      unattributedCount += 1;
     }
   }
-  return count;
+
+  return { totalCount, byTaskKey, unattributedCount };
 }
 
 async function readTaskLogFilenames(tasksDir: string): Promise<Map<number, string>> {
@@ -1193,18 +1264,19 @@ export async function scanSessionFilesystemTelemetry(
   const sysGenDir = path.join(options.brainDir, ".system_generated");
   const tasksDir = path.join(sysGenDir, "tasks");
   const subagentsDir = path.join(sysGenDir, "subagents");
-  const undeliveredDir = path.join(sysGenDir, "messages", "undelivered");
+  const messagesDir = path.join(sysGenDir, "messages");
 
   const resolvedBrainRoot = options.brainRoot
     ? path.resolve(options.brainRoot)
     : path.dirname(path.resolve(options.brainDir));
 
-  const [diskTaskLogs, subagents, undeliveredCount, annotationTitle] = await Promise.all([
+  const [diskTaskLogs, subagents, undelivered, annotationTitle] = await Promise.all([
     readTaskLogFilenames(tasksDir),
     readSubagentSummaries(subagentsDir),
-    countUndeliveredMessages(undeliveredDir),
+    readUndeliveredMessages(messagesDir, options.conversationId),
     readAnnotationTitle(resolvedBrainRoot, options.conversationId),
   ]);
+  const undeliveredCount = undelivered.totalCount;
 
   const tasksByKey = new Map<string, ParsedTranscriptTask>(options.state.tasksByKey);
   const seenSteps = new Set<number>();
@@ -1292,6 +1364,8 @@ export async function scanSessionFilesystemTelemetry(
       quietDurationMs,
       recentBytesPerSec,
       isApprovalPending: parsedTask.isApprovalPending,
+      undeliveredCount:
+        (undelivered.byTaskKey.get(parsedTask.taskKey) ?? 0) + undelivered.unattributedCount,
     });
   }
 
