@@ -1,0 +1,736 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  getWhitelistedWatchPaths,
+  resolveDefaultBrainRoot,
+  scanActiveBrainSessions,
+} from "../../src/server/telemetry/brain-scanner";
+import { LogTailer } from "../../src/server/telemetry/log-tailer";
+import {
+  createTranscriptSessionState,
+  extractSessionTitleFromUserInput,
+  extractWorkspaceBasename,
+  parseAnnotationTitle,
+  parseTranscriptLines,
+  readAnnotationTitle,
+  scanSessionFilesystemTelemetry,
+} from "../../src/server/telemetry/transcript-parser";
+
+const FIXTURES_DIR = path.resolve(process.cwd(), "tests/fixtures/telemetry");
+const CONV_ID = "11111111-1111-4111-8111-111111111111";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0, tempDirs.length).map((dir) => fs.rm(dir, { recursive: true, force: true })),
+  );
+});
+
+describe("TranscriptParser and BrainScanner", () => {
+  it("parses real transcript-sample.jsonl lifecycle: GENERIC RUNNING -> 300s heartbeat -> SYSTEM_MESSAGE exit code", async () => {
+    const raw = await fs.readFile(path.join(FIXTURES_DIR, "transcript-sample.jsonl"), "utf8");
+    const lines = raw.trim().split(/\r?\n/);
+
+    const state = createTranscriptSessionState(CONV_ID);
+
+    // Lines 1..4: task-3 starts (GENERIC RUNNING) and emits 300s heartbeat
+    parseTranscriptLines(state, lines.slice(0, 4));
+    const midFlightTask3 = state.tasksByKey.get(`${CONV_ID}/task-3`);
+    expect(midFlightTask3).toBeDefined();
+    expect(midFlightTask3?.status).toBe("running");
+    expect(midFlightTask3?.commandLine).toBe("npm test");
+    expect(midFlightTask3?.title).toBe("Run unit test suite");
+    expect(midFlightTask3?.lastHeartbeatAt).toBe("2026-11-27T01:05:03Z");
+    expect(midFlightTask3?.finishedAt).toBeUndefined();
+
+    // Line 5: SYSTEM_MESSAGE completion with exit code 0
+    parseTranscriptLines(state, lines.slice(4, 5));
+    const completedTask3 = state.tasksByKey.get(`${CONV_ID}/task-3`);
+    expect(completedTask3?.status).toBe("completed");
+    expect(completedTask3?.exitCode).toBe(0);
+    expect(completedTask3?.finishedAt).toBe("2026-11-27T01:05:30Z");
+
+    // Lines 6..8: task-7 fails with truncated SYSTEM_MESSAGE containing Command exited with code 1.
+    parseTranscriptLines(state, lines.slice(5, 8));
+    const failedTask7 = state.tasksByKey.get(`${CONV_ID}/task-7`);
+    expect(failedTask7).toBeDefined();
+    expect(failedTask7?.status).toBe("failed");
+    expect(failedTask7?.exitCode).toBe(1);
+    expect(failedTask7?.commandLine).toBe("npm run build");
+    expect(failedTask7?.title).toBe("Build production bundle");
+  });
+
+  it("prevents non-monotonic step_index collisions from overwriting existing tasks", async () => {
+    const raw = await fs.readFile(path.join(FIXTURES_DIR, "transcript-sample.jsonl"), "utf8");
+    const lines = raw.trim().split(/\r?\n/);
+
+    const state = createTranscriptSessionState(CONV_ID);
+    // Lines 9 and 10 repeat step_index 7 and step_index 8
+    parseTranscriptLines(state, lines);
+
+    const task7 = state.tasksByKey.get(`${CONV_ID}/task-7`);
+    expect(task7).toBeDefined();
+    expect(task7?.status).toBe("failed");
+    expect(task7?.exitCode).toBe(1);
+    expect(task7?.commandLine).toBe("npm run build");
+    expect(task7?.title).toBe("Build production bundle");
+  });
+
+  it("unwraps double-encoded JSON args and detects ask_question and non-background RUNNING approval pauses", async () => {
+    const raw = await fs.readFile(path.join(FIXTURES_DIR, "transcript-sample.jsonl"), "utf8");
+    const lines = raw.trim().split(/\r?\n/);
+
+    // Check mid-flight ask_question at line 9 (before line 10 ERROR arrives)
+    const midQuestionState = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(midQuestionState, lines.slice(0, 9));
+    expect(midQuestionState.hasPendingApproval).toBe(true);
+
+    // Line 10 clears the failed ask_question, then lines 11-12 trigger a run_command approval pause
+    parseTranscriptLines(midQuestionState, ["{malformed json line", ...lines.slice(9, 12)]);
+    expect(midQuestionState.hasPendingApproval).toBe(true);
+
+    const pendingTask = midQuestionState.tasksByKey.get(`${CONV_ID}/task-10`);
+    expect(pendingTask).toBeDefined();
+    expect(pendingTask?.status).toBe("pending");
+    expect(pendingTask?.isApprovalPending).toBe(true);
+    expect(pendingTask?.title).toBe("Clean and deploy plugin");
+    expect(pendingTask?.commandLine).toBe("rm -rf dist-plugin && npm run deploy");
+  });
+
+  it("scans subagents/*.json, extensionless messages/undelivered/<uuid>, and task logs into FsSessionTelemetry", async () => {
+    const brainRoot = await makeTempDir("agy-brain-fs-");
+    const brainDir = path.join(brainRoot, CONV_ID);
+    const sysGen = path.join(brainDir, ".system_generated");
+
+    await fs.mkdir(path.join(sysGen, "tasks"), { recursive: true });
+    await fs.mkdir(path.join(sysGen, "subagents"), { recursive: true });
+    await fs.mkdir(path.join(sysGen, "messages", "undelivered", "nested-dir"), { recursive: true });
+
+    const subagentFixture = await fs.readFile(
+      path.join(FIXTURES_DIR, "subagent-sample.json"),
+      "utf8",
+    );
+    const subagentsJson = JSON.parse(subagentFixture) as Array<{ conversationId: string }>;
+    for (const item of subagentsJson) {
+      await fs.writeFile(
+        path.join(sysGen, "subagents", `${item.conversationId}.json`),
+        JSON.stringify(item),
+        "utf8",
+      );
+    }
+
+    // Two extensionless undelivered files + one .json file that must be ignored
+    await fs.writeFile(path.join(sysGen, "messages", "undelivered", "uuid-1"), "msg-1", "utf8");
+    await fs.writeFile(path.join(sysGen, "messages", "undelivered", "uuid-2"), "msg-2", "utf8");
+    await fs.writeFile(path.join(sysGen, "messages", "undelivered", "ignore.json"), "{}", "utf8");
+
+    await fs.writeFile(path.join(sysGen, "tasks", "task-3.log"), "42 passed\n", "utf8");
+    await fs.writeFile(path.join(sysGen, "tasks", "task-99.log"), "still working...\n", "utf8");
+
+    const state = createTranscriptSessionState(CONV_ID);
+    const transcriptRaw = await fs.readFile(
+      path.join(FIXTURES_DIR, "transcript-sample.jsonl"),
+      "utf8",
+    );
+    parseTranscriptLines(state, transcriptRaw.trim().split(/\r?\n/));
+
+    const logTailer = new LogTailer();
+    const statNow = Date.now() + 25_000;
+    const telemetry = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      state,
+      nowMs: statNow,
+      logTailer,
+      silentThresholdMs: 15_000,
+    });
+
+    expect(telemetry.undeliveredCount).toBe(2);
+    expect(telemetry.subagents).toHaveLength(2);
+    expect(telemetry.subagents[0]?.role).toBe("Swarm Worker (monitor)");
+    expect(telemetry.subagents[1]?.state).toBe("SUBAGENT_STATE_KILLED");
+    expect(telemetry.hasPendingApproval).toBe(true);
+
+    const task3 = telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-3`);
+    expect(task3?.status).toBe("completed");
+    expect(task3?.logExists).toBe(true);
+    expect(task3?.logBytes).toBeGreaterThan(0);
+
+    // Disk-only task-99 becomes silent when quietDurationMs >= silentThresholdMs
+    const task99 = telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-99`);
+    expect(task99?.status).toBe("silent");
+    expect(task99?.quietDurationMs).toBeGreaterThanOrEqual(15_000);
+
+    // Missing undelivered directory returns 0 cleanly
+    await fs.rm(path.join(sysGen, "messages", "undelivered"), { recursive: true, force: true });
+    const telemetryNoUndelivered = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      state,
+      nowMs: statNow,
+    });
+    expect(telemetryNoUndelivered.undeliveredCount).toBe(0);
+  });
+
+  it("applies D-01 hybrid 24h + LS running window capped at 20 and skips 2000+ steps/ files", async () => {
+    const brainRoot = await makeTempDir("agy-brain-window-");
+    const nowMs = Date.now();
+    const oldTimeSec = (nowMs - 48 * 60 * 60 * 1000) / 1000;
+
+    // 22 recent conversations within 24h
+    for (let i = 0; i < 22; i += 1) {
+      const convId = `recent-${String(i).padStart(2, "0")}`;
+      const logsDir = path.join(brainRoot, convId, ".system_generated", "logs");
+      await fs.mkdir(logsDir, { recursive: true });
+      const transcriptPath = path.join(logsDir, "transcript.jsonl");
+      await fs.writeFile(transcriptPath, "{}\n", "utf8");
+      const mtimeSec = (nowMs - i * 1_000) / 1000;
+      await fs.utimes(transcriptPath, mtimeSec, mtimeSec);
+    }
+
+    // Populate 2,100 files in steps/ inside recent-00 to confirm zero scan overhead
+    const stepsDir = path.join(brainRoot, "recent-00", ".system_generated", "steps");
+    await fs.mkdir(stepsDir, { recursive: true });
+    await Promise.all(
+      Array.from({ length: 2100 }, (_, idx) =>
+        fs.writeFile(path.join(stepsDir, `step-${idx}.txt`), "step", "utf8"),
+      ),
+    );
+
+    // 2 old conversations (> 48h): one is LS-running, one is stale
+    for (const oldId of ["old-ls-running", "old-stale"]) {
+      const logsDir = path.join(brainRoot, oldId, ".system_generated", "logs");
+      await fs.mkdir(logsDir, { recursive: true });
+      const transcriptPath = path.join(logsDir, "transcript.jsonl");
+      await fs.writeFile(transcriptPath, "{}\n", "utf8");
+      await fs.utimes(transcriptPath, oldTimeSec, oldTimeSec);
+    }
+
+    const lsRunningIds = new Set<string>(["old-ls-running"]);
+    const candidates = await scanActiveBrainSessions({
+      brainRoot,
+      lsRunningIds,
+      nowMs,
+    });
+
+    expect(candidates).toHaveLength(20);
+    expect(candidates[0]?.conversationId).toBe("old-ls-running");
+    expect(candidates[0]?.isLsRunning).toBe(true);
+    expect(candidates.some((c) => c.conversationId === "old-stale")).toBe(false);
+
+    for (const candidate of candidates) {
+      const watchPaths = getWhitelistedWatchPaths(candidate.brainDir);
+      expect(watchPaths).toHaveLength(4);
+      expect(watchPaths.some((p) => p.includes("steps"))).toBe(false);
+    }
+
+    expect(resolveDefaultBrainRoot({ AGY_VITALS_BRAIN_ROOT: brainRoot })).toBe(
+      path.resolve(brainRoot),
+    );
+    expect(resolveDefaultBrainRoot({ USERPROFILE: "C:\\Users\\demo" })).toContain(
+      path.join(".gemini", "antigravity", "brain"),
+    );
+  });
+
+  it("attributes parallel run_command calls in a single PLANNER_RESPONSE to their exact task-<step> without cross-talk", () => {
+    const ownConvId = "fc8b25da-d358-4177-bb36-7c4b31afe521";
+    const state = createTranscriptSessionState(ownConvId);
+
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 746,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-11-27T06:12:58Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"node stream-test.js"',
+              WaitMsBeforeAsync: "500",
+              toolSummary: '"Run Step 3 ANSI log streaming test"',
+            },
+          },
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"Get-ChildItem plugin_data"',
+              WaitMsBeforeAsync: "500",
+              toolSummary: '"Check PLUGIN_DATA state bridge files"',
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 747,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-27T06:13:16Z",
+        content: `Created At: 2026-11-27T14:13:16+08:00\nTool is running as a background task with task id: ${ownConvId}/task-747\nTask Description: node stream-test.js`,
+      }),
+      JSON.stringify({
+        step_index: 748,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-11-27T06:13:17Z",
+        content: "Created At: 2026-11-27T14:13:17+08:00\nCommand exited with code 0.",
+      }),
+    ]);
+
+    const task747 = state.tasksByKey.get(`${ownConvId}/task-747`);
+    expect(task747).toBeDefined();
+    expect(task747?.taskStepIndex).toBe(747);
+    expect(task747?.title).toBe("Run Step 3 ANSI log streaming test");
+    expect(task747?.commandLine).toBe("node stream-test.js");
+    expect(task747?.status).toBe("running");
+    expect(state.tasksByKey.size).toBe(1);
+  });
+
+  it("rejects foreign-UUID task IDs and quoted fixture lines inside read_file/run_command/SYSTEM_MESSAGE", () => {
+    const ownConvId = "eb706b61-f6d0-47a8-932b-b1590f2ced80";
+    const foreignId1 = "11111111-1111-4111-8111-111111111111";
+    const foreignId2 = "608d9d2e-1d55-49c6-a650-b67d33596d15";
+    const state = createTranscriptSessionState(ownConvId);
+
+    parseTranscriptLines(state, [
+      // read_file quoting transcript-sample.jsonl
+      JSON.stringify({
+        step_index: 21,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-11-27T01:25:45Z",
+        content: `Created At: 2026-11-27T09:25:45+08:00\nCompleted At: 2026-11-27T09:25:46+08:00\nShowing lines 1-12 of 12\n3: {"step_index":3,"content":"Tool is running as a background task with task id: ${foreignId1}/task-3"}`,
+      }),
+      // run_command stdout dumping another session's transcript
+      JSON.stringify({
+        step_index: 57,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-11-27T01:02:32Z",
+        content: `Command exited with code 0.\n\nCommand output:\nTool is running as a background task with task id: ${foreignId2}/task-28`,
+      }),
+      // SYSTEM_MESSAGE mentioning foreign task ID
+      JSON.stringify({
+        step_index: 58,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-11-27T01:03:00Z",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T01:03:00Z sender=${foreignId2}/task-28 content=Background command is still running after 300s\n</SYSTEM_MESSAGE>`,
+      }),
+      // Quoted own-UUID text inside a DONE read_file at a different step
+      JSON.stringify({
+        step_index: 59,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-11-27T01:04:00Z",
+        content: `Showing lines 1-5 of 5\nTool is running as a background task with task id: ${ownConvId}/task-12`,
+      }),
+    ]);
+
+    expect(state.tasksByKey.size).toBe(0);
+  });
+
+  it("extracts workspace basename and clean redacted sessionTitle from USER_INPUT and tool args", async () => {
+    const brainRoot = await makeTempDir("agy-meta-");
+    const convId = "aaaaaaaa-1111-4111-8111-111111111111";
+    const sysGen = path.join(brainRoot, convId, ".system_generated");
+    await fs.mkdir(path.join(sysGen, "logs"), { recursive: true });
+
+    const state = createTranscriptSessionState(convId);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-11-27T01:00:00Z",
+        content:
+          "<USER_REQUEST>\n/gsd-new-project\nFix C:\\Users\\Alice Smith\\agy-vitals background task bugs\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          {
+            name: "read_file",
+            args: {
+              Path: '"F:\\\\workspace\\\\agy-vitals\\\\src\\\\shared\\\\types.ts"',
+            },
+          },
+        ],
+      }),
+    ]);
+
+    const telemetry = await scanSessionFilesystemTelemetry({
+      conversationId: convId,
+      brainDir: path.join(brainRoot, convId),
+      state,
+    });
+
+    expect(telemetry.workspaceName).toBe("agy-vitals");
+    expect(telemetry.sessionTitle).toContain("Fix C:\\Users\\<USER>\\agy-vitals");
+    expect(telemetry.sessionTitle).not.toContain("Alice Smith");
+    expect(telemetry.sessionTitle).not.toContain("<USER_REQUEST>");
+    expect(telemetry.sessionTitle?.length).toBeLessThanOrEqual(48);
+
+    expect(extractWorkspaceBasename("file:///f%3A/workspace/agy-vitals")).toBe("agy-vitals");
+    expect(
+      extractWorkspaceBasename("C:\\Users\\Alice\\.gemini\\antigravity\\brain\\conv-1"),
+    ).toBeUndefined();
+    expect(
+      extractSessionTitleFromUserInput("<USER_REQUEST>  /swarm   Verify phase 2  </USER_REQUEST>"),
+    ).toBe("Verify phase 2");
+  });
+
+  it("parses protobuf text-format annotation titles across ASCII, UTF-8 Chinese, escapes, nested fields, and redaction", () => {
+    expect(
+      parseAnnotationTitle(
+        'title:"AGY Vitals Project Initialization"  last_user_view_time:{seconds:1795762363  nanos:166000000}  permission_preset:AGENT_PERMISSION_PRESET_TURBO',
+      ),
+    ).toBe("AGY Vitals Project Initialization");
+
+    expect(
+      parseAnnotationTitle(
+        'title:"Antigravity 插件测试" last_user_view_time:{seconds:1794922880 nanos:895000000}',
+      ),
+    ).toBe("Antigravity 插件测试");
+
+    // Octal-escaped UTF-8 Chinese (\346\217\222\344\273\266 = 插件, \346\265\213\350\257\225 = 测试) + escaped quotes & standard escapes
+    expect(
+      parseAnnotationTitle(
+        'title : "\\346\\217\\222\\344\\273\\266 \\"AGY\\" \\346\\265\\213\\350\\257\\225 \\\\ \\x41\\u4e2d\\n\\t\\r"',
+      ),
+    ).toBe('插件 "AGY" 测试 \\ A中');
+
+    expect(
+      parseAnnotationTitle('title:"Line1\\n\\t\\\\Path\\\\ \\xE4\\xB8\\xAD\\u6587\\r\\nEnd"'),
+    ).toBe("Line1\n\t\\Path\\ 中文\r\nEnd");
+
+    // Subagent .pbtxt without title field
+    expect(
+      parseAnnotationTitle("last_user_view_time:{seconds:1795761611  nanos:326000000}"),
+    ).toBeUndefined();
+
+    // Nested title inside {...} must not match, while top-level title after nested block matches
+    expect(parseAnnotationTitle('nested:{title:"Inner Only"} other:1')).toBeUndefined();
+    expect(
+      parseAnnotationTitle(
+        'metadata:{title:"Inner Only" text:"title:\\"fake\\""} subtitle:"Ignored" title:"Real Top Title"',
+      ),
+    ).toBe("Real Top Title");
+
+    // Empty / whitespace-only and path/secret redaction
+    expect(parseAnnotationTitle('title:"   \\n\\t  "')).toBeUndefined();
+    expect(
+      parseAnnotationTitle('title:"Fix C:\\\\Users\\\\Alice Smith\\\\repo Bearer secret123456"'),
+    ).toBe("Fix C:\\Users\\<USER>\\repo Bearer <REDACTED>");
+  });
+
+  it("reads sibling annotations/<id>.pbtxt fail-openly and prefers it over USER_INPUT in FS telemetry", async () => {
+    const antigravityDir = await makeTempDir("agy-root-");
+    const brainRoot = path.join(antigravityDir, "brain");
+    const annotationsDir = path.join(antigravityDir, "annotations");
+    const convId = "fc8b25da-d358-4177-bb36-7c4b31afe521";
+    const brainDir = path.join(brainRoot, convId);
+
+    await fs.mkdir(path.join(brainDir, ".system_generated", "logs"), { recursive: true });
+    await fs.mkdir(annotationsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(annotationsDir, `${convId}.pbtxt`),
+      'title:"AGY Vitals Project Initialization"  last_user_view_time:{seconds:1795762363  nanos:166000000}',
+      "utf8",
+    );
+
+    const state = createTranscriptSessionState(convId);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-11-27T01:00:00Z",
+        content: "<USER_REQUEST>Long raw prompt text that should not be the title</USER_REQUEST>",
+      }),
+    ]);
+
+    const telemetry = await scanSessionFilesystemTelemetry({
+      conversationId: convId,
+      brainDir,
+      brainRoot,
+      state,
+    });
+    expect(telemetry.annotationTitle).toBe("AGY Vitals Project Initialization");
+    expect(telemetry.sessionTitle).toBe("AGY Vitals Project Initialization");
+
+    // Missing .pbtxt fails open and falls back to USER_INPUT
+    const missingId = "99999999-1111-4111-8111-111111111111";
+    expect(await readAnnotationTitle(brainRoot, missingId)).toBeUndefined();
+    expect(await readAnnotationTitle(brainRoot, "../escape")).toBeUndefined();
+
+    const fallbackTelemetry = await scanSessionFilesystemTelemetry({
+      conversationId: missingId,
+      brainDir: path.join(brainRoot, missingId),
+      brainRoot,
+      state: Object.assign(createTranscriptSessionState(missingId), {
+        firstUserTitle: "Fallback User Input Title",
+      }),
+    });
+    expect(fallbackTelemetry.annotationTitle).toBeUndefined();
+    expect(fallbackTelemetry.sessionTitle).toBe("Fallback User Input Title");
+  });
+
+  it("classifies run_command as taskKind shell and disk-only or ask_question as unknown", async () => {
+    const brainRoot = await makeTempDir("agy-kind-shell-");
+    const brainDir = path.join(brainRoot, CONV_ID);
+    const sysGen = path.join(brainDir, ".system_generated");
+    await fs.mkdir(path.join(sysGen, "tasks"), { recursive: true });
+    await fs.writeFile(path.join(sysGen, "tasks", "task-3.log"), "ok\n", "utf8");
+    await fs.writeFile(path.join(sysGen, "tasks", "task-88.log"), "orphan disk log\n", "utf8");
+
+    const raw = await fs.readFile(path.join(FIXTURES_DIR, "transcript-sample.jsonl"), "utf8");
+    const lines = raw.trim().split(/\r?\n/);
+
+    const askState = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(askState, [
+      ...lines.slice(0, 9),
+      JSON.stringify({
+        step_index: 8,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-27T01:06:21Z",
+        content: "Created At: 2026-11-27T09:06:21+08:00\nWaiting for user answer.",
+      }),
+    ]);
+    const askTask = askState.tasksByKey.get(`${CONV_ID}/task-8`);
+    expect(askTask?.isApprovalPending).toBe(true);
+    expect(askTask?.taskKind).toBe("unknown");
+
+    const fullState = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(fullState, lines);
+    expect(fullState.tasksByKey.get(`${CONV_ID}/task-3`)?.taskKind).toBe("shell");
+    expect(fullState.tasksByKey.get(`${CONV_ID}/task-7`)?.taskKind).toBe("shell");
+    expect(fullState.tasksByKey.get(`${CONV_ID}/task-10`)?.taskKind).toBe("shell");
+
+    const telemetry = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      state: fullState,
+    });
+    expect(telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-3`)?.taskKind).toBe("shell");
+    expect(telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-88`)?.taskKind).toBe(
+      "unknown",
+    );
+  });
+
+  it("deterministically classifies schedule Cron and Timer tasks with N+1 receipt offset and regex fallback", async () => {
+    const state = createTranscriptSessionState(CONV_ID);
+
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 100,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-11-27T08:00:00Z",
+        tool_calls: [
+          {
+            name: "schedule",
+            args: {
+              CronExpression: '"*/3 * * * *"',
+              Prompt: '"[monitor] tick: check the swarm for a stall"',
+            },
+          },
+        ],
+      }),
+      // Spike B: intermediate GENERIC DONE receipt at step N+1 before background GENERIC RUNNING at step N+2
+      JSON.stringify({
+        step_index: 101,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-11-27T08:00:01Z",
+        content: "Created schedule task",
+      }),
+      JSON.stringify({
+        step_index: 102,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-27T08:00:01Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-102\nTask Description: Cron: */3 * * * *, Prompt: [monitor] tick: check the swarm for a stall`,
+      }),
+      // Timer started with PLANNER_RESPONSE directly at N+1
+      JSON.stringify({
+        step_index: 110,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-11-27T08:01:00Z",
+        tool_calls: [
+          {
+            name: "schedule",
+            args: {
+              DurationSeconds: 25,
+              Prompt: '"Check task-220.log for ready line or error."',
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 111,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-27T08:01:01Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-111\nTask Description: Timer: 25s, Prompt: Check task-220.log for ready line or error.`,
+      }),
+      // Truncated log fallback without preceding PLANNER_RESPONSE
+      JSON.stringify({
+        step_index: 120,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-27T08:02:00Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-120\nTask Description: Cron: */5 * * * *, Prompt: poll background status`,
+      }),
+      JSON.stringify({
+        step_index: 125,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-27T08:02:10Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-125\nTask Description: Timer: 10s, Prompt: wait for build`,
+      }),
+    ]);
+
+    const cron102 = state.tasksByKey.get(`${CONV_ID}/task-102`);
+    expect(cron102?.taskKind).toBe("schedule");
+    expect(cron102?.scheduleSubtype).toBe("cron");
+    expect(cron102?.title).toBe("Cron: */3 * * * *");
+    expect(cron102?.status).toBe("running");
+
+    const timer111 = state.tasksByKey.get(`${CONV_ID}/task-111`);
+    expect(timer111?.taskKind).toBe("schedule");
+    expect(timer111?.scheduleSubtype).toBe("timer");
+    expect(timer111?.title).toBe("Timer: 25s");
+    expect(timer111?.status).toBe("running");
+
+    expect(state.tasksByKey.get(`${CONV_ID}/task-120`)?.taskKind).toBe("schedule");
+    expect(state.tasksByKey.get(`${CONV_ID}/task-120`)?.scheduleSubtype).toBe("cron");
+    expect(state.tasksByKey.get(`${CONV_ID}/task-125`)?.taskKind).toBe("schedule");
+    expect(state.tasksByKey.get(`${CONV_ID}/task-125`)?.scheduleSubtype).toBe("timer");
+  });
+
+  it("completes Timer tasks on SYSTEM_MESSAGE without finished-with-result while keeping Cron tasks running", () => {
+    const state = createTranscriptSessionState(CONV_ID);
+
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 200,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-27T08:00:00Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-200\nTask Description: Timer: 25s, Prompt: Check task-220.log for ready line or error.`,
+      }),
+      JSON.stringify({
+        step_index: 201,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-27T08:00:05Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-201\nTask Description: Cron: */3 * * * *, Prompt: [monitor] tick: check the swarm`,
+      }),
+      // Timer fires: SYSTEM_MESSAGE carries raw prompt directly, no "finished with result:"
+      JSON.stringify({
+        step_index: 202,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-11-27T08:00:25Z",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T08:00:25Z sender=${CONV_ID}/task-200 content=Check task-220.log for ready line or error.\n</SYSTEM_MESSAGE>`,
+      }),
+      // Cron ticks: SYSTEM_MESSAGE carries raw prompt directly -> remains running with updated heartbeat
+      JSON.stringify({
+        step_index: 203,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-11-27T08:03:05Z",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T08:03:05Z sender=${CONV_ID}/task-201 content=[monitor] tick: check the swarm\n</SYSTEM_MESSAGE>`,
+      }),
+    ]);
+
+    const timer = state.tasksByKey.get(`${CONV_ID}/task-200`);
+    expect(timer?.taskKind).toBe("schedule");
+    expect(timer?.status).toBe("completed");
+    expect(timer?.finishedAt).toBe("2026-11-27T08:00:25Z");
+
+    const cron = state.tasksByKey.get(`${CONV_ID}/task-201`);
+    expect(cron?.taskKind).toBe("schedule");
+    expect(cron?.status).toBe("running");
+    expect(cron?.lastHeartbeatAt).toBe("2026-11-27T08:03:05Z");
+    expect(cron?.finishedAt).toBeUndefined();
+  });
+
+  it("rejects bare user home directories and files directly inside home directories in extractWorkspaceBasename", () => {
+    expect(extractWorkspaceBasename("C:\\Users\\Alice")).toBeUndefined();
+    expect(extractWorkspaceBasename("C:/Users/Alice/")).toBeUndefined();
+    expect(extractWorkspaceBasename("file:///C%3A/Users/Alice")).toBeUndefined();
+    expect(extractWorkspaceBasename("/Users/Alice")).toBeUndefined();
+    expect(extractWorkspaceBasename("/home/alice")).toBeUndefined();
+    expect(extractWorkspaceBasename("C:\\Users\\Alice\\notes.txt")).toBeUndefined();
+
+    expect(extractWorkspaceBasename("C:\\Users\\Alice\\agy-vitals")).toBe("agy-vitals");
+    expect(extractWorkspaceBasename("C:\\Users\\Alice\\agy-vitals\\src\\index.ts")).toBe(
+      "agy-vitals",
+    );
+    expect(extractWorkspaceBasename("file:///f%3A/workspace/agy-vitals")).toBe("agy-vitals");
+  });
+
+  it("marks tasks terminated by manage_task(kill) ('was canceled with result:') as failed terminal instead of stuck running", () => {
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 1982,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-29T04:03:29Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-1982\nTask Description: Controlled Auto-Escalate UAT task`,
+      }),
+      JSON.stringify({
+        step_index: 1997,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-11-29T04:06:51Z",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-29T04:05:58Z sender=${CONV_ID}/task-1982 priority=MESSAGE_PRIORITY_LOW content=Task id "${CONV_ID}/task-1982" was canceled with result:\nTool execution was canceled\nLog: file:///C:/Users/Alice/.gemini/antigravity/brain/${CONV_ID}/.system_generated/tasks/task-1982.log\n</SYSTEM_MESSAGE>`,
+      }),
+    ]);
+
+    const canceledTask = state.tasksByKey.get(`${CONV_ID}/task-1982`);
+    expect(canceledTask?.status).toBe("failed");
+    expect(canceledTask?.finishedAt).toBe("2026-11-29T04:06:51Z");
+    expect(canceledTask?.isApprovalPending).toBe(false);
+  });
+});

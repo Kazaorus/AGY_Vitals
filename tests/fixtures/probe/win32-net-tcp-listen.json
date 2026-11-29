@@ -1,0 +1,31 @@
+{
+  "empty": [],
+  "single": [
+    {
+      "LocalAddress": "127.0.0.1",
+      "LocalPort": 3765,
+      "OwningProcess": 18344,
+      "State": "Listen"
+    }
+  ],
+  "multi": [
+    {
+      "LocalAddress": "127.0.0.1",
+      "LocalPort": 3758,
+      "OwningProcess": 51276,
+      "State": "Listen"
+    },
+    {
+      "LocalAddress": "127.0.0.1",
+      "LocalPort": 3757,
+      "OwningProcess": 51276,
+      "State": "Listen"
+    },
+    {
+      "LocalAddress": "127.0.0.1",
+      "LocalPort": 3765,
+      "OwningProcess": 18344,
+      "State": "Listen"
+    }
+  ]
+}

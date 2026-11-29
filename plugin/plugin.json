@@ -1,0 +1,12 @@
+{
+  "name": "agy-vitals",
+  "displayName": "AGY Vitals",
+  "version": "1.0.0",
+  "description": "Native Antigravity 2.0 background task health monitor, subagent lineage viewer, source-level governance hooks, and safe one-click rescue.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check the health of my current background tasks and subagents using AGY Vitals diagnostics",
+    "Open the AGY Vitals Session pane to inspect live logs, subagent lineage, and stuck processes",
+    "Open the AGY Vitals Global board to monitor active background tasks across all sessions"
+  ]
+}

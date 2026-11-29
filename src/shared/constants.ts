@@ -1,0 +1,196 @@
+/**
+ * Shared immutable constants for AGY Vitals across server, hooks, and MCP App UI.
+ * Zero external runtime dependencies are permitted in src/shared/.
+ */
+
+export const PLUGIN_NAME = "agy-vitals";
+export const PLUGIN_DISPLAY_NAME = "AGY Vitals";
+export const PLUGIN_VERSION = "1.0.0";
+
+export const MCP_SERVER_KEY = "core";
+export const MCP_SERVER_FULL_NAME = "agy-vitals_core";
+
+export const APP_RESOURCE_URI = "ui://agy-vitals/app.html";
+export const APP_RESOURCE_MIME = "text/html;profile=mcp-app";
+export const HOOK_PROBE_FILENAME = "hook-probe.json";
+
+export const EVENTS_LOG_FILENAME = "events.jsonl";
+export const HEALTH_SNAP_FILENAME = "health-snap.json";
+export const UI_PREFS_FILENAME = "ui-prefs.json";
+export const EVENTS_ROTATE_MAX_BYTES = 1_048_576;
+export const EVENTS_ROTATE_MAX_LINES = 2_000;
+export const EVENTS_ROTATE_KEEP_LINES = 500;
+export const BRIDGE_EVENT_MAX_LINE_BYTES = 4_096;
+
+export const ACTIVE_SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const MAX_ACTIVE_SESSIONS = 20;
+export const STAT_RECONCILE_INTERVAL_MS = 2_500;
+export const TASK_SILENT_THRESHOLD_MS = 15_000;
+
+// Phase 3: OS process probe, cooldowns, debounce, and 6-state diagnostics
+export const OS_PROBE_COOLDOWN_MS = 5_000;
+export const CIM_PROBE_TIMEOUT_MS = 6_000;
+export const CIM_PROBE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+export const NET_PORT_PROBE_COOLDOWN_MS = 20_000;
+export const NET_PORT_PROBE_TIMEOUT_MS = 12_000;
+export const STARTUP_GRACE_MS = 5_000;
+export const DEADLOCK_CONSECUTIVE_ZERO_SAMPLES = 2;
+export const PID_TIME_WINDOW_MS = 10_000;
+export const ORPHAN_CREATION_EARLY_TOLERANCE_MS = 2_000;
+export const ORPHAN_CREATION_MAX_LAG_MS = 60_000;
+
+export const HEALTH_STATES = [
+  "ACTIVE",
+  "SILENT_COMPUTING",
+  "NEEDS_APPROVAL",
+  "SUSPECTED_DEADLOCK",
+  "ZOMBIE_STALE",
+  "DONE",
+  "FAILED",
+] as const;
+
+export const LOG_TAIL_DEFAULT_CHUNK_BYTES = 32 * 1024;
+export const LOG_TAIL_MAX_CHUNK_BYTES = 48 * 1024;
+export const MAX_LOG_TAIL_RESPONSE_BYTES = 64 * 1024;
+export const CONVERSATION_RPC_TIMEOUT_MS = 2_000;
+export const CONVERSATION_RETRY_COOLDOWN_MS = 10_000;
+
+// Phase 4: Source-level governance, zero-token alerts, and build gate limits
+export const ALERT_STATE_FILENAME = "alert-state.json";
+export const STOP_GUARD_STATE_FILENAME = "stop-guard-state.json";
+export const ALERT_COOLDOWN_MS = 300_000;
+export const ALERT_STATE_MAX_ENTRIES = 200;
+export const STOP_GUARD_DEDUPE_TTL_MS = 300_000;
+export const STOP_GUARD_MAX_ENTRIES = 100;
+export const MAX_RULES_AGENTS_BYTES = 3_072;
+export const MAX_DENY_REASON_CHARS = 400;
+export const PRE_TOOL_ALLOW_MARKER = "# agy-vitals:allow";
+
+export const MAX_HTML_BYTES = 10 * 1024 * 1024;
+export const MAX_TOOL_RESULT_BYTES = 1024 * 1024;
+export const MAX_HOOK_BUNDLE_BYTES = 20 * 1024;
+export const MAX_IN_FLIGHT_TOOLS = 4;
+export const INLINE_MAX_HEIGHT_PX = 800;
+
+export const SURFACE_SUBTITLES = {
+  aux_pane: "Session",
+  global: "Global",
+  inline: "Snapshot",
+} as const;
+
+export const PROBED_ENV_KEYS = [
+  "ANTIGRAVITY_LS_ADDRESS",
+  "ANTIGRAVITY_CSRF_TOKEN",
+  "PLUGIN_ROOT",
+  "PLUGIN_DATA",
+] as const;
+
+export const SENSITIVE_ENV_KEYS = ["ANTIGRAVITY_CSRF_TOKEN"] as const;
+export const PATH_ENV_KEYS = ["PLUGIN_ROOT", "PLUGIN_DATA"] as const;
+
+export const SCHEDULER_DEFAULTS = {
+  MAX_CONCURRENCY: 4,
+  ACTIVE_POLL_MS: 2500,
+  HIDDEN_POLL_MS: 10000,
+  LOG_FOLLOW_ACTIVE_MS: 1500,
+  LOG_FOLLOW_TERMINAL_MS: 5000,
+} as const;
+
+export const DEFAULT_UI_PREFS = {
+  silenceThresholdMs: 15_000,
+  deadlockConfirmMs: 30_000,
+  autoFollowDefault: true,
+  wrapLinesDefault: true,
+  autoEscalateEnabled: false,
+  autoEscalateTaskCooldownMs: 600_000,
+  autoEscalateSessionCooldownMs: 180_000,
+  autoEscalateMaxPerSession: 3,
+  governanceStrictPreToolUse: true,
+  defaultHealthFilter: "all",
+  collapseTerminalDefault: true,
+} as const;
+
+export const MCP_TOOL_NAMES = {
+  OPEN_SESSION: "vitals_open_session",
+  OPEN_GLOBAL: "vitals_open_global",
+  SHOW_SNAPSHOT: "vitals_show_snapshot",
+  GET_HOST_DIAGNOSTICS: "vitals_get_host_diagnostics",
+  PING_LANE: "vitals_ping_lane",
+  LIST_TASKS: "vitals_list_tasks",
+  READ_LOG_TAIL: "vitals_read_log_tail",
+  RETRY_CONVERSATION: "vitals_retry_conversation",
+  GET_PREFS: "vitals_get_prefs",
+  UPDATE_PREFS: "vitals_update_prefs",
+  RESCUE_KILL_TREE: "vitals_rescue_kill_tree",
+  GET_DIAGNOSTICS: "vitals_get_diagnostics",
+  RECORD_ESCALATION: "vitals_record_escalation",
+  RESET_ESCALATION: "vitals_reset_escalation",
+} as const;
+
+// Phase 5: Multi-surface optical UI, lineage tree, and persistent settings
+export const HEALTH_FILTER_KEYS = [
+  "all",
+  "alerts",
+  "ACTIVE",
+  "SILENT_COMPUTING",
+  "NEEDS_APPROVAL",
+  "SUSPECTED_DEADLOCK",
+  "ZOMBIE_STALE",
+  "terminal",
+] as const;
+
+export const UI_PREFS_LIMITS = {
+  SILENCE_MIN_MS: 5_000,
+  SILENCE_MAX_MS: 120_000,
+  DEADLOCK_MIN_MS: 10_000,
+  DEADLOCK_MAX_MS: 300_000,
+  AUTO_ESCALATE_COOLDOWN_MIN_MS: 0,
+  AUTO_ESCALATE_COOLDOWN_MAX_MS: 86_400_000,
+  AUTO_ESCALATE_MAX_PER_SESSION_MIN: 0,
+  AUTO_ESCALATE_MAX_PER_SESSION_MAX: 100,
+} as const;
+
+// Phase 6: Safe one-click rescue, wakeup, model diagnostics, and auto-escalation
+export const RESCUE_AUDIT_FILENAME = "rescue-audit.jsonl";
+export const RESCUE_AUDIT_ROTATE_MAX_BYTES = 512 * 1024;
+export const RESCUE_AUDIT_ROTATE_MAX_LINES = 1_000;
+export const RESCUE_AUDIT_ROTATE_KEEP_LINES = 300;
+export const PRE_KILL_CIM_TIMEOUT_MS = 4_000;
+export const TASKKILL_TIMEOUT_MS = 5_000;
+export const ESCALATE_STATE_FILENAME = "escalate-state.json";
+export const MAX_MODEL_DIAGNOSTICS_BYTES = 50 * 1024;
+export const MODEL_DIAGNOSTICS_DEFAULT_LOG_LINES = 10;
+export const REPORT_LOG_MAX_LINES = 40;
+export const REPORT_LOG_MAX_BYTES = 8 * 1024;
+export const WAKEUP_PROMPT_MAX_CHARS = 600;
+export const AUTO_ESCALATE_GRACE_DEADLOCK_MS = 30_000;
+export const AUTO_ESCALATE_GRACE_TERMINAL_MS = 20_000;
+export const AUTO_ESCALATE_COUNTDOWN_SECONDS = 5;
+
+export const UI_PREFS_PRESETS = {
+  SILENCE_SECONDS: [10, 15, 30, 60],
+  DEADLOCK_SECONDS: [15, 30, 60, 120],
+} as const;
+
+export const TERMINAL_VISIBLE_LIMIT = 3;
+export const INLINE_VISIBLE_TASK_LIMIT = 5;
+export const INLINE_DRAWER_MAX_HEIGHT_PX = 260;
+export const INLINE_DRAWER_TIGHT_MAX_HEIGHT_PX = 240;
+export const LINEAGE_MAX_INDENT_DEPTH = 3;
+
+export interface ThemeSwatchTokenDef {
+  readonly cssVar: string;
+  readonly label: string;
+  readonly fallback: string;
+}
+
+export const THEME_SWATCH_TOKENS: readonly ThemeSwatchTokenDef[] = [
+  { cssVar: "--color-background-primary", label: "bg-primary", fallback: "#ffffff" },
+  { cssVar: "--color-background-secondary", label: "bg-secondary", fallback: "#f5f5f5" },
+  { cssVar: "--color-background-tertiary", label: "bg-tertiary", fallback: "#ebebeb" },
+  { cssVar: "--color-text-primary", label: "text-primary", fallback: "#1f1f1f" },
+  { cssVar: "--color-text-secondary", label: "text-secondary", fallback: "#666666" },
+  { cssVar: "--color-border-primary", label: "border-primary", fallback: "#e5e5e5" },
+  { cssVar: "--color-ring-primary", label: "ring-primary", fallback: "#2563eb" },
+  { cssVar: "--color-text-danger", label: "text-danger", fallback: "#dc2626" },
+] as const;

@@ -1,0 +1,46 @@
+{
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended"
+    }
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "double"
+    }
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  },
+  "files": {
+    "includes": [
+      "**",
+      "!.agents",
+      "!.planning",
+      "!dist",
+      "!dist-plugin",
+      "!node_modules",
+      "!coverage",
+      "!.vitest",
+      "!GEMINI.md",
+      "!package-lock.json"
+    ]
+  },
+  "overrides": [
+    {
+      "includes": ["plugin/skills/**/*.md"],
+      "formatter": {
+        "enabled": false
+      }
+    }
+  ]
+}

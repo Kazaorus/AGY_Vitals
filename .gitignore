@@ -1,0 +1,19 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-plugin/
+coverage/
+.vitest/
+*.tsbuildinfo
+
+# Local development & agent planning artifacts
+.agents/
+.planning/
+GEMINI.md
+release/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*

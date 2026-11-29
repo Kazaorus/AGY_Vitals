@@ -1,0 +1,696 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  getTaskCompositeId,
+  type HostCapabilitiesSnapshot,
+  type HostContextSnapshot,
+  type LogTailResponse,
+  type RescueKillTreeResult,
+  type TelemetrySnapshot,
+  type TelemetryTask,
+} from "../../src/shared";
+import { LiveLogDrawer } from "../../src/ui/components/LiveLogDrawer";
+import { TelemetryWorkspace } from "../../src/ui/components/TelemetryWorkspace";
+
+const originalExecCommandDescriptor = Object.getOwnPropertyDescriptor(document, "execCommand");
+
+afterEach(() => {
+  cleanup();
+  if (originalExecCommandDescriptor) {
+    Object.defineProperty(document, "execCommand", originalExecCommandDescriptor);
+  } else {
+    Reflect.deleteProperty(document, "execCommand");
+  }
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+const SAMPLE_LOG_PATH =
+  "C:\\Users\\Alice Smith\\.gemini\\antigravity\\brain\\conv-1\\tasks\\task-7.log";
+const SAMPLE_LOG_URI =
+  "file:///C:/Users/Alice%20Smith/.gemini/antigravity/brain/conv-1/tasks/task-7.log";
+
+function makeHostContext(): HostContextSnapshot {
+  return {
+    theme: "dark",
+    displayMode: "inline",
+    platform: "win32",
+    maxHeight: 800,
+  };
+}
+
+const AUX_CAPABILITIES: HostCapabilitiesSnapshot = {
+  serverTools: true,
+  message: true,
+  updateModelContext: true,
+  openLinks: true,
+  toggleAuxPane: "unprobed",
+};
+
+const GLOBAL_CAPABILITIES: HostCapabilitiesSnapshot = {
+  serverTools: true,
+  message: false,
+  updateModelContext: false,
+  openLinks: true,
+  toggleAuxPane: "unavailable_global",
+};
+
+function makeDeadlockHealth(
+  overrides: Partial<NonNullable<TelemetryTask["health"]>> = {},
+): NonNullable<TelemetryTask["health"]> {
+  return {
+    healthState: "SUSPECTED_DEADLOCK",
+    rootCause: "GRANDCHILD_HANDLE_LEAK",
+    wakeupNeeded: true,
+    wakeupReason: "deadlock_detected",
+    probeMode: "win32_cim",
+    probeConfidence: "high",
+    processTree: {
+      rootPid: 18420,
+      rootName: "node.exe",
+      rootCreationDateIso: "2026-11-28T10:00:01.000Z",
+      rootCommandLineRedacted: "node C:\\Users\\<USER>\\app\\server.js --token=<REDACTED>",
+      descendantPids: [19102],
+      orphanPids: [19102, 19144],
+      pidCreationDates: {
+        "18420": "2026-11-28T10:00:01.000Z",
+        "19102": "2026-11-28T10:00:02.000Z",
+        "19144": "2026-11-28T10:00:03.000Z",
+      },
+      totalProcessCount: 3,
+      hasOrphanGrandchild: true,
+    },
+    listeningPorts: [
+      { localAddress: "127.0.0.1", localPort: 3000, owningProcess: 19102, state: "Listen" },
+    ],
+    consecutiveZeroGrowth: 2,
+    evaluatedAt: "2026-11-28T10:02:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeDeadlockTask(overrides: Partial<TelemetryTask> = {}): TelemetryTask {
+  return {
+    taskKey: "conv-1/task-7",
+    conversationId: "conv-1111-2222-3333",
+    taskStepIndex: 7,
+    title: "Stuck Dev Server",
+    commandLine: "node C:\\Users\\Alice Smith\\app\\server.js --token=secret-xyz-999",
+    startedAt: "2026-11-28T10:00:00.000Z",
+    status: "silent",
+    logPath: SAMPLE_LOG_PATH,
+    logFileUri: SAMPLE_LOG_URI,
+    logExists: true,
+    logBytes: 4096,
+    lastLogGrowthAt: "2026-11-28T10:01:00.000Z",
+    quietDurationMs: 45_000,
+    recentBytesPerSec: 0,
+    undeliveredCount: 0,
+    dualSource: {
+      lsRunState: "RUN_STATE_RUNNING",
+      fsStatus: "silent",
+      hasDiscrepancy: false,
+    },
+    health: makeDeadlockHealth(),
+    ...overrides,
+  };
+}
+
+function makeSnapshot(tasks: TelemetryTask[]): TelemetrySnapshot {
+  const bySession = new Map<string, TelemetryTask[]>();
+  for (const task of tasks) {
+    const list = bySession.get(task.conversationId) ?? [];
+    list.push(task);
+    bySession.set(task.conversationId, list);
+  }
+
+  return {
+    schemaVersion: 1,
+    generatedAt: "2026-11-28T10:02:05.000Z",
+    windowHours: 24,
+    maxSessions: 20,
+    conversationStatus: {
+      mode: "ls_and_fs",
+      lastAttemptAt: "2026-11-28T10:02:00.000Z",
+      lastSuccessAt: "2026-11-28T10:02:00.000Z",
+      endpoint: "http://localhost:5387",
+    },
+    summary: {
+      activeSessionCount: bySession.size,
+      totalTaskCount: tasks.length,
+      runningTaskCount: tasks.filter((t) => t.status === "running").length,
+      silentTaskCount: tasks.filter((t) => t.status === "silent").length,
+      discrepancyCount: tasks.filter((t) => t.dualSource.hasDiscrepancy).length,
+      undeliveredCount: 0,
+    },
+    sessions: Array.from(bySession.entries()).map(([conversationId, sessionTasks]) => ({
+      conversationId,
+      title: "Rescue Test Session",
+      lsRunState: "RUN_STATE_RUNNING",
+      lastActivityAt: "2026-11-28T10:02:00.000Z",
+      undeliveredCount: 0,
+      subagents: [],
+      tasks: sessionTasks,
+    })),
+    tasks,
+  };
+}
+
+describe("Phase 6 Rescue Actions (TaskActionBar, KillConfirmBar, Open Raw Log, Wakeup & Redacted Reports)", () => {
+  it("enforces D-01 kill eligibility, 3-surface button gating, and zero nested <button> elements", () => {
+    const eligibleDeadlock = makeDeadlockTask({ taskKey: "t:deadlock", taskStepIndex: 1 });
+    const lowConfidenceDeadlock = makeDeadlockTask({
+      taskKey: "t:low-conf",
+      taskStepIndex: 2,
+      health: makeDeadlockHealth({ probeConfidence: "low" }),
+    });
+    const activeTask = makeDeadlockTask({
+      taskKey: "t:active",
+      taskStepIndex: 3,
+      status: "running",
+      health: makeDeadlockHealth({
+        healthState: "ACTIVE",
+        wakeupNeeded: false,
+      }),
+    });
+    const approvalTask = makeDeadlockTask({
+      taskKey: "t:approval",
+      taskStepIndex: 4,
+      isApprovalPending: true,
+      health: makeDeadlockHealth({
+        healthState: "NEEDS_APPROVAL",
+        rootCause: "APPROVAL_GATE",
+        wakeupNeeded: false,
+      }),
+    });
+    const silentComputingTask = makeDeadlockTask({
+      taskKey: "t:computing",
+      taskStepIndex: 5,
+      health: makeDeadlockHealth({
+        healthState: "SILENT_COMPUTING",
+        wakeupNeeded: false,
+      }),
+    });
+
+    const snapshot = makeSnapshot([
+      eligibleDeadlock,
+      lowConfidenceDeadlock,
+      activeTask,
+      approvalTask,
+      silentComputingTask,
+    ]);
+
+    const { container, rerender } = render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={snapshot}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+      />,
+    );
+
+    // Zero nested <button> anywhere in DOM.
+    expect(container.querySelector("button button")).toBeNull();
+
+    // Only the high-confidence SUSPECTED_DEADLOCK task shows Terminate Process Tree.
+    expect(screen.getAllByRole("button", { name: "Terminate Process Tree" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Open Raw Log" })).toHaveLength(5);
+    expect(screen.getAllByRole("button", { name: "Wakeup Session" })).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Copy Markdown Report" })).toHaveLength(5);
+
+    // Global surface hides Open Raw Log, degrades Wakeup -> Copy Wakeup Prompt, retains Terminate Process Tree & Copy Markdown.
+    rerender(
+      <TelemetryWorkspace
+        surface="global"
+        hostContext={makeHostContext()}
+        snapshot={snapshot}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={GLOBAL_CAPABILITIES}
+      />,
+    );
+    expect(container.querySelector("button button")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open Raw Log" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Wakeup Session" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Copy Wakeup Prompt" })).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Terminate Process Tree" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Copy Markdown Report" })).toHaveLength(5);
+
+    // Inline surface retains ONLY Copy Markdown Report (compact, zero destructive or wakeup buttons).
+    rerender(
+      <TelemetryWorkspace
+        surface="inline"
+        hostContext={makeHostContext()}
+        snapshot={snapshot}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+      />,
+    );
+    expect(container.querySelector("button button")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open Raw Log" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Wakeup Session" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Terminate Process Tree" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Copy Markdown Report" })).toHaveLength(5);
+  });
+
+  it("expands inline KillConfirmBar (one card at a time), handles Keep Process, Confirm Kill Tree, cleared/128 receipt, and guardrail-blocked receipt", async () => {
+    const taskA = makeDeadlockTask({ taskKey: "kill:A", taskStepIndex: 1, title: "Deadlock A" });
+    const taskB = makeDeadlockTask({ taskKey: "kill:B", taskStepIndex: 2, title: "Deadlock B" });
+
+    const clearedResult: RescueKillTreeResult = {
+      ok: true,
+      status: "killed",
+      taskKey: "kill:A",
+      conversationId: taskA.conversationId,
+      platform: "win32",
+      summary: "Terminated process tree.",
+      pidResults: [
+        { pid: 18420, name: "node.exe", status: "killed", exitCode: 0 },
+        { pid: 19102, name: "node.exe", status: "already_exited", exitCode: 128 },
+      ],
+      auditLogged: true,
+      executedAt: "2026-11-28T10:03:00.000Z",
+    };
+
+    const blockedResult: RescueKillTreeResult = {
+      ok: false,
+      status: "blocked",
+      taskKey: "kill:B",
+      conversationId: taskB.conversationId,
+      platform: "win32",
+      guardCode: "GUARD_CREATION_DATE_MISMATCH",
+      summary: "Guardrail blocked process tree termination.",
+      pidResults: [
+        {
+          pid: 18420,
+          name: "node.exe",
+          status: "blocked",
+          guardCode: "GUARD_CREATION_DATE_MISMATCH",
+          detail: "PID reused after snapshot",
+        },
+      ],
+      auditLogged: true,
+      executedAt: "2026-11-28T10:03:05.000Z",
+    };
+
+    const onKillProcessTree = vi
+      .fn()
+      .mockResolvedValueOnce(clearedResult)
+      .mockResolvedValueOnce(blockedResult);
+    const onSendWakeupMessage = vi.fn().mockResolvedValue({ ok: true });
+    const onRefresh = vi.fn();
+
+    const { container } = render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([taskA, taskB])}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={onRefresh}
+        capabilities={AUX_CAPABILITIES}
+        onKillProcessTree={onKillProcessTree}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    const itemA = container.querySelector(
+      `[data-task-item="${getTaskCompositeId(taskA)}"]`,
+    ) as HTMLElement;
+    const itemB = container.querySelector(
+      `[data-task-item="${getTaskCompositeId(taskB)}"]`,
+    ) as HTMLElement;
+    const killBtnA = within(itemA).getByRole("button", { name: "Terminate Process Tree" });
+    const killBtnB = within(itemB).getByRole("button", { name: "Terminate Process Tree" });
+
+    // Open confirm bar for task A, verify details & Keep Process closes it.
+    fireEvent.click(killBtnA);
+    expect(container.querySelector("button button")).toBeNull();
+    const confirmBarA = screen.getByTestId("kill-confirm-bar");
+    expect(confirmBarA.textContent).toContain("Terminate Process Tree?");
+    expect(confirmBarA.textContent).toContain("Confidence: HIGH");
+    expect(confirmBarA.textContent).toContain("18420 (orphan ×2: 19102, 19144)");
+    expect(confirmBarA.textContent).toContain(":3000");
+
+    fireEvent.click(within(confirmBarA).getByRole("button", { name: "Keep Process" }));
+    expect(screen.queryByTestId("kill-confirm-bar")).toBeNull();
+
+    // Open confirm bar on task A, then click task B -> only 1 confirm bar open at a time.
+    fireEvent.click(killBtnA);
+    fireEvent.click(killBtnB);
+    expect(screen.getAllByTestId("kill-confirm-bar")).toHaveLength(1);
+
+    // Switch back to task A and confirm kill -> cleared receipt with Wakeup Session CTA.
+    fireEvent.click(killBtnA);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm Kill Tree" }));
+    });
+
+    expect(onKillProcessTree).toHaveBeenCalledWith({
+      taskKey: "kill:A",
+      conversationId: taskA.conversationId,
+      targetPids: [18420, 19102, 19144],
+    });
+    const receiptA = screen.getByTestId("kill-receipt-bar");
+    expect(receiptA.textContent).toContain(
+      "Process tree cleared (1 terminated, 1 already exited).",
+    );
+
+    // Trigger Wakeup Session from cleared receipt.
+    await act(async () => {
+      fireEvent.click(within(receiptA).getByRole("button", { name: "Wakeup Session" }));
+    });
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(receiptA).getByRole("button", { name: "Dismiss Receipt" }));
+    expect(screen.queryByTestId("kill-receipt-bar")).toBeNull();
+
+    // Trigger blocked kill on task B -> guardrail receipt with Refresh Telemetry.
+    fireEvent.click(killBtnB);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm Kill Tree" }));
+    });
+    const receiptB = screen.getByTestId("kill-receipt-bar");
+    expect(receiptB.textContent).toContain(
+      "Guardrail blocked PID 18420: GUARD_CREATION_DATE_MISMATCH (PID reused after snapshot)",
+    );
+    fireEvent.click(within(receiptB).getByRole("button", { name: "Refresh Telemetry" }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("calls openRawLogInAuxPane with file:/// URI and falls back to LiveLogDrawer with notice on rejection", async () => {
+    const task = makeDeadlockTask();
+    const onSelectTask = vi.fn();
+    const onOpenRawLogInAuxPane = vi.fn().mockResolvedValueOnce({
+      opened: false,
+      fallbackToDrawer: true,
+      reason: "METHOD_NOT_FOUND",
+    });
+
+    render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task])}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={onSelectTask}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onOpenRawLogInAuxPane={onOpenRawLogInAuxPane}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Open Raw Log" }));
+    });
+
+    expect(onOpenRawLogInAuxPane).toHaveBeenCalledWith(SAMPLE_LOG_URI);
+    expect(onSelectTask).toHaveBeenCalledWith(task);
+    expect(screen.getByTestId("workspace-status-notice").textContent).toContain(
+      "Side pane file view unavailable — opened embedded log drawer instead.",
+    );
+  });
+
+  it("copies redacted Markdown and JSON reports (reusing drawer buffer or fetching via Lane B) and shows clipboard fallback on sandbox block", async () => {
+    const task = makeDeadlockTask();
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    const onReadLogTail = vi.fn(
+      async (): Promise<LogTailResponse> => ({
+        ok: true,
+        logPath: SAMPLE_LOG_PATH,
+        content:
+          "\x1b[31mError in C:\\Users\\Alice Smith\\app.ts\x1b[0m\nAuthorization: Bearer top-secret-999\n",
+        startOffset: 0,
+        endOffset: 96,
+        totalBytes: 96,
+        prevOffset: 0,
+        hasEarlier: false,
+        truncated: false,
+        chunkBytes: 12_288,
+      }),
+    );
+
+    const { rerender } = render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task])}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onReadLogTail={onReadLogTail}
+      />,
+    );
+
+    // Drawer closed -> fetches tail on-demand via Lane B and copies redacted Markdown.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy Markdown Report" }));
+    });
+
+    expect(onReadLogTail).toHaveBeenCalledTimes(1);
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+    const mdText = writeTextMock.mock.calls[0][0] as string;
+    expect(mdText).toContain("## AGY Vitals Diagnostic Report");
+    expect(mdText).toContain("C:\\Users\\<USER>\\app.ts");
+    expect(mdText).not.toContain("Alice Smith");
+    expect(mdText).not.toContain("top-secret-999");
+
+    // Drawer open -> Copy JSON Report reuses in-memory buffer (0 additional RPCs).
+    onReadLogTail.mockClear();
+    writeTextMock.mockClear();
+
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task])}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={getTaskCompositeId(task)}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onReadLogTail={onReadLogTail}
+        drawerContentTaskId={getTaskCompositeId(task)}
+        drawerContentText={"In-memory C:\\Users\\Alice Smith\\secret.log\n"}
+        renderDrawer={(selected, opts) => (
+          <LiveLogDrawer
+            task={selected}
+            surface="aux_pane"
+            layoutMode={opts.mode}
+            content={"In-memory C:\\Users\\Alice Smith\\secret.log\n"}
+            startOffset={0}
+            endOffset={42}
+            totalBytes={42}
+            hasEarlier={false}
+            truncated={false}
+            loadingInitial={false}
+            loadingEarlier={false}
+            errorCode={null}
+            autoFollow={true}
+            onAutoFollowChange={vi.fn()}
+            onLoadEarlier={vi.fn()}
+            onRefresh={vi.fn()}
+            onClose={opts.onClose}
+            onCopyJsonReport={opts.onCopyJsonReport}
+            copiedJsonFeedback={opts.copiedJsonFeedback}
+            canOpenRawLog={opts.canOpenRawLog}
+            onOpenRawLog={opts.onOpenRawLog}
+            clipboardFallback={opts.clipboardFallback}
+            onDismissClipboardFallback={opts.onDismissClipboardFallback}
+          />
+        )}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy JSON Report" }));
+    });
+
+    expect(onReadLogTail).not.toHaveBeenCalled();
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+    const parsedJson = JSON.parse(writeTextMock.mock.calls[0][0] as string) as {
+      healthState: string;
+      logTail: string;
+    };
+    expect(parsedJson.healthState).toBe("SUSPECTED_DEADLOCK");
+    expect(parsedJson.logTail).toContain("C:\\Users\\<USER>\\secret.log");
+    expect(parsedJson.logTail).not.toContain("Alice Smith");
+
+    // Clipboard blocked while drawer is open -> Copy Markdown, Copy JSON, and Copy Redacted Log
+    // all render inside the task's LiveLogDrawer (never at the top of the workspace) with Dismiss Notice.
+    const execCommandMock = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, "execCommand", {
+      value: execCommandMock,
+      configurable: true,
+    });
+    writeTextMock.mockRejectedValue(new Error("NotAllowedError"));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy Markdown Report" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("drawer-clipboard-fallback")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("workspace-clipboard-fallback")).toBeNull();
+    expect(screen.queryByTestId("task-clipboard-fallback")).toBeNull();
+    const mdFallbackArea = screen.getByLabelText(
+      "Redacted Markdown report fallback preview",
+    ) as HTMLTextAreaElement;
+    expect(mdFallbackArea.readOnly).toBe(true);
+    expect(mdFallbackArea.value).not.toContain("Alice Smith");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy JSON Report" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Redacted JSON report fallback preview")).toBeTruthy();
+    });
+    expect(screen.getAllByTestId("drawer-clipboard-fallback")).toHaveLength(1);
+    expect(screen.queryByTestId("workspace-clipboard-fallback")).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy Redacted Log" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Redacted log fallback preview")).toBeTruthy();
+    });
+    expect(screen.getAllByTestId("drawer-clipboard-fallback")).toHaveLength(1);
+    expect(screen.queryByTestId("workspace-clipboard-fallback")).toBeNull();
+
+    fireEvent.click(
+      within(screen.getByTestId("drawer-clipboard-fallback")).getByRole("button", {
+        name: "Dismiss Notice",
+      }),
+    );
+    expect(screen.queryByTestId("drawer-clipboard-fallback")).toBeNull();
+
+    // Drawer closed -> Copy Markdown Report renders fallback inside the task's footerSlot, not workspace top.
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task])}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onReadLogTail={onReadLogTail}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy Markdown Report" }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("task-clipboard-fallback")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("workspace-clipboard-fallback")).toBeNull();
+    const footerSlot = screen.getByTestId("task-footer-slot");
+    expect(
+      within(footerSlot).getByLabelText("Redacted Markdown report fallback preview"),
+    ).toBeTruthy();
+    fireEvent.click(within(footerSlot).getByRole("button", { name: "Dismiss Notice" }));
+    expect(screen.queryByTestId("task-clipboard-fallback")).toBeNull();
+  });
+
+  it("handles Wakeup Session on aux_pane (with copy fallback on error) and Copy Wakeup Prompt on global", async () => {
+    const task = makeDeadlockTask();
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    const onSendWakeupMessage = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ ok: false, errorCode: "HOST_REJECTED_MESSAGE" });
+
+    const { rerender } = render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task])}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Wakeup Session" }));
+    });
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(1);
+    const sentPrompt = onSendWakeupMessage.mock.calls[0][0] as string;
+    expect(sentPrompt.length).toBeLessThanOrEqual(600);
+    expect(sentPrompt).not.toContain("Alice Smith");
+    expect(screen.getByTestId("workspace-status-notice").textContent).toContain("Wakeup Sent");
+
+    // Second click rejects -> copies prompt and notifies user.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Wakeup Session" }));
+    });
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("workspace-status-notice").textContent).toContain(
+      "Unable to send wakeup (HOST_REJECTED_MESSAGE) — copied wakeup prompt instead.",
+    );
+
+    // Global surface directly copies wakeup prompt without calling sendMessage.
+    writeTextMock.mockClear();
+    onSendWakeupMessage.mockClear();
+    rerender(
+      <TelemetryWorkspace
+        surface="global"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task])}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={GLOBAL_CAPABILITIES}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy Wakeup Prompt" }));
+    });
+    expect(onSendWakeupMessage).not.toHaveBeenCalled();
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("workspace-status-notice").textContent).toContain(
+      "Copied Wakeup Prompt",
+    );
+  });
+});

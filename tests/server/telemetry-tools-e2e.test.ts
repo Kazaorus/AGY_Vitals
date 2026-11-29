@@ -1,0 +1,676 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Client } from "@modelcontextprotocol/client";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ServerRuntimeConfig } from "../../src/server/cli";
+import { createVitalsServer } from "../../src/server/mcp/create-server";
+import { TelemetryService } from "../../src/server/telemetry/telemetry-service";
+import {
+  type BridgeEvent,
+  DEFAULT_UI_PREFS,
+  EVENTS_LOG_FILENAME,
+  HEALTH_SNAP_FILENAME,
+  isHealthSnapshot,
+  isLogTailResponse,
+  isTelemetrySnapshot,
+  isUiPrefs,
+  LOG_TAIL_DEFAULT_CHUNK_BYTES,
+  MAX_LOG_TAIL_RESPONSE_BYTES,
+  MCP_TOOL_NAMES,
+  UI_PREFS_FILENAME,
+  type UiPrefs,
+} from "../../src/shared/index";
+
+const FIXTURES_DIR = path.resolve(import.meta.dirname, "..", "fixtures", "telemetry");
+const CONV_ID = "11111111-1111-4111-8111-111111111111";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void>> = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function seedFixtureConversation(
+  brainRoot: string,
+  options: { clearPendingApproval?: boolean } = {},
+): Promise<{
+  task3LogPath: string;
+  task7LogPath: string;
+}> {
+  const sysGenDir = path.join(brainRoot, CONV_ID, ".system_generated");
+  const logsDir = path.join(sysGenDir, "logs");
+  const tasksDir = path.join(sysGenDir, "tasks");
+  const subagentsDir = path.join(sysGenDir, "subagents");
+  const undeliveredDir = path.join(sysGenDir, "messages", "undelivered");
+
+  await Promise.all([
+    fs.mkdir(logsDir, { recursive: true }),
+    fs.mkdir(tasksDir, { recursive: true }),
+    fs.mkdir(subagentsDir, { recursive: true }),
+    fs.mkdir(undeliveredDir, { recursive: true }),
+  ]);
+
+  const [transcriptRaw, ansiLogRaw, subagentRaw] = await Promise.all([
+    fs.readFile(path.join(FIXTURES_DIR, "transcript-sample.jsonl"), "utf8"),
+    fs.readFile(path.join(FIXTURES_DIR, "task-log-ansi-sample.log"), "utf8"),
+    fs.readFile(path.join(FIXTURES_DIR, "subagent-sample.json"), "utf8"),
+  ]);
+
+  const transcriptContent = options.clearPendingApproval
+    ? `${transcriptRaw.trimEnd()}\n{"step_index":11,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T01:07:30Z","content":"Proceed"}\n`
+    : transcriptRaw;
+
+  const subagents = JSON.parse(subagentRaw) as Array<{ conversationId: string }>;
+  const task3LogPath = path.join(tasksDir, "task-3.log");
+  const task7LogPath = path.join(tasksDir, "task-7.log");
+
+  await Promise.all([
+    fs.writeFile(path.join(logsDir, "transcript.jsonl"), transcriptContent, "utf8"),
+    fs.writeFile(task3LogPath, ansiLogRaw, "utf8"),
+    fs.writeFile(task7LogPath, "Build failed with 1 error.\n", "utf8"),
+    fs.writeFile(
+      path.join(subagentsDir, `${subagents[0].conversationId}.json`),
+      JSON.stringify(subagents[0]),
+      "utf8",
+    ),
+    // Undelivered message file has no .json extension in Antigravity brain storage.
+    fs.writeFile(path.join(undeliveredDir, "deadbeef-0000-4000-8000-000000000001"), "{}", "utf8"),
+  ]);
+
+  return { task3LogPath, task7LogPath };
+}
+
+async function createConnectedTelemetryServer(options?: {
+  env?: NodeJS.ProcessEnv;
+  fetchFn?: typeof fetch;
+  enableChokidar?: boolean;
+}) {
+  const pluginRoot = await makeTempDir("agy-vitals-telem-root-");
+  const dataDir = await makeTempDir("agy-vitals-telem-data-");
+  const brainRoot = await makeTempDir("agy-vitals-telem-brain-");
+  await fs.mkdir(path.join(pluginRoot, "dist", "ui"), { recursive: true });
+  await fs.writeFile(
+    path.join(pluginRoot, "dist", "ui", "app.html"),
+    "<!doctype html><html><body>Telemetry Test</body></html>",
+    "utf8",
+  );
+
+  const config: ServerRuntimeConfig = {
+    dataDir,
+    pluginRoot,
+    brainRoot,
+    env: options?.env ?? {},
+  };
+
+  const telemetryService = new TelemetryService({
+    brainRoot,
+    dataDir,
+    env: config.env,
+    fetchFn: options?.fetchFn,
+    enableChokidar: options?.enableChokidar ?? false,
+  });
+
+  const server = createVitalsServer(config, {
+    telemetryService,
+    autoStartTelemetry: false,
+  });
+  const client = new Client({ name: "telemetry-e2e-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  cleanups.push(async () => {
+    await client.close();
+    await server.close();
+  });
+
+  return { client, server, telemetryService, dataDir, brainRoot };
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop();
+    if (cleanup) {
+      await cleanup();
+    }
+  }
+  vi.restoreAllMocks();
+  await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+});
+
+describe("Phase 2 Telemetry MCP tools end-to-end", () => {
+  it("fuses Hook events.jsonl, ConversationService, and .system_generated telemetry into vitals_list_tasks and health-snap.json", async () => {
+    const mockFetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          conversations: [
+            {
+              id: CONV_ID,
+              annotations: { title: "Phase 2 E2E Session" },
+              state: {
+                runState: "RUN_STATE_RUNNING",
+                updateTime: "2026-11-27T01:08:00.000Z",
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const { client, dataDir, brainRoot } = await createConnectedTelemetryServer({
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: "localhost:5387",
+        ANTIGRAVITY_CSRF_TOKEN: "csrf_e2e_token_12345",
+      },
+      fetchFn: mockFetch,
+    });
+
+    await seedFixtureConversation(brainRoot, { clearPendingApproval: true });
+
+    const hookEvent: BridgeEvent = {
+      schemaVersion: 1,
+      ts: "2026-11-27T01:00:02.500Z",
+      hookEventName: "PreToolUse",
+      conversationId: CONV_ID,
+      stepIdx: 3,
+      toolCallId: "call-e2e-task-3",
+      toolName: "run_command",
+      commandPreview: "npm test",
+      decision: "allow",
+    };
+    await fs.writeFile(
+      path.join(dataDir, EVENTS_LOG_FILENAME),
+      `${JSON.stringify(hookEvent)}\n`,
+      "utf8",
+    );
+
+    const result = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "aux_pane" },
+    });
+
+    expect(result.isError).not.toBe(true);
+    expect(isTelemetrySnapshot(result.structuredContent)).toBe(true);
+    if (!isTelemetrySnapshot(result.structuredContent)) {
+      return;
+    }
+
+    const snapshot = result.structuredContent;
+    expect(snapshot.conversationStatus.mode).toBe("ls_and_fs");
+    expect(snapshot.summary.activeSessionCount).toBe(1);
+    expect(snapshot.summary.undeliveredCount).toBe(1);
+    expect(snapshot.summary.discrepancyCount).toBeGreaterThan(0);
+
+    const task3 = snapshot.tasks.find((task) => task.taskKey === `${CONV_ID}/task-3`);
+    expect(task3).toBeDefined();
+    expect(task3?.status).toBe("completed");
+    expect(task3?.hookToolCallId).toBe("call-e2e-task-3");
+    expect(task3?.dualSource.hasDiscrepancy).toBe(true);
+    expect(task3?.dualSource.discrepancy?.label).toBe("LS: RUNNING / FS: Completed");
+
+    const task7 = snapshot.tasks.find((task) => task.taskKey === `${CONV_ID}/task-7`);
+    expect(task7?.status).toBe("failed");
+    expect(task7?.dualSource.discrepancy?.label).toBe("LS: RUNNING / FS: Failed");
+
+    const healthSnapRaw = await fs.readFile(path.join(dataDir, HEALTH_SNAP_FILENAME), "utf8");
+    const healthSnap: unknown = JSON.parse(healthSnapRaw);
+    expect(isHealthSnapshot(healthSnap)).toBe(true);
+    if (isHealthSnapshot(healthSnap)) {
+      expect(healthSnap.revision).toBe(1);
+      expect(healthSnap.activeSessionCount).toBe(1);
+      expect(healthSnap.discrepancyCount).toBeGreaterThan(0);
+    }
+  });
+
+  it("enforces < 64 KB budget, earlier/follow pagination, truncation reset, and brainRoot path guard on vitals_read_log_tail", async () => {
+    const { client, brainRoot } = await createConnectedTelemetryServer();
+    const { task3LogPath } = await seedFixtureConversation(brainRoot);
+
+    const lines: string[] = [];
+    for (let i = 0; i < 1200; i += 1) {
+      lines.push(
+        `[line-${String(i).padStart(4, "0")}] 0123456789abcdef0123456789abcdef0123456789abcdef`,
+      );
+    }
+    const bigLog = `${lines.join("\n")}\n`;
+    await fs.writeFile(task3LogPath, bigLog, "utf8");
+    const initialSize = Buffer.byteLength(bigLog, "utf8");
+    expect(initialSize).toBeGreaterThan(64 * 1024);
+
+    // 1. Initial tail load (32 KB default)
+    const tailRes = await client.callTool({
+      name: MCP_TOOL_NAMES.READ_LOG_TAIL,
+      arguments: {
+        logPath: task3LogPath,
+        mode: "tail",
+        chunkBytes: LOG_TAIL_DEFAULT_CHUNK_BYTES,
+      },
+    });
+    expect(tailRes.isError).not.toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(tailRes), "utf8")).toBeLessThan(
+      MAX_LOG_TAIL_RESPONSE_BYTES,
+    );
+    expect(isLogTailResponse(tailRes.structuredContent)).toBe(true);
+    if (!isLogTailResponse(tailRes.structuredContent)) {
+      return;
+    }
+
+    const tailPayload = tailRes.structuredContent;
+    expect(tailPayload.ok).toBe(true);
+    expect(tailPayload.hasEarlier).toBe(true);
+    expect(tailPayload.endOffset).toBe(initialSize);
+    expect(tailPayload.content).toContain("line-1199");
+
+    // 2. Load earlier 32 KB chunk
+    const earlierRes = await client.callTool({
+      name: MCP_TOOL_NAMES.READ_LOG_TAIL,
+      arguments: {
+        logPath: task3LogPath,
+        mode: "earlier",
+        cursorOffset: tailPayload.startOffset,
+        chunkBytes: LOG_TAIL_DEFAULT_CHUNK_BYTES,
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(earlierRes), "utf8")).toBeLessThan(
+      MAX_LOG_TAIL_RESPONSE_BYTES,
+    );
+    expect(isLogTailResponse(earlierRes.structuredContent)).toBe(true);
+    if (!isLogTailResponse(earlierRes.structuredContent)) {
+      return;
+    }
+    expect(earlierRes.structuredContent.ok).toBe(true);
+    expect(earlierRes.structuredContent.endOffset).toBe(tailPayload.startOffset);
+
+    // 3. Follow appended output
+    await fs.appendFile(task3LogPath, "[line-1200] newly streamed line\n", "utf8");
+    const followRes = await client.callTool({
+      name: MCP_TOOL_NAMES.READ_LOG_TAIL,
+      arguments: {
+        logPath: task3LogPath,
+        mode: "follow",
+        cursorOffset: tailPayload.endOffset,
+      },
+    });
+    expect(isLogTailResponse(followRes.structuredContent)).toBe(true);
+    if (isLogTailResponse(followRes.structuredContent)) {
+      expect(followRes.structuredContent.ok).toBe(true);
+      expect(followRes.structuredContent.truncated).toBe(false);
+      expect(followRes.structuredContent.content).toContain("[line-1200] newly streamed line");
+    }
+
+    // 4. Truncation reset when log file shrinks below cursorOffset
+    await fs.writeFile(task3LogPath, "rotated log line 0\n", "utf8");
+    const rotatedRes = await client.callTool({
+      name: MCP_TOOL_NAMES.READ_LOG_TAIL,
+      arguments: {
+        logPath: task3LogPath,
+        mode: "follow",
+        cursorOffset: tailPayload.endOffset,
+      },
+    });
+    expect(isLogTailResponse(rotatedRes.structuredContent)).toBe(true);
+    if (isLogTailResponse(rotatedRes.structuredContent)) {
+      expect(rotatedRes.structuredContent.ok).toBe(true);
+      expect(rotatedRes.structuredContent.truncated).toBe(true);
+      expect(rotatedRes.structuredContent.startOffset).toBe(0);
+      expect(rotatedRes.structuredContent.content).toBe("rotated log line 0\n");
+    }
+
+    // 5. Reject out-of-bounds path traversal
+    const outsidePath = path.join(os.tmpdir(), "outside-brain-root.log");
+    const escapeRes = await client.callTool({
+      name: MCP_TOOL_NAMES.READ_LOG_TAIL,
+      arguments: {
+        logPath: outsidePath,
+        mode: "tail",
+      },
+    });
+    expect(isLogTailResponse(escapeRes.structuredContent)).toBe(true);
+    if (isLogTailResponse(escapeRes.structuredContent)) {
+      expect(escapeRes.structuredContent.ok).toBe(false);
+      expect(escapeRes.structuredContent.errorCode).toBe("PATH_OUTSIDE_BRAIN_ROOT");
+    }
+  });
+
+  it("gracefully degrades to fs_only when LS is unreachable and recovers on vitals_retry_conversation", async () => {
+    let lsHealthy = false;
+    const mockFetch = vi.fn(async () => {
+      if (!lsHealthy) {
+        throw new Error("connect ECONNREFUSED 127.0.0.1:5387");
+      }
+      return new Response(
+        JSON.stringify({
+          conversations: [
+            {
+              id: CONV_ID,
+              annotations: { title: "Recovered LS Session" },
+              state: { runState: "RUN_STATE_RUNNING" },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const { client, brainRoot } = await createConnectedTelemetryServer({
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: "localhost:5387",
+        ANTIGRAVITY_CSRF_TOKEN: "csrf_retry_token",
+      },
+      fetchFn: mockFetch,
+    });
+    await seedFixtureConversation(brainRoot, { clearPendingApproval: true });
+
+    const degradedRes = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: {},
+    });
+    expect(degradedRes.isError).not.toBe(true);
+    expect(isTelemetrySnapshot(degradedRes.structuredContent)).toBe(true);
+    if (!isTelemetrySnapshot(degradedRes.structuredContent)) {
+      return;
+    }
+    expect(degradedRes.structuredContent.conversationStatus.mode).toBe("fs_only");
+    expect(degradedRes.structuredContent.conversationStatus.degradedReason).toBe("unreachable");
+    expect(degradedRes.structuredContent.tasks.length).toBeGreaterThan(0);
+
+    // Flip LS healthy and manually retry via vitals_retry_conversation (bypasses cooldown).
+    lsHealthy = true;
+    const retryRes = await client.callTool({
+      name: MCP_TOOL_NAMES.RETRY_CONVERSATION,
+      arguments: { surface: "aux_pane" },
+    });
+    expect(retryRes.isError).not.toBe(true);
+    expect(isTelemetrySnapshot(retryRes.structuredContent)).toBe(true);
+    if (!isTelemetrySnapshot(retryRes.structuredContent)) {
+      return;
+    }
+    expect(retryRes.structuredContent.conversationStatus.mode).toBe("ls_and_fs");
+    expect(retryRes.structuredContent.summary.discrepancyCount).toBeGreaterThan(0);
+  });
+
+  it("closes TelemetryWatcher chokidar handles and reconcile intervals cleanly on server.close()", async () => {
+    const pluginRoot = await makeTempDir("agy-vitals-close-root-");
+    const dataDir = await makeTempDir("agy-vitals-close-data-");
+    const brainRoot = await makeTempDir("agy-vitals-close-brain-");
+    await fs.mkdir(path.join(pluginRoot, "dist", "ui"), { recursive: true });
+    await fs.writeFile(path.join(pluginRoot, "dist", "ui", "app.html"), "<html></html>", "utf8");
+    await seedFixtureConversation(brainRoot, { clearPendingApproval: true });
+
+    const service = new TelemetryService({
+      brainRoot,
+      dataDir,
+      env: {},
+      enableChokidar: true,
+      reconcileIntervalMs: 5_000,
+    });
+    const closeSpy = vi.spyOn(service, "close");
+
+    const server = createVitalsServer(
+      {
+        dataDir,
+        pluginRoot,
+        brainRoot,
+        env: {},
+      },
+      { telemetryService: service, autoStartTelemetry: true },
+    );
+
+    const client = new Client({ name: "close-test-client", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const listRes = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: {},
+    });
+    expect(listRes.isError).not.toBe(true);
+
+    await client.close();
+    await server.close();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+
+    // Idempotent second dispose/close should not throw.
+    await expect(service.dispose()).resolves.toBeUndefined();
+  });
+});
+
+describe("Phase 5 UI preferences MCP tools & hasPendingApproval E2E", () => {
+  it("persists vitals_update_prefs across server restarts and resets with resetToDefaults", async () => {
+    const pluginRoot = await makeTempDir("agy-vitals-p5-prefs-root-");
+    const dataDir = await makeTempDir("agy-vitals-p5-prefs-data-");
+    const brainRoot = await makeTempDir("agy-vitals-p5-prefs-brain-");
+    await fs.mkdir(path.join(pluginRoot, "dist", "ui"), { recursive: true });
+    await fs.writeFile(path.join(pluginRoot, "dist", "ui", "app.html"), "<html></html>", "utf8");
+
+    const openSession = async () => {
+      const config: ServerRuntimeConfig = { dataDir, pluginRoot, brainRoot, env: {} };
+      const telemetryService = new TelemetryService({
+        brainRoot,
+        dataDir,
+        env: {},
+        enableChokidar: false,
+      });
+      const server = createVitalsServer(config, {
+        telemetryService,
+        autoStartTelemetry: false,
+      });
+      const client = new Client({ name: "p5-prefs-client", version: "1.0.0" });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      return {
+        client,
+        close: async () => {
+          await client.close();
+          await server.close();
+        },
+      };
+    };
+
+    const s1 = await openSession();
+    try {
+      const initialRes = await s1.client.callTool({
+        name: MCP_TOOL_NAMES.GET_PREFS,
+        arguments: {},
+      });
+      expect(initialRes.isError).not.toBe(true);
+      expect(isUiPrefs(initialRes.structuredContent)).toBe(true);
+      expect(initialRes.structuredContent).toMatchObject(DEFAULT_UI_PREFS);
+
+      const updateRes = await s1.client.callTool({
+        name: MCP_TOOL_NAMES.UPDATE_PREFS,
+        arguments: {
+          silenceThresholdMs: 10_000,
+          deadlockConfirmMs: 25_000,
+          defaultHealthFilter: "alerts",
+          collapseTerminalDefault: false,
+          governanceStrictPreToolUse: false,
+          autoEscalateEnabled: true,
+        },
+      });
+      expect(updateRes.isError).not.toBe(true);
+      expect(isUiPrefs(updateRes.structuredContent)).toBe(true);
+      const updated = updateRes.structuredContent as UiPrefs;
+      expect(updated.silenceThresholdMs).toBe(10_000);
+      expect(updated.deadlockConfirmMs).toBe(25_000);
+      expect(updated.defaultHealthFilter).toBe("alerts");
+      expect(updated.collapseTerminalDefault).toBe(false);
+      expect(updated.governanceStrictPreToolUse).toBe(false);
+      expect(updated.autoEscalateEnabled).toBe(true);
+    } finally {
+      await s1.close();
+    }
+
+    const s2 = await openSession();
+    try {
+      const reloadedRes = await s2.client.callTool({
+        name: MCP_TOOL_NAMES.GET_PREFS,
+        arguments: {},
+      });
+      expect(reloadedRes.isError).not.toBe(true);
+      expect(reloadedRes.structuredContent).toMatchObject({
+        silenceThresholdMs: 10_000,
+        deadlockConfirmMs: 25_000,
+        defaultHealthFilter: "alerts",
+        collapseTerminalDefault: false,
+        governanceStrictPreToolUse: false,
+        autoEscalateEnabled: true,
+      });
+
+      const legacyFilterRes = await s2.client.callTool({
+        name: MCP_TOOL_NAMES.UPDATE_PREFS,
+        arguments: { defaultHealthFilter: "DONE" },
+      });
+      expect(legacyFilterRes.isError).not.toBe(true);
+      expect((legacyFilterRes.structuredContent as UiPrefs).defaultHealthFilter).toBe("terminal");
+
+      const resetRes = await s2.client.callTool({
+        name: MCP_TOOL_NAMES.UPDATE_PREFS,
+        arguments: { resetToDefaults: true },
+      });
+      expect(resetRes.isError).not.toBe(true);
+      expect(resetRes.structuredContent).toMatchObject(DEFAULT_UI_PREFS);
+    } finally {
+      await s2.close();
+    }
+  });
+
+  it("rejects invalid vitals_update_prefs patches without corrupting disk, refreshes thresholds immediately, and forwards hasPendingApproval", async () => {
+    const { client, dataDir, brainRoot } = await createConnectedTelemetryServer();
+    await seedFixtureConversation(brainRoot, { clearPendingApproval: false });
+
+    const sysGenDir = path.join(brainRoot, CONV_ID, ".system_generated");
+    const task12LogPath = path.join(sysGenDir, "tasks", "task-12.log");
+    await fs.writeFile(task12LogPath, "still running quietly\n", "utf8");
+    const twelveSecAgo = new Date(Date.now() - 12_000);
+    await fs.utimes(task12LogPath, twelveSecAgo, twelveSecAgo);
+    await fs.appendFile(
+      path.join(sysGenDir, "logs", "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 12,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: new Date(Date.now() - 14_000).toISOString(),
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-12\nTask Description: silent test task`,
+      })}\n`,
+      "utf8",
+    );
+
+    const approvalConvId = "33333333-3333-4333-8333-333333333333";
+    const approvalLogsDir = path.join(brainRoot, approvalConvId, ".system_generated", "logs");
+    await fs.mkdir(approvalLogsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(approvalLogsDir, "transcript.jsonl"),
+      `${[
+        JSON.stringify({
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(Date.now() - 5_000).toISOString(),
+          content: "Deploy carefully",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: new Date(Date.now() - 2_000).toISOString(),
+          tool_calls: [
+            {
+              name: "ask_question",
+              args: {
+                questions: JSON.stringify([
+                  {
+                    question: "Proceed with release?",
+                    options: ["Yes", "No"],
+                    is_multi_select: false,
+                  },
+                ]),
+              },
+            },
+          ],
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const baselineUpdate = await client.callTool({
+      name: MCP_TOOL_NAMES.UPDATE_PREFS,
+      arguments: {
+        silenceThresholdMs: 15_000,
+        deadlockConfirmMs: 30_000,
+      },
+    });
+    expect(baselineUpdate.isError).not.toBe(true);
+    const prefsDiskBefore = await fs.readFile(path.join(dataDir, UI_PREFS_FILENAME), "utf8");
+
+    const deadlockBelowRes = await client.callTool({
+      name: MCP_TOOL_NAMES.UPDATE_PREFS,
+      arguments: {
+        silenceThresholdMs: 60_000,
+        deadlockConfirmMs: 30_000,
+      },
+    });
+    expect(deadlockBelowRes.isError).toBe(true);
+    expect(JSON.stringify(deadlockBelowRes.content)).toContain(
+      "Deadlock confirmation must be greater than or equal to silence threshold.",
+    );
+
+    const outOfRangeRes = await client.callTool({
+      name: MCP_TOOL_NAMES.UPDATE_PREFS,
+      arguments: { silenceThresholdMs: 2_000 },
+    });
+    expect(outOfRangeRes.isError).toBe(true);
+    expect(JSON.stringify(outOfRangeRes.content)).toContain(
+      "Silence threshold must be between 5 and 120 seconds.",
+    );
+
+    const prefsDiskAfter = await fs.readFile(path.join(dataDir, UI_PREFS_FILENAME), "utf8");
+    expect(prefsDiskAfter).toBe(prefsDiskBefore);
+
+    const listBefore = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "global" },
+    });
+    expect(isTelemetrySnapshot(listBefore.structuredContent)).toBe(true);
+    if (!isTelemetrySnapshot(listBefore.structuredContent)) {
+      return;
+    }
+    const approvalSession = listBefore.structuredContent.sessions.find(
+      (s) => s.conversationId === approvalConvId,
+    );
+    expect(approvalSession?.tasks).toHaveLength(0);
+    expect(approvalSession?.hasPendingApproval).toBe(true);
+    const task12Before = listBefore.structuredContent.tasks.find(
+      (t) => t.taskKey === `${CONV_ID}/task-12`,
+    );
+    expect(task12Before?.status).toBe("running");
+
+    const lowerThresholdRes = await client.callTool({
+      name: MCP_TOOL_NAMES.UPDATE_PREFS,
+      arguments: { silenceThresholdMs: 10_000 },
+    });
+    expect(lowerThresholdRes.isError).not.toBe(true);
+
+    const listAfter = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "aux_pane" },
+    });
+    expect(isTelemetrySnapshot(listAfter.structuredContent)).toBe(true);
+    if (!isTelemetrySnapshot(listAfter.structuredContent)) {
+      return;
+    }
+    const task12After = listAfter.structuredContent.tasks.find(
+      (t) => t.taskKey === `${CONV_ID}/task-12`,
+    );
+    expect(task12After?.status).toBe("silent");
+  });
+});
