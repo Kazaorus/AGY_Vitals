@@ -1436,4 +1436,223 @@ describe("TelemetryWorkspace states, discrepancy sorting, and multi-surface layo
     expect(screen.queryByText("No Matching Tasks")).toBeNull();
     expect(screen.getByText("Approval Needed (1)")).toBeTruthy();
   });
+
+  it("exposes Active and Older Sessions in aux_pane picker and calls onPinSessionChange on selection", () => {
+    const activeTask = makeTask({
+      taskKey: "conv-active/task-1",
+      conversationId: "conv-active",
+      title: "Active Build",
+      status: "running",
+    });
+    const onPinSessionChange = vi.fn();
+    const snapshot: TelemetrySnapshot = {
+      ...makeSnapshot([activeTask]),
+      focusedConversationId: "conv-active",
+      focusedSessionIds: ["conv-active"],
+      focusSource: "hook",
+      sessionCatalog: [
+        {
+          conversationId: "conv-active",
+          title: "Active Workspace",
+          workspaceName: "agy-vitals",
+          lastActivityAt: "2026-11-30T00:30:00.000Z",
+          inActiveWindow: true,
+        },
+        {
+          conversationId: "conv-old-7d",
+          title: "Older Plugin Install",
+          lastActivityAt: "2026-11-22T10:00:00.000Z",
+          inActiveWindow: false,
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={snapshot}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        pinnedSessionId=""
+        onPinSessionChange={onPinSessionChange}
+      />,
+    );
+
+    const picker = screen.getByLabelText("Switch focused session") as HTMLSelectElement;
+    expect(picker.value).toBe("");
+    expect(within(picker).getByText(/Older Plugin Install/)).toBeTruthy();
+
+    fireEvent.change(picker, { target: { value: "conv-old-7d" } });
+    expect(onPinSessionChange).toHaveBeenCalledWith("conv-old-7d");
+
+    // When focusSource is host-bound, manual session switcher is hidden.
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={{ ...snapshot, focusSource: "host" }}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        pinnedSessionId=""
+        onPinSessionChange={onPinSessionChange}
+      />,
+    );
+    expect(screen.queryByLabelText("Switch focused session")).toBeNull();
+    expect(screen.getByTestId("focus-source-badge").textContent).toBe("Host Bound");
+  });
+
+  it("renders Quick Session Pills and focus badge in aux_pane, pins/unpins via pills or Follow Latest button, and hides pills on host binding", () => {
+    const taskAlpha = makeTask({
+      taskKey: "conv-alpha/task-1",
+      conversationId: "conv-alpha",
+      title: "Alpha Running Build",
+      status: "running",
+    });
+    const taskBeta = makeTask({
+      taskKey: "conv-beta/task-2",
+      conversationId: "conv-beta",
+      title: "Beta Stuck Server",
+      status: "silent",
+      health: {
+        healthState: "SUSPECTED_DEADLOCK",
+        rootCause: "GRANDCHILD_HANDLE_LEAK",
+        wakeupNeeded: true,
+        wakeupReason: "deadlock_detected",
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 2,
+        evaluatedAt: "2026-11-30T00:00:00.000Z",
+      },
+    });
+    const taskGamma = makeTask({
+      taskKey: "conv-gamma/task-3",
+      conversationId: "conv-gamma",
+      title: "Gamma Done",
+      status: "completed",
+    });
+
+    const baseSnapshot: TelemetrySnapshot = {
+      ...makeSnapshot([taskAlpha, taskBeta, taskGamma]),
+      focusedConversationId: "conv-alpha",
+      focusedSessionIds: ["conv-alpha"],
+      focusSource: "hook",
+      sessions: [
+        {
+          conversationId: "conv-alpha",
+          workspaceName: "alpha-repo",
+          title: "Alpha Session",
+          lastActivityAt: "2026-11-30T00:10:00.000Z",
+          undeliveredCount: 0,
+          subagents: [],
+          tasks: [taskAlpha],
+        },
+        {
+          conversationId: "conv-beta",
+          workspaceName: "beta-repo",
+          title: "Beta Session",
+          lastActivityAt: "2026-11-30T00:09:00.000Z",
+          undeliveredCount: 0,
+          subagents: [],
+          tasks: [taskBeta],
+        },
+        {
+          conversationId: "conv-gamma",
+          workspaceName: "gamma-repo",
+          title: "Gamma Session",
+          lastActivityAt: "2026-11-30T00:08:00.000Z",
+          undeliveredCount: 0,
+          subagents: [],
+          tasks: [taskGamma],
+        },
+      ],
+    };
+
+    const onPinSessionChange = vi.fn();
+
+    const { container, rerender } = render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={baseSnapshot}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        pinnedSessionId=""
+        onPinSessionChange={onPinSessionChange}
+      />,
+    );
+
+    expect(container.querySelector("button button")).toBeNull();
+    expect(screen.getByTestId("focus-source-badge").textContent).toBe("Follow Latest");
+
+    const pillsStrip = screen.getByTestId("session-quick-pills");
+    const pillButtons = within(pillsStrip).getAllByRole("button");
+    expect(pillButtons).toHaveLength(3);
+    // Alerting session (beta-repo) floats first due to severity-first ordering.
+    expect(pillButtons[0].textContent).toContain("beta-repo");
+    expect(pillButtons[0].textContent).toContain("(1)");
+    expect(pillButtons[0].getAttribute("aria-pressed")).toBe("false");
+
+    // Clicking an unselected pill pins that session.
+    fireEvent.click(pillButtons[0]);
+    expect(onPinSessionChange).toHaveBeenCalledWith("conv-beta");
+
+    // Re-render with pinnedSessionId="conv-beta": badge flips to Pinned, Follow Latest button appears, pill is pressed.
+    onPinSessionChange.mockClear();
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={baseSnapshot}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        pinnedSessionId="conv-beta"
+        onPinSessionChange={onPinSessionChange}
+      />,
+    );
+
+    expect(screen.getByTestId("focus-source-badge").textContent).toBe("Pinned");
+    const pinnedPill = within(screen.getByTestId("session-quick-pills")).getAllByRole("button")[0];
+    expect(pinnedPill.getAttribute("aria-pressed")).toBe("true");
+
+    // Clicking the already-pinned pill unpins back to "".
+    fireEvent.click(pinnedPill);
+    expect(onPinSessionChange).toHaveBeenCalledWith("");
+
+    // Clicking the explicit Follow Latest button also unpins back to "".
+    onPinSessionChange.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Follow Latest" }));
+    expect(onPinSessionChange).toHaveBeenCalledWith("");
+
+    // When focusSource === "host", pills strip hides and badge reads Host Bound.
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={{ ...baseSnapshot, focusSource: "host" }}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        pinnedSessionId=""
+        onPinSessionChange={onPinSessionChange}
+      />,
+    );
+    expect(screen.getByTestId("focus-source-badge").textContent).toBe("Host Bound");
+    expect(screen.queryByTestId("session-quick-pills")).toBeNull();
+  });
 });

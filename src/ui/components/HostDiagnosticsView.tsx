@@ -128,6 +128,7 @@ export function HostDiagnosticsView({
               surface={surface}
               capabilities={capabilities}
               hostContext={hostContext}
+              hostContextProbe={diagnostics?.hostContextProbe}
             />
           </div>
           <div className="flex min-w-0 flex-col gap-6">
@@ -203,6 +204,7 @@ export function HostDiagnosticsView({
                 surface={surface}
                 capabilities={capabilities}
                 hostContext={hostContext}
+                hostContextProbe={diagnostics?.hostContextProbe}
                 compact
               />
             </div>
@@ -241,6 +243,7 @@ export function HostDiagnosticsView({
         surface={surface}
         capabilities={capabilities}
         hostContext={hostContext}
+        hostContextProbe={diagnostics?.hostContextProbe}
       />
       <ThemeTokenSwatchesCard
         theme={hostContext.theme}

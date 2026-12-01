@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { HostCapabilitiesSnapshot } from "../../src/shared";
-import { resolveSurfaceCapabilities } from "../../src/ui/bridge/capabilities";
+import { canDirectWakeupTask, resolveSurfaceCapabilities } from "../../src/ui/bridge/capabilities";
 
 const ALL_ENABLED_CAPS: HostCapabilitiesSnapshot = {
   serverTools: true,
@@ -65,6 +65,81 @@ describe("resolveSurfaceCapabilities (D-08 & D-13)", () => {
       "aux_pane",
     );
     expect(disabledAuxToggle.canToggleAuxPane).toBe(false);
+  });
+});
+
+describe("canDirectWakeupTask (cross-session wakeup guardrail)", () => {
+  const auxCaps = resolveSurfaceCapabilities(ALL_ENABLED_CAPS, "aux_pane");
+  const globalCaps = resolveSurfaceCapabilities(ALL_ENABLED_CAPS, "global");
+  const hostSessions = new Set(["conv-host-root", "conv-host-child"]);
+
+  it("returns true only when surfaceCaps.canSendMessage, focusSource==='host', and task is inside hostBoundSessionIds", () => {
+    expect(
+      canDirectWakeupTask({
+        surfaceCaps: auxCaps,
+        focusSource: "host",
+        hostBoundSessionIds: hostSessions,
+        taskConversationId: "conv-host-root",
+      }),
+    ).toBe(true);
+
+    expect(
+      canDirectWakeupTask({
+        surfaceCaps: auxCaps,
+        focusSource: "host",
+        hostBoundSessionIds: hostSessions,
+        taskConversationId: "conv-host-child",
+      }),
+    ).toBe(true);
+  });
+
+  it("returns false for foreign sessions, non-host focus sources, missing binding, or global surface", () => {
+    expect(
+      canDirectWakeupTask({
+        surfaceCaps: auxCaps,
+        focusSource: "host",
+        hostBoundSessionIds: hostSessions,
+        taskConversationId: "conv-other-session",
+      }),
+    ).toBe(false);
+
+    for (const focusSource of ["hook", "pinned", "activity", undefined] as const) {
+      expect(
+        canDirectWakeupTask({
+          surfaceCaps: auxCaps,
+          focusSource,
+          hostBoundSessionIds: hostSessions,
+          taskConversationId: "conv-host-root",
+        }),
+      ).toBe(false);
+    }
+
+    expect(
+      canDirectWakeupTask({
+        surfaceCaps: auxCaps,
+        focusSource: "host",
+        hostBoundSessionIds: new Set<string>(),
+        taskConversationId: "conv-host-root",
+      }),
+    ).toBe(false);
+
+    expect(
+      canDirectWakeupTask({
+        surfaceCaps: auxCaps,
+        focusSource: "host",
+        hostBoundSessionIds: null,
+        taskConversationId: "conv-host-root",
+      }),
+    ).toBe(false);
+
+    expect(
+      canDirectWakeupTask({
+        surfaceCaps: globalCaps,
+        focusSource: "host",
+        hostBoundSessionIds: hostSessions,
+        taskConversationId: "conv-host-root",
+      }),
+    ).toBe(false);
   });
 });
 

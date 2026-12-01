@@ -6,10 +6,15 @@ import { parseServerCliArgs } from "../../src/server/cli";
 import { readHookProbeSnapshot } from "../../src/server/diagnostics/hook-probe-reader";
 import { buildHostDiagnosticsReport } from "../../src/server/diagnostics/host-diagnostics";
 import {
+  captureHostContextProbeKeys,
+  extractMetaConversationId,
+} from "../../src/server/mcp/register-tools";
+import {
   buildRedactedEnvRecord,
   HOOK_PROBE_FILENAME,
   type HookProbeSnapshot,
   hashSecretPreview,
+  isHostDiagnosticsReport,
   MCP_SERVER_FULL_NAME,
   PLUGIN_VERSION,
 } from "../../src/shared/index";
@@ -168,5 +173,302 @@ describe("buildHostDiagnosticsReport", () => {
     expect(serialized).not.toContain("RealDeveloperName");
     expect(serialized).not.toContain("user:pass");
     expect(serialized).toContain("<USER>");
+  });
+
+  it("attaches redacted hostContextProbe when provided and validates via isHostDiagnosticsReport", async () => {
+    const dataDir = await makeTempDir("agy-vitals-probe-diag-");
+    const secretVal = "super_secret_token_should_never_appear";
+    const extra = {
+      _meta: {
+        zetaSecret: secretVal,
+        "com.google.antigravity/session": {
+          activeTab: secretVal,
+          workspaceToken: "another_secret_value",
+        },
+        alphaFlag: true,
+      },
+      requestInfo: {
+        headers: {
+          "X-Antigravity-Conversation-Id": "conv-header-42",
+          authorization: `Bearer ${secretVal}`,
+        },
+      },
+      sessionId: "sess-value-hidden",
+    };
+
+    const resolvedId = extractMetaConversationId(extra);
+    expect(resolvedId).toBe("conv-header-42");
+
+    const hostContextProbe = captureHostContextProbeKeys(extra, "vitals_open_session", resolvedId);
+    expect(hostContextProbe.lastToolName).toBe("vitals_open_session");
+    expect(hostContextProbe.resolvedConversationIdPresent).toBe(true);
+    expect(hostContextProbe.extraKeys).toEqual(["_meta", "requestInfo", "sessionId"]);
+    expect(hostContextProbe.metaKeys).toEqual([
+      "alphaFlag",
+      "com.google.antigravity/session",
+      "zetaSecret",
+    ]);
+    expect(hostContextProbe.nestedAntigravityKeys).toEqual([
+      "com.google.antigravity/session.activeTab",
+      "com.google.antigravity/session.workspaceToken",
+    ]);
+
+    const probeSerialized = JSON.stringify(hostContextProbe);
+    expect(probeSerialized).not.toContain(secretVal);
+    expect(probeSerialized).not.toContain("another_secret_value");
+    expect(probeSerialized).not.toContain("conv-header-42");
+    expect(probeSerialized).not.toContain("sess-value-hidden");
+
+    const report = await buildHostDiagnosticsReport({
+      surface: "aux_pane",
+      dataDir,
+      env: {},
+      hostContextProbe,
+      now: () => new Date("2026-11-30T12:00:00.000Z"),
+    });
+
+    expect(report.hostContextProbe).toEqual(hostContextProbe);
+    expect(isHostDiagnosticsReport(report)).toBe(true);
+    expect(
+      isHostDiagnosticsReport({
+        ...report,
+        hostContextProbe: {
+          ...hostContextProbe,
+          extraKeys: [123],
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it("caps captured probe keys at 32 sorted entries and handles header fallback variations", () => {
+    const oversizedMeta: Record<string, string> = {};
+    for (let i = 0; i < 40; i += 1) {
+      oversizedMeta[`key_${String(i).padStart(2, "0")}`] = `secret_val_${i}`;
+    }
+
+    const probe = captureHostContextProbeKeys(
+      { _meta: oversizedMeta },
+      "vitals_list_tasks",
+      undefined,
+    );
+    expect(probe.metaKeys).toHaveLength(32);
+    expect(probe.metaKeys[0]).toBe("key_00");
+    expect(probe.metaKeys[31]).toBe("key_31");
+    expect(probe.resolvedConversationIdPresent).toBe(false);
+    expect(JSON.stringify(probe)).not.toContain("secret_val_");
+
+    expect(
+      extractMetaConversationId({
+        requestInfo: {
+          headers: {
+            "X-CONVERSATION-ID": ["  conv-array-99  "],
+          },
+        },
+      }),
+    ).toBe("conv-array-99");
+  });
+
+  it("extracts SDK v2 extra.mcpReq._meta, envelope, http.req Headers, and sessionId without leaking values", () => {
+    const secretVal = "v2_secret_token_never_leak";
+    const sdkV2Extra = {
+      sessionId: "sess-v2-secret-id",
+      mcpReq: {
+        id: "req-1",
+        method: "tools/call",
+        _meta: {
+          progressToken: "pt-hidden",
+          "com.google.antigravity/session": {
+            conversationId: "conv-v2-meta-1",
+            secretNonce: secretVal,
+          },
+        },
+        envelope: {
+          jsonrpc: "2.0",
+          _meta: {
+            envelopeKey: "hidden-envelope-val",
+            "com.google.antigravity/trace": {
+              traceId: "trace-secret",
+            },
+          },
+        },
+      },
+      http: {
+        req: {
+          headers: new Headers({
+            "x-antigravity-conversation-id": "conv-http-should-lose-to-meta",
+            authorization: `Bearer ${secretVal}`,
+          }),
+        },
+      },
+    };
+
+    const resolvedFromV2Meta = extractMetaConversationId(sdkV2Extra);
+    expect(resolvedFromV2Meta).toBe("conv-v2-meta-1");
+
+    const probe = captureHostContextProbeKeys(
+      sdkV2Extra,
+      "vitals_open_session",
+      resolvedFromV2Meta,
+    );
+    expect(probe.extraKeys).toEqual(["http", "mcpReq", "sessionId"]);
+    expect(probe.mcpReqKeys).toEqual(["_meta", "envelope", "id", "method"]);
+    expect(probe.envelopeKeys).toEqual(["_meta", "jsonrpc"]);
+    expect(probe.metaKeys).toEqual([
+      "com.google.antigravity/session",
+      "com.google.antigravity/trace",
+      "envelopeKey",
+      "progressToken",
+    ]);
+    expect(probe.nestedAntigravityKeys).toEqual([
+      "com.google.antigravity/session.conversationId",
+      "com.google.antigravity/session.secretNonce",
+      "com.google.antigravity/trace.traceId",
+    ]);
+    expect(probe.sessionIdPresent).toBe(true);
+    expect(probe.resolvedConversationIdPresent).toBe(true);
+    expect(
+      isHostDiagnosticsReport({
+        schemaVersion: 1,
+        generatedAt: "2026-11-30T12:00:00.000Z",
+        surface: "aux_pane",
+        server: {
+          capturedAt: "2026-11-30T12:00:00.000Z",
+          platform: "win32",
+          nodeVersion: "v24.22.1",
+          serverName: MCP_SERVER_FULL_NAME,
+          pluginVersion: PLUGIN_VERSION,
+          pluginDataDir: "C:\\tmp\\data",
+          env: buildRedactedEnvRecord({}),
+        },
+        hookProbe: null,
+        hookProbeStatus: "pending",
+        hostContextProbe: probe,
+      }),
+    ).toBe(true);
+
+    const serialized = JSON.stringify(probe);
+    expect(serialized).not.toContain(secretVal);
+    expect(serialized).not.toContain("sess-v2-secret-id");
+    expect(serialized).not.toContain("conv-v2-meta-1");
+    expect(serialized).not.toContain("hidden-envelope-val");
+    expect(serialized).not.toContain("trace-secret");
+
+    // Envelope fallback when mcpReq._meta has no conversationId
+    expect(
+      extractMetaConversationId({
+        mcpReq: {
+          _meta: { progressToken: "pt-1" },
+          envelope: {
+            _meta: {
+              "com.google.antigravity/conversationId": "  conv-envelope-2  ",
+            },
+          },
+        },
+      }),
+    ).toBe("conv-envelope-2");
+
+    // Direct field on mcpReq.envelope
+    expect(
+      extractMetaConversationId({
+        mcpReq: {
+          envelope: {
+            conversation_id: "conv-envelope-direct-3",
+          },
+        },
+      }),
+    ).toBe("conv-envelope-direct-3");
+
+    // Web Fetch Headers via extra.http.req.headers fallback
+    expect(
+      extractMetaConversationId({
+        http: {
+          req: {
+            headers: new Headers({
+              "x-conversation-id": "  conv-web-headers-4  ",
+            }),
+          },
+        },
+      }),
+    ).toBe("conv-web-headers-4");
+
+    // Rejects invalid optional SDK v2 probe fields in isHostDiagnosticsReport
+    expect(
+      isHostDiagnosticsReport({
+        schemaVersion: 1,
+        generatedAt: "2026-11-30T12:00:00.000Z",
+        surface: "aux_pane",
+        server: {
+          capturedAt: "2026-11-30T12:00:00.000Z",
+          platform: "win32",
+          nodeVersion: "v24.22.1",
+          serverName: MCP_SERVER_FULL_NAME,
+          pluginVersion: PLUGIN_VERSION,
+          pluginDataDir: "C:\\tmp\\data",
+          env: buildRedactedEnvRecord({}),
+        },
+        hookProbe: null,
+        hookProbeStatus: "pending",
+        hostContextProbe: {
+          ...probe,
+          sessionIdPresent: "yes",
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it("extracts antigravity.google/conversation_id, antigravity.google/conversationId, and nested antigravity.google/* without leaking values", () => {
+    const convSnake = "conv-antigravity-google-snake-1";
+    const extraSnake = {
+      mcpReq: {
+        _meta: {
+          "antigravity.google/conversation_id": convSnake,
+        },
+      },
+    };
+    const resolvedSnake = extractMetaConversationId(extraSnake);
+    expect(resolvedSnake).toBe(convSnake);
+
+    const probeSnake = captureHostContextProbeKeys(extraSnake, "vitals_list_tasks", resolvedSnake);
+    expect(probeSnake.resolvedConversationIdPresent).toBe(true);
+    expect(probeSnake.metaKeys).toEqual(["antigravity.google/conversation_id"]);
+    expect(JSON.stringify(probeSnake)).not.toContain(convSnake);
+
+    const convCamel = "conv-antigravity-google-camel-2";
+    expect(
+      extractMetaConversationId({
+        mcpReq: {
+          _meta: {
+            "antigravity.google/conversationId": convCamel,
+          },
+        },
+      }),
+    ).toBe(convCamel);
+
+    const convNested = "conv-antigravity-google-nested-3";
+    const extraNested = {
+      mcpReq: {
+        _meta: {
+          "antigravity.google/session": {
+            conversation_id: convNested,
+            secretNonce: "hidden-nested-secret",
+          },
+        },
+      },
+    };
+    const resolvedNested = extractMetaConversationId(extraNested);
+    expect(resolvedNested).toBe(convNested);
+
+    const probeNested = captureHostContextProbeKeys(
+      extraNested,
+      "vitals_open_session",
+      resolvedNested,
+    );
+    expect(probeNested.resolvedConversationIdPresent).toBe(true);
+    expect(probeNested.nestedAntigravityKeys).toEqual([
+      "antigravity.google/session.conversation_id",
+      "antigravity.google/session.secretNonce",
+    ]);
+    expect(JSON.stringify(probeNested)).not.toContain(convNested);
+    expect(JSON.stringify(probeNested)).not.toContain("hidden-nested-secret");
   });
 });

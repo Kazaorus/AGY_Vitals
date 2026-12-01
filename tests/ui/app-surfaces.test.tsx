@@ -3,7 +3,15 @@ import type {
   McpUiHostCapabilities,
   McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildRedactedEnvRecord,
@@ -27,6 +35,7 @@ import {
   validateUiPrefsPatch,
 } from "../../src/shared";
 import { App } from "../../src/ui/App";
+import { useMcpApp } from "../../src/ui/bridge/use-mcp-app";
 import {
   REFRESH_SPIN_CYCLE_MS,
   REFRESH_SPIN_FALLBACK_GRACE_MS,
@@ -1506,9 +1515,16 @@ describe("App multi-surface integration and Phase 2 telemetry workspace", () => 
       executedAt: "2026-11-28T10:03:00.000Z",
     };
 
+    const hostBoundDeadlockSnapshot: TelemetrySnapshot = {
+      ...makeTelemetrySnapshot([deadlockTask]),
+      focusSource: "host",
+      focusedConversationId: deadlockTask.conversationId,
+      focusedSessionIds: [deadlockTask.conversationId],
+    };
+
     const harness = createMockAppHarness({
       surface: "aux_pane",
-      telemetrySnapshot: makeTelemetrySnapshot([deadlockTask]),
+      telemetrySnapshot: hostBoundDeadlockSnapshot,
       requestImpl: async () => {
         const err = new Error("Method not found") as Error & { code: number };
         err.code = -32601;
@@ -1518,7 +1534,7 @@ describe("App multi-surface integration and Phase 2 telemetry workspace", () => 
         if (params.name === MCP_TOOL_NAMES.LIST_TASKS) {
           return {
             content: [],
-            structuredContent: makeTelemetrySnapshot([deadlockTask]),
+            structuredContent: hostBoundDeadlockSnapshot,
           };
         }
         if (params.name === MCP_TOOL_NAMES.GET_PREFS) {
@@ -1620,5 +1636,113 @@ describe("App multi-surface integration and Phase 2 telemetry workspace", () => 
     expect(screen.getByTestId("kill-receipt-bar").textContent).toContain(
       "Process tree cleared (1 terminated, 1 already exited).",
     );
+  });
+
+  it("allows pinning a different session while host-bound and restores host mode when returning to hostBoundId", async () => {
+    const hostBoundId = "conv-host-aaaa";
+    const otherId = "conv-other-bbbb";
+
+    const hostSnapshot: TelemetrySnapshot = {
+      ...makeTelemetrySnapshot([
+        makeTask({
+          taskKey: `${hostBoundId}/task-1`,
+          conversationId: hostBoundId,
+          title: "Host Session Task",
+        }),
+      ]),
+      focusSource: "host",
+      focusedConversationId: hostBoundId,
+      focusedSessionIds: [hostBoundId],
+    };
+
+    const pinnedSnapshot: TelemetrySnapshot = {
+      ...makeTelemetrySnapshot([
+        makeTask({
+          taskKey: `${otherId}/task-2`,
+          conversationId: otherId,
+          title: "Other Pinned Task",
+        }),
+      ]),
+      focusSource: "pinned",
+      focusedConversationId: otherId,
+      focusedSessionIds: [otherId],
+    };
+
+    const harness = createMockAppHarness({
+      surface: "aux_pane",
+      callServerToolImpl: async (params) => {
+        if (params.name === MCP_TOOL_NAMES.GET_PREFS) {
+          return {
+            content: [],
+            structuredContent: normalizeUiPrefs({ ...DEFAULT_UI_PREFS }),
+          };
+        }
+        if (params.name === MCP_TOOL_NAMES.LIST_TASKS) {
+          const requestedId = params.arguments?.conversationId;
+          const requestedMode = params.arguments?.focusMode;
+          const snapshot =
+            requestedId === otherId && requestedMode === "pinned" ? pinnedSnapshot : hostSnapshot;
+          return {
+            content: [],
+            structuredContent: snapshot,
+          };
+        }
+        return {
+          content: [],
+          structuredContent: makeDiagnostics("aux_pane", "synced"),
+        };
+      },
+    });
+
+    const { result } = renderHook(() =>
+      useMcpApp({
+        appFactory: () => harness.app,
+        initialSurface: "aux_pane",
+        enablePolling: false,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.telemetry?.focusSource).toBe("host");
+      expect(result.current.telemetry?.focusedConversationId).toBe(hostBoundId);
+    });
+
+    act(() => {
+      result.current.setPinnedConversationId(otherId);
+    });
+
+    await waitFor(() => {
+      const listCalls = harness.callServerToolMock.mock.calls.filter(
+        (c) => c[0].name === MCP_TOOL_NAMES.LIST_TASKS,
+      );
+      const lastCallArgs = listCalls[listCalls.length - 1]?.[0].arguments;
+      expect(lastCallArgs).toEqual({
+        surface: "aux_pane",
+        conversationId: otherId,
+        focusMode: "pinned",
+      });
+      expect(result.current.telemetry?.focusSource).toBe("pinned");
+      expect(result.current.telemetry?.focusedConversationId).toBe(otherId);
+      expect(result.current.pinnedConversationId).toBe(otherId);
+    });
+
+    act(() => {
+      result.current.setPinnedConversationId(hostBoundId);
+    });
+
+    await waitFor(() => {
+      const listCalls = harness.callServerToolMock.mock.calls.filter(
+        (c) => c[0].name === MCP_TOOL_NAMES.LIST_TASKS,
+      );
+      const lastCallArgs = listCalls[listCalls.length - 1]?.[0].arguments;
+      expect(lastCallArgs).toEqual({
+        surface: "aux_pane",
+        conversationId: hostBoundId,
+        focusMode: "host",
+      });
+      expect(result.current.pinnedConversationId).toBe("");
+      expect(result.current.telemetry?.focusSource).toBe("host");
+      expect(result.current.telemetry?.focusedConversationId).toBe(hostBoundId);
+    });
   });
 });

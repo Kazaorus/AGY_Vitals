@@ -213,15 +213,20 @@ export function AutoEscalateBanner({
         <section
           role="status"
           aria-live="polite"
-          aria-label="Auto-Escalate Global Notice"
-          data-testid="auto-escalate-global-notice"
+          aria-label={
+            surface === "global" ? "Auto-Escalate Global Notice" : "Auto-Escalate Safe Copy Notice"
+          }
+          data-testid={
+            surface === "global" ? "auto-escalate-global-notice" : "auto-escalate-unverified-notice"
+          }
           className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-info-border border-l-[3px] border-l-status-info bg-status-info-bg px-4 py-2"
         >
           <div className="flex min-w-0 flex-1 items-start gap-2">
             <Zap size={16} className="mt-1 shrink-0 text-status-info" aria-hidden="true" />
             <p className="min-w-0 text-sm font-semibold text-fg-1">
-              Auto-Escalate requires a session side pane (aux_pane). {readyCandidates.length}{" "}
-              task(s) are ready for wakeup.
+              {surface === "global"
+                ? `Auto-Escalate requires a session side pane (aux_pane). ${readyCandidates.length} task(s) are ready for wakeup.`
+                : `Direct Auto-Escalate paused: host session binding unverified. Copy the wakeup prompt for ${readyCandidates.length} task(s) to paste into the target session.`}
             </p>
           </div>
 

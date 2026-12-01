@@ -201,6 +201,42 @@ describe("AutoEscalateBanner", () => {
     expect(screen.queryByTestId("auto-escalate-global-notice")).toBeNull();
   });
 
+  it("degrades unverified aux_pane (canSendMessage=false) to safe copy notice without auto-sending", () => {
+    vi.useFakeTimers();
+    const onSendEscalation = vi.fn();
+    const onCopyWakeupPrompt = vi.fn();
+
+    render(
+      <AutoEscalateBanner
+        surface="aux_pane"
+        escalation={makeEscalationState()}
+        canSendMessage={false}
+        activeRootSessionId="root-1"
+        onSendEscalation={onSendEscalation}
+        onCancelEscalation={vi.fn()}
+        onCopyWakeupPrompt={onCopyWakeupPrompt}
+        onResetCircuitBreaker={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId("auto-escalate-countdown")).toBeNull();
+    const notice = screen.getByTestId("auto-escalate-unverified-notice");
+    expect(notice.textContent).toContain(
+      "Direct Auto-Escalate paused: host session binding unverified. Copy the wakeup prompt for 1 task(s) to paste into the target session.",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy Wakeup Prompt" }));
+    expect(onCopyWakeupPrompt).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(onSendEscalation).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss Notice" }));
+    expect(screen.queryByTestId("auto-escalate-unverified-notice")).toBeNull();
+  });
+
   it("renders circuit breaker reached banner with Reset Circuit Breaker and stays hidden on inline surface", () => {
     const onResetCircuitBreaker = vi.fn();
     const trippedState = makeEscalationState({

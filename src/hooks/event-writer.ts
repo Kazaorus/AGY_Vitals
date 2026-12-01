@@ -14,7 +14,12 @@ const EXIT_CODE_IN_ERROR_RE = /exit\s+(?:status|code)\s*[:=]?\s*(-?\d+)/i;
 type ObservedHookEventName = BridgeEvent["hookEventName"];
 
 function isObservedHookEventName(value: string): value is ObservedHookEventName {
-  return value === "SessionStart" || value === "PreToolUse" || value === "PostToolUse";
+  return (
+    value === "SessionStart" ||
+    value === "PreInvocation" ||
+    value === "PreToolUse" ||
+    value === "PostToolUse"
+  );
 }
 
 function readNumberField(

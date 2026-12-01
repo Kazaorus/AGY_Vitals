@@ -372,7 +372,7 @@ describe("TranscriptParser and BrainScanner", () => {
           {
             name: "read_file",
             args: {
-              Path: '"F:\\\\workspace\\\\agy-vitals\\\\src\\\\shared\\\\types.ts"',
+              Path: '"F:\\\\neiproj\\\\agy-vitals\\\\src\\\\shared\\\\types.ts"',
             },
           },
         ],
@@ -391,7 +391,7 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(telemetry.sessionTitle).not.toContain("<USER_REQUEST>");
     expect(telemetry.sessionTitle?.length).toBeLessThanOrEqual(48);
 
-    expect(extractWorkspaceBasename("file:///f%3A/workspace/agy-vitals")).toBe("agy-vitals");
+    expect(extractWorkspaceBasename("file:///f%3A/neiproj/agy-vitals")).toBe("agy-vitals");
     expect(
       extractWorkspaceBasename("C:\\Users\\Alice\\.gemini\\antigravity\\brain\\conv-1"),
     ).toBeUndefined();
@@ -704,7 +704,7 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(extractWorkspaceBasename("C:\\Users\\Alice\\agy-vitals\\src\\index.ts")).toBe(
       "agy-vitals",
     );
-    expect(extractWorkspaceBasename("file:///f%3A/workspace/agy-vitals")).toBe("agy-vitals");
+    expect(extractWorkspaceBasename("file:///f%3A/neiproj/agy-vitals")).toBe("agy-vitals");
   });
 
   it("marks tasks terminated by manage_task(kill) ('was canceled with result:') as failed terminal instead of stuck running", () => {
@@ -825,5 +825,262 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(snap2.undeliveredCount).toBe(2);
     expect(snap2.tasks.find((t) => t.taskStepIndex === 3)?.undeliveredCount).toBe(0);
     expect(snap2.tasks.find((t) => t.taskStepIndex === 27)?.undeliveredCount).toBe(1);
+  });
+
+  it("resets reused task-<N> steps after USER_INPUT conversation rewind and resend", () => {
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-11-30T10:00:00Z",
+        content: "<USER_REQUEST>Initial prompt</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-11-30T10:00:01Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"npm run broken"',
+              toolSummary: '"Initial broken run"',
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-30T10:00:02Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-3\nTask Description: npm run broken`,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-11-30T10:00:10Z",
+        content: `[Message] sender=${CONV_ID}/task-3 content=Task id "${CONV_ID}/task-3" finished with result:\nCommand exited with code 1.`,
+      }),
+    ]);
+
+    const initialTask3 = state.tasksByKey.get(`${CONV_ID}/task-3`);
+    expect(initialTask3?.status).toBe("failed");
+    expect(initialTask3?.exitCode).toBe(1);
+
+    // User rewinds to step_index: 0 and resends; Antigravity reuses step_index 3 for task-3
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-11-30T10:05:00Z",
+        content: "<USER_REQUEST>Edited prompt after rewind</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-11-30T10:05:01Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"npm run fixed"',
+              toolSummary: '"Rewound clean run"',
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-30T10:05:02Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-3\nTask Description: npm run fixed`,
+      }),
+    ]);
+
+    const restartedTask3 = state.tasksByKey.get(`${CONV_ID}/task-3`);
+    expect(restartedTask3).toBeDefined();
+    expect(restartedTask3?.status).toBe("running");
+    expect(restartedTask3?.startedAt).toBe("2026-11-30T10:05:02Z");
+    expect(restartedTask3?.finishedAt).toBeUndefined();
+    expect(restartedTask3?.exitCode).toBeUndefined();
+    expect(restartedTask3?.title).toBe("Rewound clean run");
+    expect(restartedTask3?.commandLine).toBe("npm run fixed");
+  });
+
+  it("does not resurrect stale pre-rewind task-<N>.log files as ghost disk-only tasks", async () => {
+    const brainRoot = await makeTempDir("agy-rewind-stale-log-");
+    const brainDir = path.join(brainRoot, CONV_ID);
+    const tasksDir = path.join(brainDir, ".system_generated", "tasks");
+    await fs.mkdir(tasksDir, { recursive: true });
+
+    const staleLogPath = path.join(tasksDir, "task-3.log");
+    await fs.writeFile(staleLogPath, "stale pre-rewind output\n", "utf8");
+    const preRewindMs = Date.parse("2026-11-30T10:00:10Z");
+    await fs.utimes(staleLogPath, preRewindMs / 1000, preRewindMs / 1000);
+
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-11-30T10:00:00Z",
+        content: "<USER_REQUEST>Initial prompt</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-30T10:00:02Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-3\nTask Description: old task`,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-11-30T10:00:10Z",
+        content: `[Message] sender=${CONV_ID}/task-3 content=Task id "${CONV_ID}/task-3" finished with result:\nCommand exited with code 0.`,
+      }),
+      // Rewind to step 0 without re-running task-3
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-11-30T10:05:00Z",
+        content: "<USER_REQUEST>Rewound prompt without task-3</USER_REQUEST>",
+      }),
+    ]);
+
+    const telemetry = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      brainRoot,
+      state,
+      nowMs: Date.parse("2026-11-30T10:06:00Z"),
+    });
+    expect(telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-3`)).toBeUndefined();
+    expect(telemetry.tasks).toHaveLength(0);
+  });
+
+  it("resets an existing terminal task when a strictly later GENERIC RUNNING event reuses its task id without USER_INPUT", () => {
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-30T10:00:02Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-3\nTask Description: first run`,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-11-30T10:00:10Z",
+        content: `[Message] sender=${CONV_ID}/task-3 content=Task id "${CONV_ID}/task-3" finished with result:\nCommand exited with code 1.`,
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-30T10:02:00Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-3\nTask Description: restarted run`,
+      }),
+    ]);
+
+    const restarted = state.tasksByKey.get(`${CONV_ID}/task-3`);
+    expect(restarted?.status).toBe("running");
+    expect(restarted?.startedAt).toBe("2026-11-30T10:02:00Z");
+    expect(restarted?.finishedAt).toBeUndefined();
+    expect(restarted?.exitCode).toBeUndefined();
+    expect(restarted?.title).toBe("restarted run");
+    expect(restarted?.commandLine).toBe("restarted run");
+  });
+
+  it("excludes sender=user queued messages from undeliveredCount so sending a wakeup never increments undelivered", async () => {
+    const brainRoot = await makeTempDir("agy-undelivered-user-");
+    const convDir = path.join(brainRoot, CONV_ID);
+    const sysGen = path.join(convDir, ".system_generated");
+    const messagesDir = path.join(sysGen, "messages");
+    const undeliveredDir = path.join(messagesDir, "undelivered");
+    await fs.mkdir(undeliveredDir, { recursive: true });
+
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 4,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-11-30T10:00:00Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-4\nTask Description: Active build`,
+      }),
+    ]);
+
+    const userMsgId = "11111111-2222-4333-8444-555555555555";
+    await fs.writeFile(path.join(undeliveredDir, userMsgId), "", "utf8");
+    await fs.writeFile(
+      path.join(messagesDir, `${userMsgId}.json`),
+      JSON.stringify({
+        sender: "user",
+        stepPayload: "[AGY Vitals] Wakeup queued while busy",
+      }),
+      "utf8",
+    );
+
+    // When ONLY sender="user" undelivered files exist, session & task undeliveredCount stay 0.
+    const onlyUserTelemetry = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir: convDir,
+      brainRoot,
+      state,
+    });
+    expect(onlyUserTelemetry.undeliveredCount).toBe(0);
+    expect(onlyUserTelemetry.tasks.find((t) => t.taskStepIndex === 4)?.undeliveredCount).toBe(0);
+
+    // Adding a real task completion undelivered message counts only that message (1, not 2).
+    const task4MsgId = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+    await fs.writeFile(path.join(undeliveredDir, task4MsgId), "", "utf8");
+    await fs.writeFile(
+      path.join(messagesDir, `${task4MsgId}.json`),
+      JSON.stringify({
+        id: task4MsgId,
+        recipient: CONV_ID,
+        sender: `${CONV_ID}/task-4`,
+        content: `Task id "${CONV_ID}/task-4" finished with result:\nCommand exited with code 0.`,
+      }),
+      "utf8",
+    );
+
+    const mixedTelemetry = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir: convDir,
+      brainRoot,
+      state,
+    });
+    expect(mixedTelemetry.undeliveredCount).toBe(1);
+    expect(mixedTelemetry.tasks.find((t) => t.taskStepIndex === 4)?.undeliveredCount).toBe(1);
   });
 });

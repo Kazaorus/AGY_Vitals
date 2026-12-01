@@ -338,7 +338,7 @@ describe("runtime type guards", () => {
           platform: "win32",
           nodeVersion: "v24.22.1",
           serverName: "agy-vitals_core",
-          pluginVersion: "1.0.1",
+          pluginVersion: "1.0.2",
           pluginDataDir: "C:\\Users\\<USER>\\data",
           env: validEnv,
         },

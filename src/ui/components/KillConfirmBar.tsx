@@ -1,4 +1,4 @@
-import { Check, RefreshCw, Send, ShieldAlert } from "lucide-react";
+import { Check, Copy, RefreshCw, Send, ShieldAlert } from "lucide-react";
 import { collectKillTargetPids, type RescueKillTreeResult, type TelemetryTask } from "../../shared";
 
 export interface KillConfirmBarProps {
@@ -182,14 +182,18 @@ export function KillConfirmBar({
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-2">
-            {receipt.ok && canSendMessage && onWakeup ? (
+            {receipt.ok && onWakeup ? (
               <button
                 type="button"
                 onClick={() => onWakeup(task)}
                 className="inline-flex h-8 items-center gap-2 rounded bg-accent px-4 text-sm font-normal text-fg-inverse transition-opacity hover:opacity-90"
               >
-                <Send size={16} aria-hidden="true" />
-                <span>Wakeup Session</span>
+                {canSendMessage ? (
+                  <Send size={16} aria-hidden="true" />
+                ) : (
+                  <Copy size={16} aria-hidden="true" />
+                )}
+                <span>{canSendMessage ? "Wakeup Session" : "Copy Wakeup Prompt"}</span>
               </button>
             ) : null}
 

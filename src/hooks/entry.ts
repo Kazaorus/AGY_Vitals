@@ -194,6 +194,7 @@ function executeHookEntry(
   if (
     pluginDataDir.length > 0 &&
     (hookEventName === "SessionStart" ||
+      hookEventName === "PreInvocation" ||
       hookEventName === "PreToolUse" ||
       hookEventName === "PostToolUse")
   ) {

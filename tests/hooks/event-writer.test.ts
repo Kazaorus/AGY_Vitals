@@ -33,9 +33,23 @@ afterEach(() => {
 });
 
 describe("buildMinimalBridgeEvent", () => {
-  it("builds redacted BridgeEvents only for SessionStart/PreToolUse/PostToolUse and never sets deny", () => {
+  it("builds redacted BridgeEvents for SessionStart/PreInvocation/PreToolUse/PostToolUse and never sets deny", () => {
     expect(buildMinimalBridgeEvent({ hookEventName: "Stop" }, "Stop")).toBeNull();
     expect(buildMinimalBridgeEvent({ hookEventName: "Unknown" }, "Unknown")).toBeNull();
+
+    const preInvEvent = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreInvocation",
+        conversationId: "conv-inv-1",
+        cwd: "C:\\Users\\Jane Doe\\repo",
+      },
+      "PreInvocation",
+    );
+    expect(preInvEvent).not.toBeNull();
+    expect(isBridgeEvent(preInvEvent)).toBe(true);
+    expect(preInvEvent?.hookEventName).toBe("PreInvocation");
+    expect(preInvEvent?.conversationId).toBe("conv-inv-1");
+    expect(preInvEvent?.cwd).toBe("C:\\Users\\<USER>\\repo");
 
     const secretToken = "csrf_secret_token_123456";
     const apiKey = "super_secret_api_key_999";

@@ -31,7 +31,11 @@ import {
   type TelemetrySnapshot,
   type TelemetryTask,
 } from "../../shared";
-import { resolveSurfaceCapabilities, type SurfaceCapabilities } from "../bridge/capabilities";
+import {
+  canDirectWakeupTask,
+  resolveSurfaceCapabilities,
+  type SurfaceCapabilities,
+} from "../bridge/capabilities";
 import { copyTextWithFallback } from "../bridge/clipboard";
 import type { OpenRawLogResult, SendWakeupResult } from "../bridge/use-mcp-app";
 import { useSpinningIcon } from "../hooks/use-spinning-icon";
@@ -80,6 +84,8 @@ export interface TelemetryWorkspaceProps {
   onRecordEscalation?: (request: RecordEscalationRequest) => Promise<RecordEscalationResult | null>;
   onResetEscalation?: (conversationId?: string) => Promise<ResetEscalationResult | null>;
   onReadLogTail?: (request: LogTailRequest, taskKey: string) => Promise<LogTailResponse>;
+  pinnedSessionId?: string;
+  onPinSessionChange?: (sessionId: string) => void;
   drawerContentTaskId?: string | null;
   drawerContentText?: string;
 }
@@ -88,6 +94,7 @@ const WIDE_GLOBAL_BREAKPOINT_PX = 800;
 const REPORT_TAIL_FETCH_CHUNK_BYTES = 12_288;
 const FEEDBACK_RESET_MS = 2_000;
 const NOTICE_AUTO_DISMISS_MS = 5_000;
+const MANUAL_WAKEUP_COOLDOWN_MS = 15_000;
 
 interface WorkspaceNotice {
   text: string;
@@ -129,6 +136,61 @@ function forestHasRenderableContent(
   return roots.some((root) => root.children.length > 0 || root.pastEmptySubagents.length > 0);
 }
 
+type SessionPillTone = "err" | "warn" | "ok" | "muted";
+
+function resolveSessionPillTone(
+  root: LineageNode,
+  rootTasks: readonly TelemetryTask[],
+): SessionPillTone {
+  if (
+    rootTasks.some(
+      (task) =>
+        task.health?.healthState === "SUSPECTED_DEADLOCK" ||
+        task.health?.healthState === "ZOMBIE_STALE" ||
+        task.status === "failed",
+    )
+  ) {
+    return "err";
+  }
+  if (
+    root.subtreePendingApprovalCount > 0 ||
+    root.undeliveredCount > 0 ||
+    rootTasks.some(
+      (task) =>
+        task.health?.healthState === "NEEDS_APPROVAL" ||
+        task.health?.healthState === "SILENT_COMPUTING" ||
+        task.status === "silent",
+    )
+  ) {
+    return "warn";
+  }
+  if (
+    rootTasks.some((task) => task.status === "running" || task.health?.healthState === "ACTIVE")
+  ) {
+    return "ok";
+  }
+  return "muted";
+}
+
+function sessionPillDotClass(tone: SessionPillTone): string {
+  if (tone === "err") return "bg-status-err";
+  if (tone === "warn") return "bg-status-warn";
+  if (tone === "ok") return "bg-status-ok";
+  return "bg-fg-3";
+}
+
+function formatSessionPillLabel(root: LineageNode): string {
+  if (root.workspaceName && root.workspaceName.trim().length > 0) {
+    return root.workspaceName.trim();
+  }
+  const title =
+    root.session?.title ?? (root.title !== root.conversationId ? root.title : undefined);
+  if (title && title.trim().length > 0) {
+    return title.trim();
+  }
+  return root.conversationId.slice(0, 8);
+}
+
 /**
  * Multi-surface telemetry workspace integrating the 8-slot optical summary bar,
  * global 3D filter toolbar, recursive subagent lineage tree, terminal smart folding,
@@ -157,11 +219,25 @@ export function TelemetryWorkspace({
   onRecordEscalation,
   onResetEscalation,
   onReadLogTail,
+  pinnedSessionId: pinnedSessionIdProp,
+  onPinSessionChange,
   drawerContentTaskId = null,
   drawerContentText = "",
 }: TelemetryWorkspaceProps) {
   const [showAllInline, setShowAllInline] = useState(false);
   const [scopeMode, setScopeMode] = useState<"focused" | "all">("focused");
+  const [localPinnedSessionId, setLocalPinnedSessionId] = useState<string>("");
+  const pinnedSessionId = pinnedSessionIdProp ?? localPinnedSessionId;
+  const handlePinSessionChange = useCallback(
+    (nextId: string) => {
+      if (onPinSessionChange) {
+        onPinSessionChange(nextId);
+      } else {
+        setLocalPinnedSessionId(nextId);
+      }
+    },
+    [onPinSessionChange],
+  );
   const [localHealthFilter, setLocalHealthFilter] = useState<HealthFilterKey>("all");
   const [globalSessionId, setGlobalSessionId] = useState<string>("all");
   const [globalKeyword, setGlobalKeyword] = useState<string>("");
@@ -180,6 +256,8 @@ export function TelemetryWorkspace({
     kind: WakeupActionFeedback;
   } | null>(null);
   const [wakeupBusyTaskId, setWakeupBusyTaskId] = useState<string | null>(null);
+  const [wakeupSentAtByTaskId, setWakeupSentAtByTaskId] = useState<Record<string, number>>({});
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
   const [escalationBusy, setEscalationBusy] = useState(false);
   const [failedEscalationKeys, setFailedEscalationKeys] = useState<string[]>([]);
   const [workspaceNotice, setWorkspaceNotice] = useState<WorkspaceNotice | null>(null);
@@ -252,8 +330,59 @@ export function TelemetryWorkspace({
     [fullForest],
   );
 
-  const focusedSessionSet = useMemo(() => {
+  const hasActiveWakeupCooldown = useMemo(
+    () =>
+      Object.values(wakeupSentAtByTaskId).some(
+        (sentAt) => sentAt + MANUAL_WAKEUP_COOLDOWN_MS > cooldownNowMs,
+      ),
+    [wakeupSentAtByTaskId, cooldownNowMs],
+  );
+
+  useEffect(() => {
+    if (!hasActiveWakeupCooldown) {
+      return;
+    }
+    const intervalId = setInterval(() => {
+      setCooldownNowMs(Date.now());
+    }, 1_000);
+    return () => {
+      clearInterval(intervalId);
+    };
+  }, [hasActiveWakeupCooldown]);
+
+  useEffect(() => {
     if (!snapshot) {
+      return;
+    }
+    const wakeupNeededIds = new Set<string>();
+    for (const task of allTasksSorted) {
+      if (task.health?.wakeupNeeded === true) {
+        wakeupNeededIds.add(getTaskCompositeId(task));
+      }
+    }
+    setWakeupSentAtByTaskId((prev) => {
+      let changed = false;
+      const next: Record<string, number> = {};
+      for (const [taskId, sentAt] of Object.entries(prev)) {
+        if (wakeupNeededIds.has(taskId)) {
+          next[taskId] = sentAt;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [snapshot, allTasksSorted]);
+
+  const activePinnedRoot = useMemo(() => {
+    if (!pinnedSessionId || !fullForest) {
+      return null;
+    }
+    return fullForest.roots.find((root) => root.conversationId === pinnedSessionId) ?? null;
+  }, [pinnedSessionId, fullForest]);
+
+  const hostBoundSessionIds = useMemo<ReadonlySet<string> | null>(() => {
+    if (snapshot?.focusSource !== "host") {
       return null;
     }
     if (snapshot.focusedSessionIds && snapshot.focusedSessionIds.length > 0) {
@@ -264,6 +393,33 @@ export function TelemetryWorkspace({
     }
     return null;
   }, [snapshot]);
+
+  const focusedSessionSet = useMemo(() => {
+    if (!snapshot) {
+      return null;
+    }
+    if (surface === "aux_pane" && pinnedSessionId) {
+      if (activePinnedRoot) {
+        const ids = new Set<string>([activePinnedRoot.conversationId]);
+        const collectBranchIds = (nodes: typeof activePinnedRoot.children) => {
+          for (const node of nodes) {
+            ids.add(node.conversationId);
+            collectBranchIds(node.children);
+          }
+        };
+        collectBranchIds(activePinnedRoot.children);
+        return ids;
+      }
+      return new Set<string>([pinnedSessionId]);
+    }
+    if (snapshot.focusedSessionIds && snapshot.focusedSessionIds.length > 0) {
+      return new Set(snapshot.focusedSessionIds);
+    }
+    if (snapshot.focusedConversationId) {
+      return new Set([snapshot.focusedConversationId]);
+    }
+    return null;
+  }, [snapshot, surface, pinnedSessionId, activePinnedRoot]);
 
   const isScopedSurface =
     (surface === "aux_pane" || surface === "inline") && focusedSessionSet !== null;
@@ -340,19 +496,47 @@ export function TelemetryWorkspace({
     }));
   }, [fullForest]);
 
+  const olderSessionOptions = useMemo<GlobalSessionOption[]>(() => {
+    if (!snapshot?.sessionCatalog || snapshot.sessionCatalog.length === 0) {
+      return [];
+    }
+    const activeIds = new Set(globalSessionOptions.map((opt) => opt.conversationId));
+    return snapshot.sessionCatalog
+      .filter((entry) => !activeIds.has(entry.conversationId))
+      .map((entry) => ({
+        conversationId: entry.conversationId,
+        label: formatSessionHeaderLabel({
+          workspaceName: entry.workspaceName,
+          title: entry.title,
+          conversationId: entry.conversationId,
+        }),
+      }));
+  }, [snapshot?.sessionCatalog, globalSessionOptions]);
+
   const focusedSessionMeta = useMemo(() => {
-    if (!snapshot?.focusedConversationId) {
+    const targetConvId =
+      surface === "aux_pane" && pinnedSessionId ? pinnedSessionId : snapshot?.focusedConversationId;
+    if (!targetConvId || !snapshot) {
       return null;
     }
-    const found = snapshot.sessions.find(
-      (session) => session.conversationId === snapshot.focusedConversationId,
+    const found = snapshot.sessions.find((session) => session.conversationId === targetConvId);
+    if (found) {
+      return found;
+    }
+    const fromCatalog = snapshot.sessionCatalog?.find(
+      (entry) => entry.conversationId === targetConvId,
     );
-    return (
-      found ?? {
-        conversationId: snapshot.focusedConversationId,
-      }
-    );
-  }, [snapshot]);
+    if (fromCatalog) {
+      return {
+        conversationId: fromCatalog.conversationId,
+        workspaceName: fromCatalog.workspaceName,
+        title: fromCatalog.title,
+      };
+    }
+    return {
+      conversationId: targetConvId,
+    };
+  }, [snapshot, surface, pinnedSessionId]);
 
   const selectedTask = useMemo(
     () => filteredTasks.find((task) => getTaskCompositeId(task) === selectedTaskId) ?? null,
@@ -527,12 +711,25 @@ export function TelemetryWorkspace({
       const compositeId = getTaskCompositeId(task);
       const session = findSessionForTask(task);
       const prompt = buildWakeupPrompt(task, session);
+      const allowDirectWakeup = canDirectWakeupTask({
+        surfaceCaps,
+        focusSource: snapshot?.focusSource,
+        hostBoundSessionIds,
+        taskConversationId: task.conversationId,
+      });
 
-      if (surfaceCaps.canSendMessage && onSendWakeupMessage) {
+      if (allowDirectWakeup && onSendWakeupMessage) {
+        const lastSentAt = wakeupSentAtByTaskId[compositeId];
+        if (lastSentAt !== undefined && lastSentAt + MANUAL_WAKEUP_COOLDOWN_MS > Date.now()) {
+          return;
+        }
         setWakeupBusyTaskId(compositeId);
         try {
           const res = await onSendWakeupMessage(prompt);
           if (res.ok) {
+            const now = Date.now();
+            setCooldownNowMs(now);
+            setWakeupSentAtByTaskId((prev) => ({ ...prev, [compositeId]: now }));
             setTransientWakeupFeedback(compositeId, "sent");
             showNotice("Wakeup Sent", "ok");
             return;
@@ -573,7 +770,10 @@ export function TelemetryWorkspace({
     },
     [
       findSessionForTask,
-      surfaceCaps.canSendMessage,
+      surfaceCaps,
+      snapshot?.focusSource,
+      hostBoundSessionIds,
+      wakeupSentAtByTaskId,
       onSendWakeupMessage,
       setTransientWakeupFeedback,
       showNotice,
@@ -618,16 +818,66 @@ export function TelemetryWorkspace({
     });
   }, []);
 
+  const canDirectEscalateCandidate = useCallback(
+    (candidate: EscalationCandidate | undefined): boolean => {
+      if (!candidate) {
+        return false;
+      }
+      return (
+        canDirectWakeupTask({
+          surfaceCaps,
+          focusSource: snapshot?.focusSource,
+          hostBoundSessionIds,
+          taskConversationId: candidate.conversationId,
+        }) ||
+        canDirectWakeupTask({
+          surfaceCaps,
+          focusSource: snapshot?.focusSource,
+          hostBoundSessionIds,
+          taskConversationId: candidate.rootSessionId,
+        })
+      );
+    },
+    [surfaceCaps, snapshot?.focusSource, hostBoundSessionIds],
+  );
+
+  const handleCopyEscalationPrompt = useCallback(
+    async (candidate: EscalationCandidate) => {
+      const copyRes = await copyTextWithFallback(candidate.suggestedPrompt);
+      if (copyRes.ok) {
+        setClipboardFallback(null);
+        showNotice("Copied Wakeup Prompt", "ok");
+      } else {
+        setClipboardFallback({
+          label: "Wakeup prompt fallback preview",
+          text: copyRes.fallbackText ?? candidate.suggestedPrompt,
+        });
+      }
+    },
+    [showNotice],
+  );
+
   const handleSendEscalation = useCallback(
     async (candidate: EscalationCandidate) => {
       const candidateKey = `${candidate.taskId}::${candidate.incidentFingerprint}`;
-      if (!onSendWakeupMessage) {
+      if (!canDirectEscalateCandidate(candidate) || !onSendWakeupMessage) {
+        await handleCopyEscalationPrompt(candidate);
         return;
       }
       setEscalationBusy(true);
       try {
         const sendRes = await onSendWakeupMessage(candidate.suggestedPrompt);
         if (sendRes.ok) {
+          const matchingTask = allTasksSorted.find(
+            (task) =>
+              getTaskCompositeId(task) === candidate.taskId ||
+              (task.conversationId === candidate.conversationId &&
+                task.taskKey === candidate.taskKey),
+          );
+          const resolvedTaskId = matchingTask ? getTaskCompositeId(matchingTask) : candidate.taskId;
+          const now = Date.now();
+          setCooldownNowMs(now);
+          setWakeupSentAtByTaskId((prev) => ({ ...prev, [resolvedTaskId]: now }));
           if (onRecordEscalation) {
             await onRecordEscalation({
               taskKey: candidate.taskKey,
@@ -660,7 +910,14 @@ export function TelemetryWorkspace({
         setEscalationBusy(false);
       }
     },
-    [onSendWakeupMessage, onRecordEscalation, showNotice],
+    [
+      allTasksSorted,
+      canDirectEscalateCandidate,
+      handleCopyEscalationPrompt,
+      onSendWakeupMessage,
+      onRecordEscalation,
+      showNotice,
+    ],
   );
 
   const handleCancelEscalation = useCallback(
@@ -683,22 +940,6 @@ export function TelemetryWorkspace({
       }
     },
     [onRecordEscalation],
-  );
-
-  const handleCopyEscalationPrompt = useCallback(
-    async (candidate: EscalationCandidate) => {
-      const copyRes = await copyTextWithFallback(candidate.suggestedPrompt);
-      if (copyRes.ok) {
-        setClipboardFallback(null);
-        showNotice("Copied Wakeup Prompt", "ok");
-      } else {
-        setClipboardFallback({
-          label: "Wakeup prompt fallback preview",
-          text: copyRes.fallbackText ?? candidate.suggestedPrompt,
-        });
-      }
-    },
-    [showNotice],
   );
 
   const handleResetCircuitBreaker = useCallback(
@@ -732,14 +973,14 @@ export function TelemetryWorkspace({
   }, [snapshot?.escalation, failedEscalationKeys]);
 
   const activeRootSessionId = useMemo(() => {
-    if (!snapshot?.focusedConversationId) {
+    const targetConvId =
+      surface === "aux_pane" && pinnedSessionId ? pinnedSessionId : snapshot?.focusedConversationId;
+    if (!targetConvId || !snapshot) {
       return undefined;
     }
-    const focused = snapshot.sessions.find(
-      (session) => session.conversationId === snapshot.focusedConversationId,
-    );
-    return focused?.rootConversationId ?? snapshot.focusedConversationId;
-  }, [snapshot]);
+    const focused = snapshot.sessions.find((session) => session.conversationId === targetConvId);
+    return focused?.rootConversationId ?? targetConvId;
+  }, [snapshot, surface, pinnedSessionId]);
 
   const handleDismissClipboardFallback = useCallback(() => {
     setClipboardFallback(null);
@@ -803,6 +1044,20 @@ export function TelemetryWorkspace({
     const isSelected = selectedTask !== null && getTaskCompositeId(selectedTask) === compositeId;
     const isConfirmingKill = confirmingKillTaskId === compositeId;
     const receipt = killReceipts[compositeId] ?? null;
+    const canDirectWakeup = canDirectWakeupTask({
+      surfaceCaps,
+      focusSource: snapshot?.focusSource,
+      hostBoundSessionIds,
+      taskConversationId: task.conversationId,
+    });
+    const wakeupSentAt = wakeupSentAtByTaskId[compositeId];
+    const wakeupCooldownRemainingMs =
+      wakeupSentAt !== undefined
+        ? Math.max(0, wakeupSentAt + MANUAL_WAKEUP_COOLDOWN_MS - cooldownNowMs)
+        : 0;
+    const wakeupCooldownSeconds =
+      wakeupCooldownRemainingMs > 0 ? Math.ceil(wakeupCooldownRemainingMs / 1_000) : 0;
+    const wakeupPreviouslySent = wakeupSentAt !== undefined;
 
     const actionSlotContent = renderTaskActions ? (
       renderTaskActions(task, surfaceCaps)
@@ -811,11 +1066,14 @@ export function TelemetryWorkspace({
         task={task}
         surface={surface}
         surfaceCaps={surfaceCaps}
+        canDirectWakeup={canDirectWakeup}
         confirmingKill={isConfirmingKill}
         copiedMarkdown={copiedMarkdownTaskId === compositeId}
         copyingMarkdown={copyingMarkdownTaskId === compositeId}
         wakeupFeedback={wakeupFeedback?.taskId === compositeId ? wakeupFeedback.kind : null}
         wakeupBusy={wakeupBusyTaskId === compositeId}
+        wakeupCooldownSeconds={wakeupCooldownSeconds}
+        wakeupPreviouslySent={wakeupPreviouslySent}
         onOpenRawLog={(target) => {
           void handleOpenRawLog(target);
         }}
@@ -845,7 +1103,7 @@ export function TelemetryWorkspace({
               confirming={isConfirmingKill}
               executing={executingKillTaskId === compositeId}
               receipt={receipt}
-              canSendMessage={surfaceCaps.canSendMessage}
+              canSendMessage={canDirectWakeup}
               onConfirmKill={(target, pids) => {
                 void handleConfirmKill(target, pids);
               }}
@@ -941,12 +1199,19 @@ export function TelemetryWorkspace({
     </>
   );
 
+  const canDirectEscalate = useMemo(() => {
+    if (surface === "inline" || effectiveEscalation?.enabled !== true) {
+      return false;
+    }
+    return canDirectEscalateCandidate(effectiveEscalation.readyCandidates[0]);
+  }, [surface, effectiveEscalation, canDirectEscalateCandidate]);
+
   const renderAutoEscalateBanner = () =>
     surface !== "inline" ? (
       <AutoEscalateBanner
         surface={surface}
         escalation={effectiveEscalation}
-        canSendMessage={surfaceCaps.canSendMessage}
+        canSendMessage={canDirectEscalate}
         activeRootSessionId={activeRootSessionId}
         onSendEscalation={handleSendEscalation}
         onCancelEscalation={handleCancelEscalation}
@@ -957,50 +1222,199 @@ export function TelemetryWorkspace({
     ) : null;
 
   const renderScopeBar = () => {
-    if (!isScopedSurface) {
+    if (!isScopedSurface && !(surface === "aux_pane" && olderSessionOptions.length > 0)) {
       return null;
     }
+    const autoFocusedMeta = snapshot?.focusedConversationId
+      ? (snapshot.sessions.find((s) => s.conversationId === snapshot.focusedConversationId) ?? {
+          conversationId: snapshot.focusedConversationId,
+        })
+      : null;
+    const autoFocusedLabel = autoFocusedMeta
+      ? formatSessionHeaderLabel(autoFocusedMeta)
+      : "Current Session";
     const focusedLabel = focusedSessionMeta
       ? formatSessionHeaderLabel(focusedSessionMeta)
       : "Current Session";
+    const totalSelectableSessions = globalSessionOptions.length + olderSessionOptions.length;
+    const isHostBound = snapshot?.focusSource === "host";
+    const isPinned = !isHostBound && Boolean(pinnedSessionId);
+    const showSessionPicker =
+      surface === "aux_pane" &&
+      scopeMode === "focused" &&
+      !isHostBound &&
+      totalSelectableSessions >= 2;
+    const showQuickPills =
+      surface === "aux_pane" &&
+      scopeMode === "focused" &&
+      !isHostBound &&
+      fullForest !== null &&
+      fullForest.roots.length >= 2;
+    const quickPillRoots = showQuickPills && fullForest ? fullForest.roots.slice(0, 6) : [];
+    const hasSelectedOlder =
+      Boolean(pinnedSessionId) &&
+      olderSessionOptions.some((opt) => opt.conversationId === pinnedSessionId);
+    const activeSelectableOptions = globalSessionOptions.filter(
+      (opt) => pinnedSessionId !== "" || opt.conversationId !== snapshot?.focusedConversationId,
+    );
+    const autoOptionLabel = pinnedSessionId ? "Auto (Latest Active)" : autoFocusedLabel;
 
     return (
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-        <span
-          className="min-w-0 flex-1 truncate text-xs font-semibold text-fg-2"
-          title={scopeMode === "focused" ? focusedLabel : "All Active Sessions"}
-        >
-          {scopeMode === "focused" ? focusedLabel : "All Active Sessions"}
-        </span>
-        <fieldset
-          aria-label="Task Scope"
-          className="m-0 flex shrink-0 items-center gap-1 border-0 p-0"
-        >
-          <button
-            type="button"
-            onClick={() => setScopeMode("focused")}
-            aria-pressed={scopeMode === "focused"}
-            className={`whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none transition-colors ${
-              scopeMode === "focused"
-                ? "border-accent bg-surface-1 text-accent"
-                : "border-line-1 bg-surface-2 text-fg-2 hover:bg-surface-3"
-            }`}
+      <div className="flex flex-col gap-2 px-1">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {showSessionPicker ? (
+            <select
+              aria-label="Switch focused session"
+              value={
+                pinnedSessionId &&
+                (activePinnedRoot ||
+                  hasSelectedOlder ||
+                  globalSessionOptions.some((opt) => opt.conversationId === pinnedSessionId))
+                  ? pinnedSessionId
+                  : ""
+              }
+              onChange={(event) => handlePinSessionChange(event.target.value)}
+              className="h-8 min-w-0 flex-1 truncate rounded border border-line-1 bg-surface-1 px-2 text-xs font-semibold text-fg-1"
+            >
+              <option value="">{autoOptionLabel}</option>
+              {olderSessionOptions.length > 0 ? (
+                <>
+                  {activeSelectableOptions.length > 0 ? (
+                    <optgroup label="Active Sessions (24h)">
+                      {activeSelectableOptions.map((opt) => (
+                        <option key={opt.conversationId} value={opt.conversationId}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                  <optgroup label="Older Sessions">
+                    {olderSessionOptions.map((opt) => (
+                      <option key={opt.conversationId} value={opt.conversationId}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                </>
+              ) : (
+                activeSelectableOptions.map((opt) => (
+                  <option key={opt.conversationId} value={opt.conversationId}>
+                    {opt.label}
+                  </option>
+                ))
+              )}
+            </select>
+          ) : (
+            <span
+              className="min-w-0 flex-1 truncate text-xs font-semibold text-fg-2"
+              title={scopeMode === "focused" ? focusedLabel : "All Active Sessions"}
+            >
+              {scopeMode === "focused" ? focusedLabel : "All Active Sessions"}
+            </span>
+          )}
+
+          {surface === "aux_pane" ? (
+            <div className="flex shrink-0 items-center gap-1">
+              <span
+                data-testid="focus-source-badge"
+                className={`whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none ${
+                  isHostBound
+                    ? "border-status-ok-border bg-status-ok-bg text-status-ok"
+                    : isPinned
+                      ? "border-accent bg-surface-1 text-accent"
+                      : "border-line-1 bg-surface-2 text-fg-2"
+                }`}
+              >
+                {isHostBound ? "Host Bound" : isPinned ? "Pinned" : "Follow Latest"}
+              </span>
+              {isPinned ? (
+                <button
+                  type="button"
+                  onClick={() => handlePinSessionChange("")}
+                  className="whitespace-nowrap rounded border border-line-1 bg-surface-1 px-2 py-1 text-xs font-semibold leading-none text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
+                >
+                  Follow Latest
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          <fieldset
+            aria-label="Task Scope"
+            className="m-0 flex shrink-0 items-center gap-1 border-0 p-0"
           >
-            Current Session ({scopedTasks.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setScopeMode("all")}
-            aria-pressed={scopeMode === "all"}
-            className={`whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none transition-colors ${
-              scopeMode === "all"
-                ? "border-accent bg-surface-1 text-accent"
-                : "border-line-1 bg-surface-2 text-fg-2 hover:bg-surface-3"
-            }`}
+            <button
+              type="button"
+              onClick={() => setScopeMode("focused")}
+              aria-pressed={scopeMode === "focused"}
+              className={`whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none transition-colors ${
+                scopeMode === "focused"
+                  ? "border-accent bg-surface-1 text-accent"
+                  : "border-line-1 bg-surface-2 text-fg-2 hover:bg-surface-3"
+              }`}
+            >
+              Current Session ({scopedTasks.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setScopeMode("all")}
+              aria-pressed={scopeMode === "all"}
+              className={`whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none transition-colors ${
+                scopeMode === "all"
+                  ? "border-accent bg-surface-1 text-accent"
+                  : "border-line-1 bg-surface-2 text-fg-2 hover:bg-surface-3"
+              }`}
+            >
+              All Sessions ({allTasksSorted.length})
+            </button>
+          </fieldset>
+        </div>
+
+        {quickPillRoots.length >= 2 ? (
+          <fieldset
+            data-testid="session-quick-pills"
+            className="m-0 flex flex-wrap items-center gap-1 border-0 p-0"
+            aria-label="Quick Session Switcher"
           >
-            All Sessions ({allTasksSorted.length})
-          </button>
-        </fieldset>
+            {quickPillRoots.map((root) => {
+              const rootTasks = collectForestTasks([root]);
+              const tone = resolveSessionPillTone(root, rootTasks);
+              const isSelected = pinnedSessionId === root.conversationId;
+              const pillLabel = formatSessionPillLabel(root);
+              const fullLabel = formatSessionHeaderLabel({
+                workspaceName: root.workspaceName,
+                title: root.session
+                  ? root.session.title
+                  : root.title === root.conversationId
+                    ? undefined
+                    : root.title,
+                conversationId: root.conversationId,
+              });
+
+              return (
+                <button
+                  key={root.conversationId}
+                  type="button"
+                  aria-pressed={isSelected}
+                  title={fullLabel}
+                  onClick={() => handlePinSessionChange(isSelected ? "" : root.conversationId)}
+                  className={`inline-flex min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold leading-none transition-colors ${
+                    isSelected
+                      ? "border-accent bg-surface-1 text-accent"
+                      : "border-line-1 bg-surface-2 text-fg-2 hover:bg-surface-3 hover:text-fg-1"
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${sessionPillDotClass(tone)}`}
+                    aria-hidden="true"
+                  />
+                  <span className="max-w-[140px] truncate">{pillLabel}</span>
+                  <span className="font-mono text-fg-3">({rootTasks.length})</span>
+                </button>
+              );
+            })}
+          </fieldset>
+        ) : null}
       </div>
     );
   };
@@ -1132,6 +1546,7 @@ export function TelemetryWorkspace({
           activeFilter={activeHealthFilter}
           onFilterChange={handleHealthFilterChange}
         />
+        {surface === "aux_pane" && olderSessionOptions.length > 0 ? renderScopeBar() : null}
         <section
           aria-label="Active Background Tasks"
           className="flex min-w-0 flex-col items-center justify-center gap-4 rounded-lg border border-line-1 bg-surface-2 px-4 py-12 text-center"

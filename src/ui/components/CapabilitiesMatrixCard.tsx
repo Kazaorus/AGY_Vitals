@@ -1,10 +1,16 @@
 import { SlidersHorizontal } from "lucide-react";
-import type { HostCapabilitiesSnapshot, HostContextSnapshot, SurfaceType } from "../../shared";
+import type {
+  HostCapabilitiesSnapshot,
+  HostContextProbeKeys,
+  HostContextSnapshot,
+  SurfaceType,
+} from "../../shared";
 
 export interface CapabilitiesMatrixCardProps {
   surface: SurfaceType;
   capabilities: HostCapabilitiesSnapshot;
   hostContext: HostContextSnapshot;
+  hostContextProbe?: HostContextProbeKeys;
   compact?: boolean;
 }
 
@@ -60,6 +66,7 @@ export function CapabilitiesMatrixCard({
   surface,
   capabilities,
   hostContext,
+  hostContextProbe,
   compact = false,
 }: CapabilitiesMatrixCardProps) {
   const isGlobal = surface === "global";
@@ -109,6 +116,70 @@ export function CapabilitiesMatrixCard({
     },
   ];
 
+  const probeItems = [
+    {
+      label: "hostBinding",
+      value: hostContextProbe?.resolvedConversationIdPresent
+        ? "bound"
+        : "unverified (copy-safe wakeup)",
+    },
+    {
+      label: "hostContext.keys",
+      value:
+        hostContext.rawKeys && hostContext.rawKeys.length > 0
+          ? hostContext.rawKeys.join(", ")
+          : "none",
+    },
+    {
+      label: "mcp.extra.keys",
+      value:
+        hostContextProbe && hostContextProbe.extraKeys.length > 0
+          ? hostContextProbe.extraKeys.join(", ")
+          : "none",
+    },
+    {
+      label: "mcpReq.keys",
+      value:
+        hostContextProbe?.mcpReqKeys && hostContextProbe.mcpReqKeys.length > 0
+          ? hostContextProbe.mcpReqKeys.join(", ")
+          : "none",
+    },
+    {
+      label: "mcpReq.envelope.keys",
+      value:
+        hostContextProbe?.envelopeKeys && hostContextProbe.envelopeKeys.length > 0
+          ? hostContextProbe.envelopeKeys.join(", ")
+          : "none",
+    },
+    {
+      label: "mcp._meta.keys",
+      value:
+        hostContextProbe && hostContextProbe.metaKeys.length > 0
+          ? hostContextProbe.metaKeys.join(", ")
+          : "none",
+    },
+    {
+      label: "mcp.sessionId",
+      value: hostContextProbe?.sessionIdPresent ? "present" : "absent",
+    },
+    ...(hostContext.toolInfoKeys && hostContext.toolInfoKeys.length > 0
+      ? [
+          {
+            label: "hostContext.toolInfo.keys",
+            value: hostContext.toolInfoKeys.join(", "),
+          },
+        ]
+      : []),
+    ...(hostContextProbe && hostContextProbe.nestedAntigravityKeys.length > 0
+      ? [
+          {
+            label: "mcp.antigravity.keys",
+            value: hostContextProbe.nestedAntigravityKeys.join(", "),
+          },
+        ]
+      : []),
+  ];
+
   return (
     <section
       aria-label="Host Capabilities & Context"
@@ -154,6 +225,31 @@ export function CapabilitiesMatrixCard({
                 {item.label}
               </div>
               <div className="truncate font-mono text-xs font-normal text-fg-1" title={item.value}>
+                {item.value}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div
+        data-testid="host-context-probe-section"
+        className="mt-2 rounded border border-line-1 bg-surface-1 p-2"
+      >
+        <div className="mb-2 text-xs font-semibold text-fg-3">hostContextProbe (keys only)</div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {probeItems.map((item) => (
+            <div key={item.label} className="min-w-0">
+              <div
+                className="truncate font-mono text-xs font-semibold text-fg-3"
+                title={item.label}
+              >
+                {item.label}
+              </div>
+              <div
+                className="break-words whitespace-normal font-mono text-xs font-normal text-fg-1"
+                title={item.value}
+              >
                 {item.value}
               </div>
             </div>

@@ -15,6 +15,7 @@ import {
   THEME_SWATCH_TOKENS,
 } from "../../src/shared";
 import { BaselineReportBar } from "../../src/ui/components/BaselineReportBar";
+import { CapabilitiesMatrixCard } from "../../src/ui/components/CapabilitiesMatrixCard";
 import { EnvInheritanceCard } from "../../src/ui/components/EnvInheritanceCard";
 import { HostDiagnosticsView } from "../../src/ui/components/HostDiagnosticsView";
 import { SchedulerStressCard } from "../../src/ui/components/SchedulerStressCard";
@@ -470,5 +471,73 @@ describe("Host Diagnostics 5 Cards & Multi-Surface View", () => {
     const tablist = screen.getByRole("tablist");
     expect(tablist.parentElement?.style.maxHeight).toBe("560px");
     document.documentElement.style.removeProperty("--color-background-primary");
+  });
+
+  it("renders key-only hostContextProbe section on CapabilitiesMatrixCard without leaking values", () => {
+    const { rerender } = render(
+      <CapabilitiesMatrixCard
+        surface="aux_pane"
+        capabilities={makeCapabilities("aux_pane")}
+        hostContext={makeHostContext({
+          rawKeys: ["displayMode", "platform", "theme", "toolInfo"],
+          toolInfoKeys: ["id", "name"],
+        })}
+        hostContextProbe={{
+          capturedAt: "2026-11-30T12:00:00.000Z",
+          lastToolName: "vitals_open_session",
+          extraKeys: ["_meta", "mcpReq", "requestId", "sessionId"],
+          mcpReqKeys: ["_meta", "envelope", "id", "method"],
+          envelopeKeys: ["_meta", "jsonrpc"],
+          metaKeys: ["com.google.antigravity/ui", "progressToken"],
+          nestedAntigravityKeys: ["com.google.antigravity/ui.entrypoints"],
+          sessionIdPresent: true,
+          resolvedConversationIdPresent: false,
+        }}
+      />,
+    );
+
+    const probeSection = screen.getByTestId("host-context-probe-section");
+    expect(probeSection.textContent).toContain("unverified (copy-safe wakeup)");
+    expect(probeSection.textContent).toContain("displayMode, platform, theme, toolInfo");
+    expect(probeSection.textContent).toContain("_meta, mcpReq, requestId, sessionId");
+    expect(probeSection.textContent).toContain("mcpReq.keys");
+    expect(probeSection.textContent).toContain("_meta, envelope, id, method");
+    expect(probeSection.textContent).toContain("mcpReq.envelope.keys");
+    expect(probeSection.textContent).toContain("_meta, jsonrpc");
+    expect(probeSection.textContent).toContain("com.google.antigravity/ui, progressToken");
+    expect(probeSection.textContent).toContain("mcp.sessionId");
+    expect(probeSection.textContent).toContain("present");
+    expect(probeSection.textContent).toContain("id, name");
+    expect(probeSection.textContent).toContain("com.google.antigravity/ui.entrypoints");
+
+    const metaKeysValueEl = screen.getByTitle("com.google.antigravity/ui, progressToken");
+    expect(metaKeysValueEl.className).toContain("break-words");
+    expect(metaKeysValueEl.className).toContain("whitespace-normal");
+    expect(metaKeysValueEl.className).not.toContain("truncate");
+
+    rerender(
+      <CapabilitiesMatrixCard
+        surface="aux_pane"
+        capabilities={makeCapabilities("aux_pane")}
+        hostContext={makeHostContext()}
+        hostContextProbe={{
+          capturedAt: "2026-11-30T12:01:00.000Z",
+          lastToolName: "vitals_list_tasks",
+          extraKeys: ["_meta"],
+          mcpReqKeys: [],
+          envelopeKeys: [],
+          metaKeys: ["conversationId"],
+          nestedAntigravityKeys: [],
+          sessionIdPresent: false,
+          resolvedConversationIdPresent: true,
+        }}
+      />,
+    );
+
+    const boundSection = screen.getByTestId("host-context-probe-section");
+    expect(boundSection.textContent).toContain("bound");
+    expect(boundSection.textContent).toContain("absent");
+    expect(boundSection.textContent).not.toContain("unverified (copy-safe wakeup)");
+    expect(boundSection.textContent).toContain("none");
   });
 });

@@ -40,6 +40,9 @@ function makeSession(overrides: Partial<FsSessionTelemetry> = {}): FsSessionTele
       ? { annotationTitle: overrides.annotationTitle }
       : {}),
     ...(overrides.sessionTitle !== undefined ? { sessionTitle: overrides.sessionTitle } : {}),
+    ...(overrides.lastUserViewTimeMs !== undefined
+      ? { lastUserViewTimeMs: overrides.lastUserViewTimeMs }
+      : {}),
     lastActivityAt: overrides.lastActivityAt ?? "2026-11-27T01:00:00.000Z",
     undeliveredCount: overrides.undeliveredCount ?? 0,
     tasks: overrides.tasks ?? [],
@@ -125,7 +128,7 @@ describe("fuseTelemetryState", () => {
           role: "Swarm Worker",
           state: "SUBAGENT_STATE_ALIVE",
           spawnStepIndex: 5,
-          workspaceUris: ["file:///f:/workspace/agy-vitals"],
+          workspaceUris: ["file:///f:/neiproj/agy-vitals"],
         },
       ],
       tasks: [makeTask({ conversationId: "conv-root", taskStepIndex: 4, status: "running" })],
@@ -365,7 +368,7 @@ describe("fuseTelemetryState", () => {
           role: "Swarm Worker (bugfix)",
           state: "SUBAGENT_STATE_ALIVE",
           spawnStepIndex: 10,
-          workspaceUris: ["file:///f%3A/workspace/agy-vitals"],
+          workspaceUris: ["file:///f%3A/neiproj/agy-vitals"],
         },
       ],
       tasks: [makeTask({ conversationId: "root-conv-1", taskStepIndex: 1 })],
@@ -389,7 +392,7 @@ describe("fuseTelemetryState", () => {
         ts: "2026-11-27T02:00:00.000Z",
         hookEventName: "PreToolUse",
         conversationId: "root-conv-1",
-        cwd: "f:\\workspace\\agy-vitals",
+        cwd: "f:\\neiproj\\agy-vitals",
       },
       // Most recent event is from a child subagent; resolver should still focus its non-subagent root!
       {
@@ -440,7 +443,7 @@ describe("fuseTelemetryState", () => {
           typeName: "worker",
           role: "Swarm Worker (monitor)",
           state: "SUBAGENT_STATE_ALIVE",
-          workspaceUris: ["file:///f:/workspace/agy-vitals"],
+          workspaceUris: ["file:///f:/neiproj/agy-vitals"],
         },
       ],
     });
@@ -546,5 +549,76 @@ describe("fuseTelemetryState", () => {
     expect(t1?.logFileUri).toContain("task%20%231.log");
     expect(t2?.logFileUri).toBeUndefined();
     expect(t3?.logFileUri).toBeUndefined();
+  });
+
+  it("ignores on-blur lastUserViewTimeMs when resolving auto focus and follows latest PreInvocation/tool hook events instead", () => {
+    const devSession = makeSession({
+      conversationId: "conv-dev",
+      workspaceName: "agy-vitals",
+      sessionTitle: "AGY Vitals Dev",
+      lastUserViewTimeMs: Date.parse("2026-11-29T14:46:00.000Z"),
+      tasks: [makeTask({ conversationId: "conv-dev", taskStepIndex: 1 })],
+    });
+    const demoSession = makeSession({
+      conversationId: "conv-demo",
+      workspaceName: "other-workspace",
+      sessionTitle: "Other Workspace Demo",
+      // Newer on-blur view time from leaving conv-demo must NOT steal auto focus.
+      lastUserViewTimeMs: Date.parse("2026-11-29T14:56:47.000Z"),
+      tasks: [makeTask({ conversationId: "conv-demo", taskStepIndex: 2 })],
+    });
+
+    const snapshot = fuseTelemetryState({
+      fsSessions: [devSession, demoSession],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      hookEvents: [
+        {
+          schemaVersion: 1,
+          ts: "2026-11-29T14:46:21.000Z",
+          hookEventName: "PostToolUse",
+          conversationId: "conv-dev",
+          toolName: "run_command",
+        },
+        {
+          schemaVersion: 1,
+          ts: "2026-11-29T14:50:00.000Z",
+          hookEventName: "PreInvocation",
+          conversationId: "conv-dev",
+          cwd: "f:\\neiproj\\agy-vitals",
+        },
+      ],
+      sessionCatalog: [
+        {
+          conversationId: "conv-old-7d",
+          title: "Old Plugin Install Session",
+          lastActivityAt: "2026-11-22T10:00:00.000Z",
+          inActiveWindow: false,
+        },
+      ],
+      generatedAt: "2026-11-29T14:57:00.000Z",
+    });
+
+    expect(isTelemetrySnapshot(snapshot)).toBe(true);
+    expect(snapshot.focusedConversationId).toBe("conv-dev");
+    expect(snapshot.focusSource).toBe("hook");
+    expect(snapshot.focusedSessionIds).toEqual(["conv-dev"]);
+    expect(snapshot.sessionCatalog?.some((entry) => entry.conversationId === "conv-old-7d")).toBe(
+      true,
+    );
+
+    // Explicit pinned focus is preserved even when maxSessions cap is tight.
+    const pinnedSnapshot = fuseTelemetryState({
+      fsSessions: [devSession, demoSession],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      focusedConversationId: "conv-demo",
+      focusSource: "pinned",
+      maxSessions: 1,
+      generatedAt: "2026-11-29T14:57:00.000Z",
+    });
+    expect(pinnedSnapshot.focusedConversationId).toBe("conv-demo");
+    expect(pinnedSnapshot.focusSource).toBe("pinned");
+    expect(pinnedSnapshot.sessions.map((s) => s.conversationId)).toEqual(["conv-demo"]);
   });
 });

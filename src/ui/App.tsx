@@ -103,6 +103,8 @@ export function App(props: AppProps = {}) {
     prefsLoadError,
     prefsSaveError,
     connected,
+    pinnedConversationId,
+    setPinnedConversationId,
     refreshHostSnapshot,
     refreshTelemetry,
     refreshPrefs,
@@ -229,14 +231,16 @@ export function App(props: AppProps = {}) {
   );
 
   const activeEscalationSessionId = useMemo(() => {
-    if (!telemetry?.focusedConversationId) {
+    const targetConvId =
+      surface === "aux_pane" && pinnedConversationId
+        ? pinnedConversationId
+        : telemetry?.focusedConversationId;
+    if (!targetConvId || !telemetry) {
       return undefined;
     }
-    const focused = telemetry.sessions.find(
-      (session) => session.conversationId === telemetry.focusedConversationId,
-    );
-    return focused?.rootConversationId ?? telemetry.focusedConversationId;
-  }, [telemetry]);
+    const focused = telemetry.sessions.find((session) => session.conversationId === targetConvId);
+    return focused?.rootConversationId ?? targetConvId;
+  }, [surface, pinnedConversationId, telemetry]);
 
   const defaultAutoFollow = prefs?.autoFollowDefault ?? DEFAULT_UI_PREFS.autoFollowDefault;
   const defaultWrapLines = prefs?.wrapLinesDefault ?? DEFAULT_UI_PREFS.wrapLinesDefault;
@@ -689,6 +693,8 @@ export function App(props: AppProps = {}) {
             onRecordEscalation={recordEscalation}
             onResetEscalation={resetEscalation}
             onReadLogTail={readLogTail}
+            pinnedSessionId={pinnedConversationId}
+            onPinSessionChange={setPinnedConversationId}
             drawerContentTaskId={drawerState?.taskId ?? null}
             drawerContentText={drawerState?.content ?? ""}
             renderDrawer={(task, drawerOptions) => {

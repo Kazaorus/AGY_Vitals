@@ -18,6 +18,7 @@ import {
   isRecordEscalationResult,
   isRescueKillTreeResult,
   isResetEscalationResult,
+  isTelemetrySnapshot,
   MAX_MODEL_DIAGNOSTICS_BYTES,
   MCP_TOOL_NAMES,
   PLUGIN_DISPLAY_NAME,
@@ -406,6 +407,65 @@ describe("AGY Vitals MCP server end-to-end", () => {
     for (const filePath of files) {
       const source = await fs.readFile(filePath, "utf8");
       expect(source, `Forbidden stdout call in ${filePath}`).not.toMatch(forbiddenStdoutPattern);
+    }
+  });
+
+  it("resolves focusSource defensively on vitals_list_tasks when extra.mcpReq._meta carries antigravity.google/conversation_id", async () => {
+    const { client, config } = await createConnectedFixture();
+    const convA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const convB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    for (const convId of [convA, convB]) {
+      const logsDir = path.join(config.brainRoot ?? "", convId, ".system_generated", "logs");
+      await fs.mkdir(logsDir, { recursive: true });
+      await fs.writeFile(
+        path.join(logsDir, "transcript.jsonl"),
+        `${JSON.stringify({
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date().toISOString(),
+          content: `Start ${convId}`,
+        })}\n`,
+        "utf8",
+      );
+    }
+
+    const noArgResult = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "aux_pane" },
+      _meta: { "antigravity.google/conversation_id": convA },
+    });
+    expect(noArgResult.isError).not.toBe(true);
+    expect(isTelemetrySnapshot(noArgResult.structuredContent)).toBe(true);
+    if (isTelemetrySnapshot(noArgResult.structuredContent)) {
+      expect(noArgResult.structuredContent.focusSource).toBe("host");
+      expect(noArgResult.structuredContent.focusedConversationId).toBe(convA);
+    }
+
+    const sameArgResult = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "aux_pane", conversationId: convA },
+      _meta: { "antigravity.google/conversation_id": convA },
+    });
+    expect(sameArgResult.isError).not.toBe(true);
+    expect(isTelemetrySnapshot(sameArgResult.structuredContent)).toBe(true);
+    if (isTelemetrySnapshot(sameArgResult.structuredContent)) {
+      expect(sameArgResult.structuredContent.focusSource).toBe("host");
+      expect(sameArgResult.structuredContent.focusedConversationId).toBe(convA);
+    }
+
+    const overrideAttemptResult = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "aux_pane", conversationId: convB, focusMode: "host" },
+      _meta: { "antigravity.google/conversation_id": convA },
+    });
+    expect(overrideAttemptResult.isError).not.toBe(true);
+    expect(isTelemetrySnapshot(overrideAttemptResult.structuredContent)).toBe(true);
+    if (isTelemetrySnapshot(overrideAttemptResult.structuredContent)) {
+      expect(overrideAttemptResult.structuredContent.focusSource).toBe("pinned");
+      expect(overrideAttemptResult.structuredContent.focusedConversationId).toBe(convB);
     }
   });
 });

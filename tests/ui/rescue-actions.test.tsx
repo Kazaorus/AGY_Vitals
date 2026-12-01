@@ -1,6 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  type EscalationCandidate,
+  type EscalationSnapshotState,
   getTaskCompositeId,
   type HostCapabilitiesSnapshot,
   type HostContextSnapshot,
@@ -116,7 +118,10 @@ function makeDeadlockTask(overrides: Partial<TelemetryTask> = {}): TelemetryTask
   };
 }
 
-function makeSnapshot(tasks: TelemetryTask[]): TelemetrySnapshot {
+function makeSnapshot(
+  tasks: TelemetryTask[],
+  overrides: Partial<TelemetrySnapshot> = {},
+): TelemetrySnapshot {
   const bySession = new Map<string, TelemetryTask[]>();
   for (const task of tasks) {
     const list = bySession.get(task.conversationId) ?? [];
@@ -153,6 +158,7 @@ function makeSnapshot(tasks: TelemetryTask[]): TelemetrySnapshot {
       tasks: sessionTasks,
     })),
     tasks,
+    ...overrides,
   };
 }
 
@@ -192,13 +198,14 @@ describe("Phase 6 Rescue Actions (TaskActionBar, KillConfirmBar, Open Raw Log, W
       }),
     });
 
-    const snapshot = makeSnapshot([
-      eligibleDeadlock,
-      lowConfidenceDeadlock,
-      activeTask,
-      approvalTask,
-      silentComputingTask,
-    ]);
+    const snapshot = makeSnapshot(
+      [eligibleDeadlock, lowConfidenceDeadlock, activeTask, approvalTask, silentComputingTask],
+      {
+        focusSource: "host",
+        focusedConversationId: eligibleDeadlock.conversationId,
+        focusedSessionIds: [eligibleDeadlock.conversationId],
+      },
+    );
 
     const { container, rerender } = render(
       <TelemetryWorkspace
@@ -316,7 +323,11 @@ describe("Phase 6 Rescue Actions (TaskActionBar, KillConfirmBar, Open Raw Log, W
       <TelemetryWorkspace
         surface="aux_pane"
         hostContext={makeHostContext()}
-        snapshot={makeSnapshot([taskA, taskB])}
+        snapshot={makeSnapshot([taskA, taskB], {
+          focusSource: "host",
+          focusedConversationId: taskA.conversationId,
+          focusedSessionIds: [taskA.conversationId],
+        })}
         loading={false}
         errorCode={null}
         selectedTaskId={null}
@@ -455,7 +466,11 @@ describe("Phase 6 Rescue Actions (TaskActionBar, KillConfirmBar, Open Raw Log, W
       <TelemetryWorkspace
         surface="aux_pane"
         hostContext={makeHostContext()}
-        snapshot={makeSnapshot([task])}
+        snapshot={makeSnapshot([task], {
+          focusSource: "host",
+          focusedConversationId: task.conversationId,
+          focusedSessionIds: [task.conversationId],
+        })}
         loading={false}
         errorCode={null}
         selectedTaskId={null}
@@ -621,6 +636,7 @@ describe("Phase 6 Rescue Actions (TaskActionBar, KillConfirmBar, Open Raw Log, W
   });
 
   it("handles Wakeup Session on aux_pane (with copy fallback on error) and Copy Wakeup Prompt on global", async () => {
+    vi.useFakeTimers();
     const task = makeDeadlockTask();
     const writeTextMock = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
@@ -637,7 +653,11 @@ describe("Phase 6 Rescue Actions (TaskActionBar, KillConfirmBar, Open Raw Log, W
       <TelemetryWorkspace
         surface="aux_pane"
         hostContext={makeHostContext()}
-        snapshot={makeSnapshot([task])}
+        snapshot={makeSnapshot([task], {
+          focusSource: "host",
+          focusedConversationId: task.conversationId,
+          focusedSessionIds: [task.conversationId],
+        })}
         loading={false}
         errorCode={null}
         selectedTaskId={null}
@@ -657,9 +677,14 @@ describe("Phase 6 Rescue Actions (TaskActionBar, KillConfirmBar, Open Raw Log, W
     expect(sentPrompt).not.toContain("Alice Smith");
     expect(screen.getByTestId("workspace-status-notice").textContent).toContain("Wakeup Sent");
 
+    // Advance past 15s cooldown so explicit Resend Wakeup becomes active.
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+
     // Second click rejects -> copies prompt and notifies user.
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Wakeup Session" }));
+      fireEvent.click(screen.getByRole("button", { name: "Resend Wakeup" }));
     });
     expect(writeTextMock).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("workspace-status-notice").textContent).toContain(
@@ -692,5 +717,353 @@ describe("Phase 6 Rescue Actions (TaskActionBar, KillConfirmBar, Open Raw Log, W
     expect(screen.getByTestId("workspace-status-notice").textContent).toContain(
       "Copied Wakeup Prompt",
     );
+  });
+
+  it("P0 cross-session guardrail: degrades Wakeup to Copy Wakeup Prompt with 0 sendMessage calls when focusSource is hook/pinned or task is foreign", async () => {
+    const task = makeDeadlockTask({ conversationId: "conv-target-222" });
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+    const onSendWakeupMessage = vi.fn().mockResolvedValue({ ok: true });
+
+    const { rerender } = render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task], {
+          focusSource: "hook",
+          focusedConversationId: task.conversationId,
+          focusedSessionIds: [task.conversationId],
+        })}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    expect(screen.queryByRole("button", { name: "Wakeup Session" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy Wakeup Prompt" }));
+    });
+    expect(onSendWakeupMessage).not.toHaveBeenCalled();
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("workspace-status-notice").textContent).toContain(
+      "Copied Wakeup Prompt",
+    );
+
+    // Also verify focusSource="pinned" and host-bound viewing a foreign task both stay copy-safe.
+    writeTextMock.mockClear();
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task], {
+          focusSource: "pinned",
+          focusedConversationId: task.conversationId,
+          focusedSessionIds: [task.conversationId],
+        })}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Wakeup Session" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy Wakeup Prompt" }));
+    });
+    expect(onSendWakeupMessage).not.toHaveBeenCalled();
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+
+    // Host bound to conv-host-111 while viewing foreign task in All Sessions -> still copy-safe.
+    writeTextMock.mockClear();
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task], {
+          focusSource: "host",
+          focusedConversationId: "conv-host-111",
+          focusedSessionIds: ["conv-host-111"],
+        })}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^All Sessions/ }));
+    expect(screen.queryByRole("button", { name: "Wakeup Session" })).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy Wakeup Prompt" }));
+    });
+    expect(onSendWakeupMessage).not.toHaveBeenCalled();
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces 15s anti-spam cooldown after direct Wakeup Session, ignores rapid clicks, and unlocks as Resend Wakeup", async () => {
+    vi.useFakeTimers();
+    const task = makeDeadlockTask();
+    const onSendWakeupMessage = vi.fn().mockResolvedValue({ ok: true });
+
+    const { rerender } = render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task], {
+          focusSource: "host",
+          focusedConversationId: task.conversationId,
+          focusedSessionIds: [task.conversationId],
+        })}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    const readyBtn = screen.getByRole("button", { name: "Wakeup Session" }) as HTMLButtonElement;
+    expect(readyBtn.getAttribute("data-wakeup-state")).toBe("ready");
+    expect(readyBtn.disabled).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(readyBtn);
+    });
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(1);
+
+    const cooldownBtn = screen.getByRole("button", {
+      name: /Wakeup Sent \(retry in 15s\)/,
+    }) as HTMLButtonElement;
+    expect(cooldownBtn.disabled).toBe(true);
+    expect(cooldownBtn.getAttribute("data-wakeup-state")).toBe("cooldown");
+
+    // Rapid click during cooldown must be ignored.
+    await act(async () => {
+      fireEvent.click(cooldownBtn);
+    });
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(1);
+
+    // Advance 5s -> countdown ticks down to 10s.
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    const tickingBtn = screen.getByRole("button", {
+      name: /Wakeup Sent \(retry in 10s\)/,
+    }) as HTMLButtonElement;
+    expect(tickingBtn.disabled).toBe(true);
+    expect(tickingBtn.getAttribute("data-wakeup-state")).toBe("cooldown");
+
+    // Advance remaining 10s -> unlocks with explicit Resend Wakeup state.
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    const resendBtn = screen.getByRole("button", { name: "Resend Wakeup" }) as HTMLButtonElement;
+    expect(resendBtn.disabled).toBe(false);
+    expect(resendBtn.getAttribute("data-wakeup-state")).toBe("resend");
+
+    // Explicit resend sends a second wakeup and re-enters cooldown.
+    await act(async () => {
+      fireEvent.click(resendBtn);
+    });
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(2);
+    expect(
+      (screen.getByRole("button", { name: /Wakeup Sent \(retry in 15s\)/ }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // When task recovers (wakeupNeeded=false) and later hits a fresh incident, button resets to Wakeup Session.
+    const recoveredTask = makeDeadlockTask({
+      status: "running",
+      health: makeDeadlockHealth({ healthState: "ACTIVE", wakeupNeeded: false }),
+    });
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([recoveredTask], {
+          focusSource: "host",
+          focusedConversationId: recoveredTask.conversationId,
+          focusedSessionIds: [recoveredTask.conversationId],
+        })}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /Wakeup|Resend/ })).toBeNull();
+
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task], {
+          focusSource: "host",
+          focusedConversationId: task.conversationId,
+          focusedSessionIds: [task.conversationId],
+        })}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+    const freshBtn = screen.getByRole("button", { name: "Wakeup Session" }) as HTMLButtonElement;
+    expect(freshBtn.getAttribute("data-wakeup-state")).toBe("ready");
+    expect(freshBtn.disabled).toBe(false);
+  });
+
+  it("syncs Auto-Escalate send into the matching task's 15s manual wakeup cooldown and transitions to Resend Wakeup", async () => {
+    vi.useFakeTimers();
+    const task = makeDeadlockTask();
+    const compositeId = getTaskCompositeId(task);
+    const candidate: EscalationCandidate = {
+      taskId: compositeId,
+      taskKey: task.taskKey,
+      conversationId: task.conversationId,
+      rootSessionId: task.conversationId,
+      title: task.title,
+      healthState: "SUSPECTED_DEADLOCK",
+      rootCause: "GRANDCHILD_HANDLE_LEAK",
+      wakeupReason: "deadlock_detected",
+      probeConfidence: "high",
+      severityLevel: 3,
+      incidentFingerprint:
+        "SUSPECTED_DEADLOCK:GRANDCHILD_HANDLE_LEAK:deadlock_detected:18420::4096",
+      firstEligibleAt: "2026-11-28T10:00:00.000Z",
+      graceMs: 30_000,
+      quietDurationMs: 45_000,
+      listeningPorts: [3000],
+      suggestedPrompt: "[AGY Vitals] Auto-escalate wakeup prompt",
+    };
+    const escalation: EscalationSnapshotState = {
+      enabled: true,
+      countdownSeconds: 5,
+      taskCooldownMs: 600_000,
+      sessionCooldownMs: 180_000,
+      maxPerSession: 3,
+      readyCandidates: [candidate],
+      sessions: {
+        [task.conversationId]: {
+          rootSessionId: task.conversationId,
+          escalationCount: 0,
+          maxPerSession: 3,
+          circuitBreakerTripped: false,
+        },
+      },
+    };
+    const onSendWakeupMessage = vi.fn().mockResolvedValue({ ok: true });
+    const onRecordEscalation = vi.fn().mockResolvedValue({ ok: true });
+
+    render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task], {
+          focusSource: "host",
+          focusedConversationId: task.conversationId,
+          focusedSessionIds: [task.conversationId],
+          escalation,
+        })}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onSendWakeupMessage={onSendWakeupMessage}
+        onRecordEscalation={onRecordEscalation}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Wakeup Session" })).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send Escalation Now" }));
+    });
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(1);
+    expect(onRecordEscalation).toHaveBeenCalledTimes(1);
+
+    const cooldownBtn = screen.getByRole("button", {
+      name: /Wakeup Sent \(retry in 15s\)/,
+    }) as HTMLButtonElement;
+    expect(cooldownBtn.disabled).toBe(true);
+    expect(cooldownBtn.getAttribute("data-wakeup-state")).toBe("cooldown");
+
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    const resendBtn = screen.getByRole("button", { name: "Resend Wakeup" }) as HTMLButtonElement;
+    expect(resendBtn.disabled).toBe(false);
+    expect(resendBtn.getAttribute("data-wakeup-state")).toBe("resend");
+  });
+
+  it("keeps copy-only Copy Wakeup Prompt always clickable without cooldown lock", async () => {
+    vi.useFakeTimers();
+    const task = makeDeadlockTask();
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+    const onSendWakeupMessage = vi.fn().mockResolvedValue({ ok: true });
+
+    render(
+      <TelemetryWorkspace
+        surface="global"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task])}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={GLOBAL_CAPABILITIES}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    const copyBtn = screen.getByRole("button", { name: "Copy Wakeup Prompt" }) as HTMLButtonElement;
+    expect(copyBtn.getAttribute("data-wakeup-state")).toBe("copy");
+    expect(copyBtn.disabled).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(copyBtn);
+    });
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+    expect(onSendWakeupMessage).not.toHaveBeenCalled();
+
+    // Remains immediately clickable (no cooldown lock).
+    const copyBtnAfter = screen.getByRole("button", {
+      name: "Copy Wakeup Prompt",
+    }) as HTMLButtonElement;
+    expect(copyBtnAfter.getAttribute("data-wakeup-state")).toBe("copy");
+    expect(copyBtnAfter.disabled).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(copyBtnAfter);
+    });
+    expect(writeTextMock).toHaveBeenCalledTimes(2);
   });
 });

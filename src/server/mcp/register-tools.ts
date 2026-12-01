@@ -5,6 +5,7 @@ import {
   APP_RESOURCE_URI,
   type EntrypointToolResult,
   HEALTH_FILTER_KEYS,
+  type HostContextProbeKeys,
   LOG_TAIL_DEFAULT_CHUNK_BYTES,
   LOG_TAIL_MAX_CHUNK_BYTES,
   type LogTailResponse,
@@ -15,6 +16,7 @@ import {
   type PingLaneResult,
   PLUGIN_DISPLAY_NAME,
   type RescueKillTreeResult,
+  type SessionFocusSource,
   SURFACE_SUBTITLES,
   type SurfaceType,
   type TelemetrySnapshot,
@@ -48,6 +50,7 @@ const pingLaneInputSchema = z.object({
 const listTasksInputSchema = z.object({
   surface: z.enum(["aux_pane", "global", "inline"]).optional(),
   conversationId: z.string().optional(),
+  focusMode: z.enum(["host", "pinned"]).optional(),
   forceProbeLs: z.boolean().optional(),
 });
 
@@ -113,19 +116,205 @@ function toStructuredRecord(value: object): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function extractMetaConversationId(extra: unknown): string | undefined {
-  if (typeof extra !== "object" || extra === null) {
-    return undefined;
+const MAX_HOST_PROBE_KEYS = 32;
+
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function collectSortedKeys(record: Record<string, unknown> | undefined): string[] {
+  if (!record) {
+    return [];
   }
-  const meta = (extra as { _meta?: unknown })._meta;
-  if (typeof meta !== "object" || meta === null) {
-    return undefined;
+  return Object.keys(record).sort().slice(0, MAX_HOST_PROBE_KEYS);
+}
+
+function collectMergedSortedKeys(records: Array<Record<string, unknown> | undefined>): string[] {
+  const keys = new Set<string>();
+  for (const record of records) {
+    if (!record) {
+      continue;
+    }
+    for (const key of Object.keys(record)) {
+      keys.add(key);
+    }
   }
-  const record = meta as Record<string, unknown>;
-  for (const key of ["conversationId", "conversation_id"]) {
+  return [...keys].sort().slice(0, MAX_HOST_PROBE_KEYS);
+}
+
+function collectNestedAntigravityKeys(
+  records: Array<Record<string, unknown> | undefined>,
+): string[] {
+  const keys = new Set<string>();
+  for (const record of records) {
+    if (!record) {
+      continue;
+    }
+    for (const [key, value] of Object.entries(record)) {
+      if (
+        (key.startsWith("antigravity.google/") || key.startsWith("com.google.antigravity/")) &&
+        isPlainObjectRecord(value)
+      ) {
+        for (const nestedKey of Object.keys(value)) {
+          keys.add(`${key}.${nestedKey}`);
+        }
+      }
+    }
+  }
+  return [...keys].sort().slice(0, MAX_HOST_PROBE_KEYS);
+}
+
+/**
+ * Captures redacted key-only host context metadata from MCP request `extra` (never values or secrets).
+ */
+export function captureHostContextProbeKeys(
+  extra: unknown,
+  toolName: string,
+  resolvedConversationId: string | undefined,
+): HostContextProbeKeys {
+  const extraRecord = isPlainObjectRecord(extra) ? extra : undefined;
+  const mcpReqRecord =
+    extraRecord && isPlainObjectRecord(extraRecord.mcpReq) ? extraRecord.mcpReq : undefined;
+  const sdkV2Meta =
+    mcpReqRecord && isPlainObjectRecord(mcpReqRecord._meta) ? mcpReqRecord._meta : undefined;
+  const envelopeRecord =
+    mcpReqRecord && isPlainObjectRecord(mcpReqRecord.envelope) ? mcpReqRecord.envelope : undefined;
+  const envelopeMeta =
+    envelopeRecord && isPlainObjectRecord(envelopeRecord._meta) ? envelopeRecord._meta : undefined;
+  const sdkV1Meta =
+    extraRecord && isPlainObjectRecord(extraRecord._meta) ? extraRecord._meta : undefined;
+
+  return {
+    capturedAt: new Date().toISOString(),
+    lastToolName: toolName,
+    extraKeys: collectSortedKeys(extraRecord),
+    mcpReqKeys: collectSortedKeys(mcpReqRecord),
+    metaKeys: collectMergedSortedKeys([sdkV2Meta, envelopeMeta, sdkV1Meta]),
+    envelopeKeys: collectSortedKeys(envelopeRecord),
+    nestedAntigravityKeys: collectNestedAntigravityKeys([
+      sdkV2Meta,
+      envelopeMeta,
+      envelopeRecord,
+      sdkV1Meta,
+      extraRecord,
+    ]),
+    sessionIdPresent:
+      typeof extraRecord?.sessionId === "string" && extraRecord.sessionId.trim().length > 0,
+    resolvedConversationIdPresent:
+      typeof resolvedConversationId === "string" && resolvedConversationId.trim().length > 0,
+  };
+}
+
+function extractConversationIdFromRecord(record: Record<string, unknown>): string | undefined {
+  for (const key of [
+    "antigravity.google/conversation_id",
+    "antigravity.google/conversationId",
+    "conversationId",
+    "conversation_id",
+    "com.google.antigravity/conversationId",
+    "com.google.antigravity/conversation_id",
+  ]) {
     const val = record[key];
     if (typeof val === "string" && val.trim().length > 0) {
       return val.trim();
+    }
+  }
+  for (const [key, val] of Object.entries(record)) {
+    if (
+      (key.startsWith("antigravity.google/") || key.startsWith("com.google.antigravity/")) &&
+      isPlainObjectRecord(val)
+    ) {
+      const nested = extractConversationIdFromRecord(val);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractHeaderConversationId(headers: unknown): string | undefined {
+  if (!headers || typeof headers !== "object") {
+    return undefined;
+  }
+  if (typeof (headers as { get?: unknown }).get === "function") {
+    const headerGetter = headers as { get: (name: string) => unknown };
+    for (const headerName of ["x-antigravity-conversation-id", "x-conversation-id"]) {
+      const val = headerGetter.get(headerName);
+      if (typeof val === "string" && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+    return undefined;
+  }
+  if (!isPlainObjectRecord(headers)) {
+    return undefined;
+  }
+  const normalized = new Map<string, string>();
+  for (const [key, value] of Object.entries(headers)) {
+    const lowerKey = key.toLowerCase();
+    if (typeof value === "string" && value.trim().length > 0) {
+      normalized.set(lowerKey, value.trim());
+    } else if (Array.isArray(value)) {
+      const first = value.find(
+        (item): item is string => typeof item === "string" && item.trim().length > 0,
+      );
+      if (first) {
+        normalized.set(lowerKey, first.trim());
+      }
+    }
+  }
+  return normalized.get("x-antigravity-conversation-id") ?? normalized.get("x-conversation-id");
+}
+
+/**
+ * Extracts a host-provided conversationId from MCP SDK v2 `mcpReq._meta` / `mcpReq.envelope` /
+ * `http.req.headers` or SDK v1 fallback `_meta` / `requestInfo.headers`.
+ */
+export function extractMetaConversationId(extra: unknown): string | undefined {
+  if (!isPlainObjectRecord(extra)) {
+    return undefined;
+  }
+  const mcpReq = extra.mcpReq;
+  if (isPlainObjectRecord(mcpReq)) {
+    if (isPlainObjectRecord(mcpReq._meta)) {
+      const fromV2Meta = extractConversationIdFromRecord(mcpReq._meta);
+      if (fromV2Meta) {
+        return fromV2Meta;
+      }
+    }
+    if (isPlainObjectRecord(mcpReq.envelope)) {
+      const fromEnvelope = extractConversationIdFromRecord(mcpReq.envelope);
+      if (fromEnvelope) {
+        return fromEnvelope;
+      }
+      if (isPlainObjectRecord(mcpReq.envelope._meta)) {
+        const fromEnvelopeMeta = extractConversationIdFromRecord(mcpReq.envelope._meta);
+        if (fromEnvelopeMeta) {
+          return fromEnvelopeMeta;
+        }
+      }
+    }
+  }
+  const meta = extra._meta;
+  if (isPlainObjectRecord(meta)) {
+    const fromMeta = extractConversationIdFromRecord(meta);
+    if (fromMeta) {
+      return fromMeta;
+    }
+  }
+  const http = extra.http;
+  if (isPlainObjectRecord(http) && isPlainObjectRecord(http.req)) {
+    const fromHttpHeaders = extractHeaderConversationId(http.req.headers);
+    if (fromHttpHeaders) {
+      return fromHttpHeaders;
+    }
+  }
+  const requestInfo = extra.requestInfo;
+  if (isPlainObjectRecord(requestInfo)) {
+    const fromHeaders = extractHeaderConversationId(requestInfo.headers);
+    if (fromHeaders) {
+      return fromHeaders;
     }
   }
   return undefined;
@@ -218,20 +407,28 @@ async function createEntrypointPayload(
   surface: SurfaceType,
   config: ServerRuntimeConfig,
   toolName: string,
+  extra?: unknown,
+  onCaptureProbe?: (probe: HostContextProbeKeys) => void,
 ): Promise<{
   content: [{ type: "text"; text: string }];
   structuredContent: Record<string, unknown>;
 }> {
+  const conversationId = extractMetaConversationId(extra);
+  const hostContextProbe = captureHostContextProbeKeys(extra, toolName, conversationId);
+  onCaptureProbe?.(hostContextProbe);
+
   const diagnostics = await buildHostDiagnosticsReport({
     surface,
     dataDir: config.dataDir,
     env: config.env,
+    hostContextProbe,
   });
 
   const payload: EntrypointToolResult = {
     surface,
     surfaceSubtitle: SURFACE_SUBTITLES[surface],
     diagnostics,
+    ...(conversationId !== undefined ? { conversationId } : {}),
   };
 
   assertPayloadUnderBudget(payload, toolName);
@@ -282,6 +479,17 @@ export function registerVitalsTools(
       dataDir: config.dataDir,
       env: config.env,
     });
+  let latestHostContextProbe: HostContextProbeKeys | undefined;
+  const setLatestHostContextProbe = (probe: HostContextProbeKeys): void => {
+    latestHostContextProbe = probe;
+  };
+  const recordHostContextProbe = (
+    extra: unknown,
+    toolName: string,
+    resolvedConversationId: string | undefined,
+  ): void => {
+    latestHostContextProbe = captureHostContextProbeKeys(extra, toolName, resolvedConversationId);
+  };
   registerAppTool(
     server,
     MCP_TOOL_NAMES.OPEN_SESSION,
@@ -305,7 +513,14 @@ export function registerVitalsTools(
         },
       },
     },
-    async () => createEntrypointPayload("aux_pane", config, MCP_TOOL_NAMES.OPEN_SESSION),
+    async (_args, extra) =>
+      createEntrypointPayload(
+        "aux_pane",
+        config,
+        MCP_TOOL_NAMES.OPEN_SESSION,
+        extra,
+        setLatestHostContextProbe,
+      ),
   );
 
   registerAppTool(
@@ -330,7 +545,14 @@ export function registerVitalsTools(
         },
       },
     },
-    async () => createEntrypointPayload("global", config, MCP_TOOL_NAMES.OPEN_GLOBAL),
+    async (_args, extra) =>
+      createEntrypointPayload(
+        "global",
+        config,
+        MCP_TOOL_NAMES.OPEN_GLOBAL,
+        extra,
+        setLatestHostContextProbe,
+      ),
   );
 
   registerAppTool(
@@ -348,7 +570,14 @@ export function registerVitalsTools(
         },
       },
     },
-    async () => createEntrypointPayload("inline", config, MCP_TOOL_NAMES.SHOW_SNAPSHOT),
+    async (_args, extra) =>
+      createEntrypointPayload(
+        "inline",
+        config,
+        MCP_TOOL_NAMES.SHOW_SNAPSHOT,
+        extra,
+        setLatestHostContextProbe,
+      ),
   );
 
   registerAppTool(
@@ -371,6 +600,7 @@ export function registerVitalsTools(
         surface,
         dataDir: config.dataDir,
         env: config.env,
+        hostContextProbe: latestHostContextProbe,
       });
 
       assertPayloadUnderBudget(report, MCP_TOOL_NAMES.GET_HOST_DIAGNOSTICS);
@@ -436,10 +666,31 @@ export function registerVitalsTools(
       },
     },
     async (args, extra) => {
-      const conversationId = args?.conversationId?.trim() || extractMetaConversationId(extra);
+      const metaConversationId = extractMetaConversationId(extra);
+      recordHostContextProbe(extra, MCP_TOOL_NAMES.LIST_TASKS, metaConversationId);
+      const argConversationId = args?.conversationId?.trim() || undefined;
+      const conversationId = argConversationId ?? metaConversationId;
+      let focusSource: SessionFocusSource | undefined;
+      if (!conversationId) {
+        focusSource = undefined;
+      } else if (
+        metaConversationId &&
+        argConversationId &&
+        argConversationId !== metaConversationId
+      ) {
+        focusSource = "pinned";
+      } else if (
+        metaConversationId &&
+        (!argConversationId || argConversationId === metaConversationId)
+      ) {
+        focusSource = "host";
+      } else {
+        focusSource = args?.focusMode ?? "pinned";
+      }
       const snapshot = await resolvedTelemetryService.getSnapshot({
         surface: args?.surface,
         conversationId,
+        focusSource,
         forceProbeLs: args?.forceProbeLs,
       });
 
@@ -609,10 +860,9 @@ export function registerVitalsTools(
       },
     },
     async (args, extra) => {
-      const envelope = await resolvedTelemetryService.getModelDiagnostics(
-        args,
-        extractMetaConversationId(extra),
-      );
+      const metaConversationId = extractMetaConversationId(extra);
+      recordHostContextProbe(extra, MCP_TOOL_NAMES.GET_DIAGNOSTICS, metaConversationId);
+      const envelope = await resolvedTelemetryService.getModelDiagnostics(args, metaConversationId);
       const response = {
         content: envelope.content,
         structuredContent: toStructuredRecord(envelope.structuredContent),

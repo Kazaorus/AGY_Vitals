@@ -11,6 +11,8 @@ import {
   type FsSessionTelemetry,
   type FsTaskTelemetry,
   MAX_ACTIVE_SESSIONS,
+  type SessionCatalogEntry,
+  type SessionFocusSource,
   type SubagentSummary,
   type TelemetrySession,
   type TelemetrySnapshot,
@@ -29,6 +31,8 @@ export interface FuseTelemetryInput {
   conversationStatus: ConversationServiceStatus;
   hookEvents?: readonly BridgeEvent[];
   focusedConversationId?: string;
+  focusSource?: SessionFocusSource;
+  sessionCatalog?: readonly SessionCatalogEntry[];
   brainRoot?: string;
   generatedAt?: string;
   windowHours?: number;
@@ -564,28 +568,89 @@ export function fuseTelemetryState(input: FuseTelemetryInput): TelemetrySnapshot
   };
 
   let focusedConversationId = input.focusedConversationId?.trim() || undefined;
-  if (!focusedConversationId) {
-    const events = input.hookEvents ?? [];
-    for (let i = events.length - 1; i >= 0; i -= 1) {
-      const candidate = events[i]?.conversationId?.trim();
-      if (candidate && !subagentIds.has(candidate)) {
-        focusedConversationId = candidate;
-        break;
+  let focusSource: SessionFocusSource | undefined;
+
+  if (focusedConversationId) {
+    focusSource = input.focusSource ?? "pinned";
+    // Ensure an explicitly requested (host-bound or user-pinned) session is never dropped by maxSessions cap.
+    if (
+      maxSessions > 0 &&
+      !cappedSessions.some((session) => session.conversationId === focusedConversationId)
+    ) {
+      const explicitSession = mergedSessions.find(
+        (session) => session.conversationId === focusedConversationId,
+      );
+      if (explicitSession) {
+        if (cappedSessions.length >= maxSessions) {
+          cappedSessions.pop();
+        }
+        cappedSessions.unshift(explicitSession);
       }
     }
-    if (!focusedConversationId) {
-      for (let i = events.length - 1; i >= 0; i -= 1) {
-        const candidate = events[i]?.conversationId?.trim();
-        if (candidate) {
-          focusedConversationId = resolveRootAncestor(candidate);
-          break;
-        }
+  } else {
+    const events = input.hookEvents ?? [];
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i];
+      const candidate = event?.conversationId?.trim();
+      if (!candidate) {
+        continue;
       }
+      focusedConversationId = subagentIds.has(candidate)
+        ? resolveRootAncestor(candidate)
+        : candidate;
+      focusSource = "hook";
+      break;
     }
   }
   if (!focusedConversationId) {
     const firstRootSession = cappedSessions.find((s) => !subagentIds.has(s.conversationId));
     focusedConversationId = firstRootSession?.conversationId ?? cappedSessions[0]?.conversationId;
+    if (focusedConversationId) {
+      focusSource = "activity";
+    }
+  }
+
+  let sessionCatalog: SessionCatalogEntry[] | undefined;
+  if (input.sessionCatalog && input.sessionCatalog.length > 0) {
+    const sessionById = new Map<string, TelemetrySession>();
+    for (const session of mergedSessions) {
+      sessionById.set(session.conversationId, session);
+    }
+    const seenCatalogIds = new Set<string>();
+    const enrichedCatalog: SessionCatalogEntry[] = [];
+
+    for (const rawEntry of input.sessionCatalog) {
+      if (subagentIds.has(rawEntry.conversationId) || seenCatalogIds.has(rawEntry.conversationId)) {
+        continue;
+      }
+      seenCatalogIds.add(rawEntry.conversationId);
+      const fusedSession = sessionById.get(rawEntry.conversationId);
+      const title = fusedSession?.title ?? rawEntry.title;
+      const workspaceName = fusedSession?.workspaceName ?? rawEntry.workspaceName;
+      enrichedCatalog.push({
+        conversationId: rawEntry.conversationId,
+        ...(title !== undefined ? { title } : {}),
+        ...(workspaceName !== undefined ? { workspaceName } : {}),
+        lastActivityAt: fusedSession?.lastActivityAt ?? rawEntry.lastActivityAt,
+        inActiveWindow: rawEntry.inActiveWindow || fusedSession !== undefined,
+      });
+    }
+
+    for (const session of cappedSessions) {
+      if (subagentIds.has(session.conversationId) || seenCatalogIds.has(session.conversationId)) {
+        continue;
+      }
+      seenCatalogIds.add(session.conversationId);
+      enrichedCatalog.unshift({
+        conversationId: session.conversationId,
+        ...(session.title !== undefined ? { title: session.title } : {}),
+        ...(session.workspaceName !== undefined ? { workspaceName: session.workspaceName } : {}),
+        lastActivityAt: session.lastActivityAt,
+        inActiveWindow: true,
+      });
+    }
+
+    sessionCatalog = enrichedCatalog;
   }
 
   let focusedSessionIds: string[] | undefined;
@@ -666,6 +731,8 @@ export function fuseTelemetryState(input: FuseTelemetryInput): TelemetrySnapshot
     maxSessions,
     ...(focusedConversationId !== undefined ? { focusedConversationId } : {}),
     ...(focusedSessionIds !== undefined ? { focusedSessionIds } : {}),
+    ...(focusSource !== undefined ? { focusSource } : {}),
+    ...(sessionCatalog !== undefined ? { sessionCatalog } : {}),
     conversationStatus: { ...input.conversationStatus },
     summary: {
       activeSessionCount: cappedSessions.length,

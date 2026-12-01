@@ -1,5 +1,6 @@
 import {
   buildRedactedEnvRecord,
+  type HostContextProbeKeys,
   type HostDiagnosticsReport,
   MCP_SERVER_FULL_NAME,
   PLUGIN_VERSION,
@@ -18,6 +19,7 @@ export interface BuildHostDiagnosticsOptions {
   dataDir: string;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
+  hostContextProbe?: HostContextProbeKeys;
 }
 
 /**
@@ -49,6 +51,7 @@ export async function buildHostDiagnosticsReport(
     hookProbe: probeResult.probe,
     hookProbeStatus: probeResult.status,
     ...(probeResult.status === "corrupt" ? { hookProbeError: probeResult.error } : {}),
+    ...(options.hostContextProbe ? { hostContextProbe: options.hostContextProbe } : {}),
   };
 
   return sanitizeReportForExport(report);

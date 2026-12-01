@@ -4,6 +4,21 @@ All notable changes to **AGY Vitals** (`agy-vitals`) are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-01
+
+### Added
+
+- **Session Workbench & On-Demand Historical Session Loading**: Added an `aux_pane` focus status badge (`Host Bound` / `Pinned` / `Follow Latest`), quick-switch session pills (up to 6 recent root sessions), an `Active Sessions (24h)` + `Older Sessions` switcher backed by a lightweight session catalog (`scanSessionCatalog()`), and on-demand loading for historical sessions beyond the 24-hour active window.
+- **Redacted Host Context Key Probe**: Added a keys-only `hostContextProbe` section in **Host Diagnostics** (`CapabilitiesMatrixCard`) displaying `hostBinding`, `hostContext.keys`, `mcp.extra.keys`, `mcpReq.keys`, `mcpReq.envelope.keys`, `mcp._meta.keys`, and `mcp.sessionId` presence with wrapped layout and strict zero-value/zero-secret redaction.
+- **Wakeup Anti-Spam Cooldown & Explicit Resend State**: Added a 15-second post-send cooldown synced across both manual `Wakeup Session` and `Auto-Escalate`, transitioning to an explicit `Resend Wakeup` fallback state once cooldown expires (clipboard `Copy Wakeup Prompt` remains unrestricted).
+
+### Fixed
+
+- **Antigravity Native Host Session Binding (MCP SDK v2)**: Fixed MCP SDK v2 request metadata extraction (`extra.mcpReq._meta`, `extra.mcpReq.envelope`, `extra.http.req.headers`) and matched Antigravity's real `antigravity.google/conversation_id` key so every `Session` pane accurately binds to its host conversation (`Host Bound`), while preserving manual `Pinned` overrides for viewing other sessions.
+- **Cross-Session Wakeup Safety Guardrail**: Hardened direct `app.sendMessage()` wakeup and `Auto-Escalate` behind `canDirectWakeupTask()`, allowing direct message injection ONLY when `focusSource === "host"` and the target task belongs to the verified host-bound session tree; pinned or unverified views safely degrade to `Copy Wakeup Prompt` to eliminate cross-session misdelivery.
+- **Prompt Rewind / Resend Task State Reset**: Handled Antigravity appending restarted `step_index` turns to `transcript.jsonl` after prompt rewind/edit — clearing rolled-back steps, preventing stale pre-rewind `task-*.log` files from resurrecting as ghost tasks, and resetting terminal tasks restarted with a newer timestamp.
+- **Undelivered Counter Observer-Effect Fix**: Excluded `sender === "user"` queued messages (e.g., wakeup prompts queued in chat) from session `undeliveredCount` so sending a wakeup no longer inflates the `N undelivered` alert badge.
+
 ## [1.0.1] - 2026-11-29
 
 ### Fixed

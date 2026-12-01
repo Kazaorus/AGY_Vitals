@@ -91,10 +91,13 @@ export interface UseMcpAppResult {
   prefsLoadError: string | null;
   prefsSaveError: string | null;
   connected: boolean;
+  pinnedConversationId: string;
+  setPinnedConversationId: (conversationId: string) => void;
   refreshHostSnapshot: (options?: { manual?: boolean }) => Promise<void>;
   refreshTelemetry: (options?: {
     forceProbeLs?: boolean;
     manual?: boolean;
+    pinnedConversationId?: string;
   }) => Promise<TelemetrySnapshot | null>;
   refreshPrefs: (options?: { manual?: boolean }) => Promise<UiPrefs | null>;
   updatePrefs: (patch: UiPrefsPatch) => Promise<boolean>;
@@ -147,6 +150,9 @@ function isMethodNotFoundError(error: unknown): boolean {
   return /-32601|method\s+not\s+found/i.test(msg);
 }
 
+const MAX_HOST_CONTEXT_KEYS = 32;
+const MAX_TOOL_INFO_KEYS = 16;
+
 function mapHostContext(raw: McpUiHostContext | undefined): HostContextSnapshot {
   if (!raw) {
     return DEFAULT_HOST_CONTEXT;
@@ -159,6 +165,16 @@ function mapHostContext(raw: McpUiHostContext | undefined): HostContextSnapshot 
     maxHeight = raw.containerDimensions.height;
   }
 
+  const rawRecord = raw as Record<string, unknown>;
+  const rawKeys = Object.keys(rawRecord).sort().slice(0, MAX_HOST_CONTEXT_KEYS);
+  const rawToolInfo = rawRecord.toolInfo;
+  const toolInfoKeys =
+    typeof rawToolInfo === "object" && rawToolInfo !== null && !Array.isArray(rawToolInfo)
+      ? Object.keys(rawToolInfo as Record<string, unknown>)
+          .sort()
+          .slice(0, MAX_TOOL_INFO_KEYS)
+      : undefined;
+
   return {
     theme: raw.theme === "dark" || raw.theme === "light" ? raw.theme : "unknown",
     displayMode: raw.displayMode ?? "inline",
@@ -166,7 +182,55 @@ function mapHostContext(raw: McpUiHostContext | undefined): HostContextSnapshot 
     locale: raw.locale,
     timeZone: raw.timeZone,
     maxHeight,
+    rawKeys,
+    ...(toolInfoKeys ? { toolInfoKeys } : {}),
   };
+}
+
+function extractConversationIdFromKeys(record: Record<string, unknown>): string | undefined {
+  for (const key of [
+    "antigravity.google/conversation_id",
+    "antigravity.google/conversationId",
+    "conversationId",
+    "conversation_id",
+    "com.google.antigravity/conversationId",
+    "com.google.antigravity/conversation_id",
+  ]) {
+    const val = record[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  for (const [key, val] of Object.entries(record)) {
+    if (
+      (key.startsWith("antigravity.google/") || key.startsWith("com.google.antigravity/")) &&
+      typeof val === "object" &&
+      val !== null &&
+      !Array.isArray(val)
+    ) {
+      const nested = extractConversationIdFromKeys(val as Record<string, unknown>);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractHostContextConversationId(raw: McpUiHostContext | undefined): string | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const record = raw as Record<string, unknown>;
+  const direct = extractConversationIdFromKeys(record);
+  if (direct) {
+    return direct;
+  }
+  const toolInfo = record.toolInfo;
+  if (typeof toolInfo === "object" && toolInfo !== null && !Array.isArray(toolInfo)) {
+    return extractConversationIdFromKeys(toolInfo as Record<string, unknown>);
+  }
+  return undefined;
 }
 
 function inferSurfaceFromToolName(toolName: string | undefined): SurfaceType | undefined {
@@ -249,6 +313,9 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
   const [surface, setSurface] = useState<SurfaceType>(initialSurface);
   const surfaceRef = useRef<SurfaceType>(surface);
   surfaceRef.current = surface;
+  const boundConversationIdRef = useRef<string | undefined>(undefined);
+  const [pinnedConversationId, setPinnedConversationIdState] = useState<string>("");
+  const pinnedConversationIdRef = useRef<string>("");
 
   const [diagnostics, setDiagnostics] = useState<HostDiagnosticsReport | null>(null);
   const diagnosticsRef = useRef<HostDiagnosticsReport | null>(null);
@@ -379,6 +446,9 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
       if (isEntrypointToolResult(result.structuredContent)) {
         setSurface(result.structuredContent.surface);
         setDiagnostics(result.structuredContent.diagnostics);
+        if (result.structuredContent.conversationId) {
+          boundConversationIdRef.current = result.structuredContent.conversationId;
+        }
         setErrorCode(null);
         setLoading(false);
         return;
@@ -445,6 +515,10 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
 
         const initialCtx = app.getHostContext();
         if (initialCtx) {
+          const ctxConvId = extractHostContextConversationId(initialCtx);
+          if (ctxConvId) {
+            boundConversationIdRef.current = ctxConvId;
+          }
           if (!hasExplicitInitialSurfaceRef.current) {
             const inferred = inferSurfaceFromToolName(initialCtx.toolInfo?.tool?.name);
             if (inferred) {
@@ -543,6 +617,7 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
     async (opts?: {
       forceProbeLs?: boolean;
       manual?: boolean;
+      pinnedConversationId?: string;
     }): Promise<TelemetrySnapshot | null> => {
       const app = appRef.current;
       if (!app) {
@@ -564,15 +639,32 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
 
       try {
         const targetSurface = surfaceRef.current;
+        const hostBoundId = boundConversationIdRef.current;
+        const explicitPinnedId =
+          opts?.pinnedConversationId !== undefined
+            ? opts.pinnedConversationId.trim()
+            : pinnedConversationIdRef.current.trim();
+        const isExplicitOverride = explicitPinnedId.length > 0 && explicitPinnedId !== hostBoundId;
+        const effectiveConversationId = isExplicitOverride
+          ? explicitPinnedId
+          : hostBoundId || undefined;
+        const effectiveFocusMode = isExplicitOverride ? "pinned" : hostBoundId ? "host" : undefined;
+
         const snapshot = await scheduler.schedule({
           preferredLane: "A",
           toolName: MCP_TOOL_NAMES.LIST_TASKS,
-          dedupKey: "tasks:list",
+          dedupKey: `tasks:list:${effectiveConversationId ?? "auto"}`,
           task: async () => {
             const result = await app.callServerTool({
               name: MCP_TOOL_NAMES.LIST_TASKS,
               arguments: {
                 surface: targetSurface,
+                ...(effectiveConversationId
+                  ? {
+                      conversationId: effectiveConversationId,
+                      ...(effectiveFocusMode ? { focusMode: effectiveFocusMode } : {}),
+                    }
+                  : {}),
                 ...(opts?.forceProbeLs !== undefined ? { forceProbeLs: opts.forceProbeLs } : {}),
               },
             });
@@ -585,6 +677,13 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
             throw new Error("INVALID_TELEMETRY_PAYLOAD");
           },
         });
+        if (
+          snapshot.focusSource === "host" &&
+          snapshot.focusedConversationId &&
+          !boundConversationIdRef.current
+        ) {
+          boundConversationIdRef.current = snapshot.focusedConversationId;
+        }
         setTelemetry(snapshot);
         setTelemetryErrorCode(null);
         return snapshot;
@@ -604,6 +703,20 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
       }
     },
     [scheduler],
+  );
+
+  const setPinnedConversationId = useCallback(
+    (nextConversationId: string) => {
+      const trimmed = nextConversationId.trim();
+      const normalized =
+        boundConversationIdRef.current && trimmed === boundConversationIdRef.current ? "" : trimmed;
+      pinnedConversationIdRef.current = normalized;
+      setPinnedConversationIdState(normalized);
+      if (appRef.current && capabilitiesRef.current.serverTools) {
+        void refreshTelemetry({ pinnedConversationId: normalized });
+      }
+    },
+    [refreshTelemetry],
   );
 
   const readLogTail = useCallback(
@@ -669,6 +782,8 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
 
     try {
       const targetSurface = surfaceRef.current;
+      const effectiveConversationId =
+        boundConversationIdRef.current || pinnedConversationIdRef.current.trim() || undefined;
       const snapshot = await scheduler.schedule({
         preferredLane: "C",
         toolName: MCP_TOOL_NAMES.RETRY_CONVERSATION,
@@ -676,7 +791,10 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
         task: async () => {
           const result = await app.callServerTool({
             name: MCP_TOOL_NAMES.RETRY_CONVERSATION,
-            arguments: { surface: targetSurface },
+            arguments: {
+              surface: targetSurface,
+              ...(effectiveConversationId ? { conversationId: effectiveConversationId } : {}),
+            },
           });
           if (result.isError) {
             throw new Error("RETRY_CONVERSATION_ERROR");
@@ -1165,6 +1283,8 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
     prefsLoadError,
     prefsSaveError,
     connected,
+    pinnedConversationId,
+    setPinnedConversationId,
     refreshHostSnapshot,
     refreshTelemetry,
     refreshPrefs,

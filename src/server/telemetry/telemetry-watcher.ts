@@ -33,6 +33,9 @@ export interface TelemetryWatcherOptions {
   onChange?: () => void;
 }
 
+const PINNED_SESSION_TTL_MS = 5 * 60 * 1000;
+const MAX_RETAINED_PINNED_SESSIONS = 5;
+
 interface TrackedSession {
   candidate: ActiveBrainSessionCandidate;
   state: TranscriptSessionState;
@@ -61,6 +64,7 @@ export class TelemetryWatcher {
   private reconcileTimer: NodeJS.Timeout | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private lastLsRunningIds: ReadonlySet<string> = new Set<string>();
+  private readonly pinnedExpiryById = new Map<string, number>();
   private reconcileInFlight: Promise<FsSessionTelemetry[]> | null = null;
   private closed = false;
   private started = false;
@@ -151,6 +155,7 @@ export class TelemetryWatcher {
   async reconcileNow(
     lsRunningIds?: ReadonlySet<string>,
     silentThresholdMsOverride?: number,
+    pinnedIds?: ReadonlySet<string>,
   ): Promise<FsSessionTelemetry[]> {
     if (
       silentThresholdMsOverride !== undefined &&
@@ -165,9 +170,38 @@ export class TelemetryWatcher {
     if (lsRunningIds) {
       this.lastLsRunningIds = new Set(lsRunningIds);
     }
+    let hasMissingPinned = false;
+    const nowMs = Date.now();
+    for (const [id, expiresAt] of this.pinnedExpiryById.entries()) {
+      if (expiresAt <= nowMs) {
+        this.pinnedExpiryById.delete(id);
+      }
+    }
+    if (pinnedIds !== undefined && pinnedIds.size > 0) {
+      for (const rawId of pinnedIds) {
+        const id = rawId.trim();
+        if (!id) {
+          continue;
+        }
+        this.pinnedExpiryById.set(id, nowMs + PINNED_SESSION_TTL_MS);
+        if (!this.sessionsById.has(id)) {
+          hasMissingPinned = true;
+        }
+      }
+      if (this.pinnedExpiryById.size > MAX_RETAINED_PINNED_SESSIONS) {
+        const sortedByExpiry = [...this.pinnedExpiryById.entries()].sort((a, b) => b[1] - a[1]);
+        this.pinnedExpiryById.clear();
+        for (const [id, exp] of sortedByExpiry.slice(0, MAX_RETAINED_PINNED_SESSIONS)) {
+          this.pinnedExpiryById.set(id, exp);
+        }
+      }
+    }
     if (this.reconcileInFlight) {
       await this.reconcileInFlight.catch(() => []);
-      if (this.closed || (!lsRunningIds && silentThresholdMsOverride === undefined)) {
+      if (
+        this.closed ||
+        (!lsRunningIds && silentThresholdMsOverride === undefined && !hasMissingPinned)
+      ) {
         return this.getSessionSnapshots();
       }
       if (this.reconcileInFlight) {
@@ -175,7 +209,8 @@ export class TelemetryWatcher {
       }
     }
 
-    const run = this.performReconcile(this.lastLsRunningIds).finally(() => {
+    const activePinnedIds = new Set<string>(this.pinnedExpiryById.keys());
+    const run = this.performReconcile(this.lastLsRunningIds, activePinnedIds).finally(() => {
       if (this.reconcileInFlight === run) {
         this.reconcileInFlight = null;
       }
@@ -184,10 +219,14 @@ export class TelemetryWatcher {
     return run;
   }
 
-  private async performReconcile(lsRunningIds: ReadonlySet<string>): Promise<FsSessionTelemetry[]> {
+  private async performReconcile(
+    lsRunningIds: ReadonlySet<string>,
+    pinnedIds: ReadonlySet<string>,
+  ): Promise<FsSessionTelemetry[]> {
     const candidates = await scanActiveBrainSessions({
       brainRoot: this.brainRoot,
       lsRunningIds,
+      pinnedIds,
       windowMs: this.windowMs,
       maxSessions: this.maxSessions,
     });
@@ -370,6 +409,7 @@ function hasSnapshotChanged(prev: FsSessionTelemetry, next: FsSessionTelemetry):
     prev.hasPendingApproval !== next.hasPendingApproval ||
     prev.annotationTitle !== next.annotationTitle ||
     prev.sessionTitle !== next.sessionTitle ||
+    prev.lastUserViewTimeMs !== next.lastUserViewTimeMs ||
     prev.workspaceName !== next.workspaceName ||
     prev.tasks.length !== next.tasks.length ||
     prev.subagents.length !== next.subagents.length
@@ -385,7 +425,8 @@ function hasSnapshotChanged(prev: FsSessionTelemetry, next: FsSessionTelemetry):
       a.status !== b.status ||
       a.logBytes !== b.logBytes ||
       a.exitCode !== b.exitCode ||
-      a.isApprovalPending !== b.isApprovalPending
+      a.isApprovalPending !== b.isApprovalPending ||
+      a.undeliveredCount !== b.undeliveredCount
     ) {
       return true;
     }

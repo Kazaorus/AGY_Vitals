@@ -1,4 +1,4 @@
-import type { HostCapabilitiesSnapshot, SurfaceType } from "../../shared";
+import type { HostCapabilitiesSnapshot, SessionFocusSource, SurfaceType } from "../../shared";
 
 export interface SurfaceCapabilities {
   canCallServerTools: boolean;
@@ -8,6 +8,32 @@ export interface SurfaceCapabilities {
   canOpenLinks: boolean;
   isGlobalSurface: boolean;
   supportsSettings: boolean;
+}
+
+export interface DirectWakeupCheckParams {
+  surfaceCaps: Pick<SurfaceCapabilities, "canSendMessage">;
+  focusSource?: SessionFocusSource;
+  hostBoundSessionIds: ReadonlySet<string> | null | undefined;
+  taskConversationId: string;
+}
+
+/**
+ * Returns true ONLY when the host explicitly confirmed session binding (`focusSource === "host"`)
+ * AND the target task belongs to that host-bound session tree. All other states degrade to copy-safe wakeup.
+ */
+export function canDirectWakeupTask({
+  surfaceCaps,
+  focusSource,
+  hostBoundSessionIds,
+  taskConversationId,
+}: DirectWakeupCheckParams): boolean {
+  if (!surfaceCaps.canSendMessage || focusSource !== "host") {
+    return false;
+  }
+  if (!hostBoundSessionIds || hostBoundSessionIds.size === 0) {
+    return false;
+  }
+  return hostBoundSessionIds.has(taskConversationId);
 }
 
 /**

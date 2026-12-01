@@ -8,11 +8,14 @@ export interface TaskActionBarProps {
   task: TelemetryTask;
   surface: SurfaceType;
   surfaceCaps: SurfaceCapabilities;
+  canDirectWakeup?: boolean;
   confirmingKill: boolean;
   copiedMarkdown?: boolean;
   copyingMarkdown?: boolean;
   wakeupFeedback?: WakeupActionFeedback;
   wakeupBusy?: boolean;
+  wakeupCooldownSeconds?: number;
+  wakeupPreviouslySent?: boolean;
   onOpenRawLog?: (task: TelemetryTask) => void;
   onWakeup?: (task: TelemetryTask) => void;
   onToggleKillConfirm?: (task: TelemetryTask) => void;
@@ -27,11 +30,14 @@ export function TaskActionBar({
   task,
   surface,
   surfaceCaps,
+  canDirectWakeup,
   confirmingKill,
   copiedMarkdown = false,
   copyingMarkdown = false,
   wakeupFeedback = null,
   wakeupBusy = false,
+  wakeupCooldownSeconds = 0,
+  wakeupPreviouslySent = false,
   onOpenRawLog,
   onWakeup,
   onToggleKillConfirm,
@@ -42,13 +48,35 @@ export function TaskActionBar({
   const killEligibility = isTaskKillEligible(task);
   const showKillTree = surface !== "inline" && killEligibility.eligible;
 
-  const wakeupLabel = surfaceCaps.canSendMessage ? "Wakeup Session" : "Copy Wakeup Prompt";
-  const wakeupTitle =
-    wakeupFeedback === "sent"
-      ? "Wakeup Sent"
-      : wakeupFeedback === "copied"
-        ? "Copied Wakeup Prompt"
-        : wakeupLabel;
+  const effectiveDirectWakeup = canDirectWakeup ?? surfaceCaps.canSendMessage;
+  const isCooldownActive = effectiveDirectWakeup && wakeupCooldownSeconds > 0;
+  const isResendReady = effectiveDirectWakeup && !isCooldownActive && wakeupPreviouslySent;
+  const wakeupState = !effectiveDirectWakeup
+    ? "copy"
+    : isCooldownActive
+      ? "cooldown"
+      : isResendReady
+        ? "resend"
+        : "ready";
+
+  const wakeupLabel = !effectiveDirectWakeup
+    ? "Copy Wakeup Prompt"
+    : isCooldownActive
+      ? `Wakeup Sent (retry in ${wakeupCooldownSeconds}s)`
+      : isResendReady
+        ? "Resend Wakeup"
+        : "Wakeup Session";
+  const wakeupTitle = !effectiveDirectWakeup
+    ? wakeupFeedback === "copied"
+      ? "Copied Wakeup Prompt"
+      : wakeupLabel
+    : isCooldownActive
+      ? `Wakeup Sent (retry in ${wakeupCooldownSeconds}s) — check chat queue if paused`
+      : isResendReady
+        ? "Resend Wakeup (previous wakeup already sent; check chat queue if paused)"
+        : wakeupFeedback === "sent"
+          ? "Wakeup Sent"
+          : wakeupLabel;
 
   return (
     <div data-testid="task-action-bar" className="flex shrink-0 items-center gap-1">
@@ -68,18 +96,19 @@ export function TaskActionBar({
         <button
           type="button"
           onClick={() => onWakeup(task)}
-          disabled={wakeupBusy}
+          disabled={wakeupBusy || isCooldownActive}
+          data-wakeup-state={wakeupState}
           aria-label={wakeupLabel}
           title={wakeupTitle}
           className={`flex h-8 w-8 items-center justify-center rounded border transition-colors disabled:opacity-50 ${
-            wakeupFeedback !== null
+            wakeupFeedback !== null || isCooldownActive
               ? "border-status-ok-border bg-status-ok-bg text-status-ok"
               : "border-status-warn-border bg-status-warn-bg text-status-warn hover:bg-surface-1"
           }`}
         >
-          {wakeupFeedback !== null ? (
+          {wakeupFeedback !== null || isCooldownActive ? (
             <Check size={16} aria-hidden="true" />
-          ) : surfaceCaps.canSendMessage ? (
+          ) : effectiveDirectWakeup ? (
             <Send size={16} aria-hidden="true" />
           ) : (
             <Copy size={16} aria-hidden="true" />

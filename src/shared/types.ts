@@ -42,6 +42,18 @@ export interface ServerEnvSnapshot {
 
 export type HookProbeStatus = "synced" | "pending" | "corrupt";
 
+export interface HostContextProbeKeys {
+  capturedAt: string;
+  lastToolName?: string;
+  extraKeys: string[];
+  mcpReqKeys?: string[];
+  metaKeys: string[];
+  envelopeKeys?: string[];
+  nestedAntigravityKeys: string[];
+  sessionIdPresent?: boolean;
+  resolvedConversationIdPresent: boolean;
+}
+
 export interface HostDiagnosticsReport {
   schemaVersion: 1;
   generatedAt: string;
@@ -50,12 +62,14 @@ export interface HostDiagnosticsReport {
   hookProbe: HookProbeSnapshot | null;
   hookProbeStatus: HookProbeStatus;
   hookProbeError?: string;
+  hostContextProbe?: HostContextProbeKeys;
 }
 
 export interface EntrypointToolResult {
   surface: SurfaceType;
   surfaceSubtitle: SurfaceSubtitle;
   diagnostics: HostDiagnosticsReport;
+  conversationId?: string;
 }
 
 export interface PingLaneRequest {
@@ -86,6 +100,8 @@ export interface HostContextSnapshot {
   locale?: string;
   timeZone?: string;
   maxHeight?: number;
+  rawKeys?: string[];
+  toolInfoKeys?: string[];
 }
 
 export type SchedulerLaneId = "A" | "B" | "C" | "D";
@@ -417,6 +433,7 @@ export interface FsSessionTelemetry {
   workspaceName?: string;
   annotationTitle?: string;
   sessionTitle?: string;
+  lastUserViewTimeMs?: number;
   lastActivityAt: string;
   undeliveredCount: number;
   tasks: FsTaskTelemetry[];
@@ -458,6 +475,16 @@ export interface TelemetrySession {
   hasPendingApproval?: boolean;
 }
 
+export type SessionFocusSource = "host" | "pinned" | "hook" | "activity";
+
+export interface SessionCatalogEntry {
+  conversationId: string;
+  title?: string;
+  workspaceName?: string;
+  lastActivityAt: string;
+  inActiveWindow: boolean;
+}
+
 export interface TelemetrySnapshot {
   schemaVersion: 1;
   generatedAt: string;
@@ -465,6 +492,8 @@ export interface TelemetrySnapshot {
   maxSessions: number;
   focusedConversationId?: string;
   focusedSessionIds?: string[];
+  focusSource?: SessionFocusSource;
+  sessionCatalog?: SessionCatalogEntry[];
   conversationStatus: ConversationServiceStatus;
   summary: {
     activeSessionCount: number;
@@ -519,7 +548,7 @@ export type BridgeEventDecision = "allow" | "deny" | "ask" | "force_ask" | "rewr
 export interface BridgeEvent {
   schemaVersion: 1;
   ts: string;
-  hookEventName: "SessionStart" | "PreToolUse" | "PostToolUse";
+  hookEventName: "SessionStart" | "PreInvocation" | "PreToolUse" | "PostToolUse";
   conversationId?: string;
   stepIdx?: number;
   toolCallId?: string;
@@ -1292,7 +1321,34 @@ function isServerEnvSnapshot(value: unknown): value is ServerEnvSnapshot {
   );
 }
 
-function isHostDiagnosticsReport(value: unknown): value is HostDiagnosticsReport {
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+/**
+ * Runtime type guard for redacted HostContextProbeKeys attached to HostDiagnosticsReport.
+ */
+export function isHostContextProbeKeys(value: unknown): value is HostContextProbeKeys {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    isNonEmptyString(value.capturedAt) &&
+    isOptionalString(value.lastToolName) &&
+    isStringArray(value.extraKeys) &&
+    (value.mcpReqKeys === undefined || isStringArray(value.mcpReqKeys)) &&
+    isStringArray(value.metaKeys) &&
+    (value.envelopeKeys === undefined || isStringArray(value.envelopeKeys)) &&
+    isStringArray(value.nestedAntigravityKeys) &&
+    (value.sessionIdPresent === undefined || typeof value.sessionIdPresent === "boolean") &&
+    typeof value.resolvedConversationIdPresent === "boolean"
+  );
+}
+
+/**
+ * Runtime type guard for HostDiagnosticsReport aggregated on the server.
+ */
+export function isHostDiagnosticsReport(value: unknown): value is HostDiagnosticsReport {
   if (!isPlainRecord(value)) {
     return false;
   }
@@ -1302,6 +1358,8 @@ function isHostDiagnosticsReport(value: unknown): value is HostDiagnosticsReport
     value.hookProbeStatus === "corrupt";
   const hookProbeValid = value.hookProbe === null || isHookProbeSnapshot(value.hookProbe);
   const errorValid = value.hookProbeError === undefined || typeof value.hookProbeError === "string";
+  const probeKeysValid =
+    value.hostContextProbe === undefined || isHostContextProbeKeys(value.hostContextProbe);
 
   return (
     value.schemaVersion === 1 &&
@@ -1310,7 +1368,8 @@ function isHostDiagnosticsReport(value: unknown): value is HostDiagnosticsReport
     isServerEnvSnapshot(value.server) &&
     statusValid &&
     hookProbeValid &&
-    errorValid
+    errorValid &&
+    probeKeysValid
   );
 }
 
@@ -1327,6 +1386,23 @@ export function isEntrypointToolResult(value: unknown): value is EntrypointToolR
   return (
     value.surfaceSubtitle === SURFACE_SUBTITLES[value.surface] &&
     isHostDiagnosticsReport(value.diagnostics)
+  );
+}
+
+function isSessionFocusSource(value: unknown): value is SessionFocusSource {
+  return value === "host" || value === "pinned" || value === "hook" || value === "activity";
+}
+
+function isSessionCatalogEntry(value: unknown): value is SessionCatalogEntry {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    isNonEmptyString(value.conversationId) &&
+    isOptionalString(value.title) &&
+    isOptionalString(value.workspaceName) &&
+    isNonEmptyString(value.lastActivityAt) &&
+    typeof value.inActiveWindow === "boolean"
   );
 }
 
@@ -1360,6 +1436,9 @@ export function isTelemetrySnapshot(value: unknown): value is TelemetrySnapshot 
     (value.focusedSessionIds === undefined ||
       (Array.isArray(value.focusedSessionIds) &&
         value.focusedSessionIds.every((id) => isNonEmptyString(id)))) &&
+    (value.focusSource === undefined || isSessionFocusSource(value.focusSource)) &&
+    (value.sessionCatalog === undefined ||
+      (Array.isArray(value.sessionCatalog) && value.sessionCatalog.every(isSessionCatalogEntry))) &&
     isConversationServiceStatus(value.conversationStatus) &&
     summaryValid &&
     Array.isArray(value.sessions) &&
@@ -1402,6 +1481,7 @@ export function isBridgeEvent(value: unknown): value is BridgeEvent {
   }
   const eventValid =
     value.hookEventName === "SessionStart" ||
+    value.hookEventName === "PreInvocation" ||
     value.hookEventName === "PreToolUse" ||
     value.hookEventName === "PostToolUse";
   const decisionValid =

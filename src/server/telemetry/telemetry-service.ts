@@ -16,6 +16,8 @@ import {
   type RescueKillTreeResult,
   type ResetEscalationResult,
   redactLogForCopy,
+  type SessionCatalogEntry,
+  type SessionFocusSource,
   type SurfaceType,
   type TelemetrySnapshot,
   type UiPrefs,
@@ -30,13 +32,14 @@ import {
 import { OsProbeCoordinator } from "../diagnostics/probe-coordinator";
 import { createOsProcessProbe, type IOsProcessProbe } from "../probe/index";
 import { createProcessKiller, EscalationManager, type IProcessKiller } from "../rescue/index";
-import { resolveDefaultBrainRoot } from "./brain-scanner";
+import { resolveDefaultBrainRoot, scanSessionCatalog } from "./brain-scanner";
 import { readLogTailWindow } from "./log-tailer";
 import { fuseTelemetryState } from "./state-fusion";
 import { TelemetryWatcher } from "./telemetry-watcher";
 
 const MAX_HEALTH_SNAPSHOT_BYTES = 32 * 1024;
 const MAX_ON_DEMAND_CHILD_FETCHES = 6;
+const SESSION_CATALOG_CACHE_TTL_MS = 10_000;
 
 /**
  * Configuration options for `TelemetryService`.
@@ -64,6 +67,7 @@ export interface GetTelemetrySnapshotOptions {
   surface?: SurfaceType;
   forceProbeLs?: boolean;
   conversationId?: string;
+  focusSource?: SessionFocusSource;
 }
 
 function buildFallbackUiPrefs(): UiPrefs {
@@ -205,6 +209,8 @@ export class TelemetryService {
   private readonly nowFn?: () => number;
 
   private latestSnapshot: TelemetrySnapshot | null = null;
+  private cachedSessionCatalog: SessionCatalogEntry[] = [];
+  private cachedSessionCatalogAtMs = 0;
   private startPromise: Promise<void> | null = null;
   private closePromise: Promise<void> | null = null;
   private closed = false;
@@ -382,17 +388,56 @@ export class TelemetryService {
         .map((record) => record.id),
     );
 
+    const pinnedIds =
+      options.conversationId && options.conversationId.trim().length > 0
+        ? new Set<string>([options.conversationId.trim()])
+        : undefined;
+
     const fsSessions = await this.telemetryWatcher.reconcileNow(
       lsRunningIds,
       this.explicitSilentThresholdMs === undefined
         ? effectiveUiPrefs.silenceThresholdMs
         : undefined,
+      pinnedIds,
     );
     const enrichedLs = await this.enrichChildConversations(
       lsConversations,
       fsSessions,
       options.conversationId,
     );
+
+    const activeSessionIds = new Set<string>(fsSessions.map((s) => s.conversationId));
+    const knownSubagentIds = new Set<string>();
+    for (const session of fsSessions) {
+      for (const sub of session.subagents) {
+        knownSubagentIds.add(sub.conversationId);
+      }
+    }
+    for (const record of enrichedLs) {
+      if (record.parentConversationId) {
+        knownSubagentIds.add(record.id);
+      }
+    }
+
+    const nowMs = this.nowFn ? this.nowFn() : Date.now();
+    const shouldRefreshCatalog =
+      options.forceProbeLs === true ||
+      this.cachedSessionCatalog.length === 0 ||
+      nowMs - this.cachedSessionCatalogAtMs >= SESSION_CATALOG_CACHE_TTL_MS ||
+      (options.conversationId !== undefined &&
+        !this.cachedSessionCatalog.some((e) => e.conversationId === options.conversationId));
+    if (shouldRefreshCatalog) {
+      try {
+        this.cachedSessionCatalog = await scanSessionCatalog({
+          brainRoot: this.brainRoot,
+          activeSessionIds,
+          excludeSubagentIds: knownSubagentIds,
+        });
+        this.cachedSessionCatalogAtMs = nowMs;
+      } catch {
+        // Keep previous catalog cache fail-open.
+      }
+    }
 
     const conversationStatus = this.conversationClient.getStatus();
     const recentEvents = this.stateBridge.getRecentEvents();
@@ -402,6 +447,8 @@ export class TelemetryService {
       conversationStatus,
       hookEvents: recentEvents,
       focusedConversationId: options.conversationId,
+      focusSource: options.focusSource,
+      sessionCatalog: this.cachedSessionCatalog,
       brainRoot: this.brainRoot,
       ...(this.nowFn ? { generatedAt: new Date(this.nowFn()).toISOString() } : {}),
     });

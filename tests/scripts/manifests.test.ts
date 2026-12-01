@@ -45,7 +45,7 @@ describe("plugin/plugin.json manifest contract", () => {
 
     expect(manifest.name).toBe(PLUGIN_NAME);
     expect(manifest.displayName).toBe(PLUGIN_DISPLAY_NAME);
-    expect(manifest.version).toBe("1.0.1");
+    expect(manifest.version).toBe("1.0.2");
     expect(typeof manifest.description).toBe("string");
     expect((manifest.description as string).length).toBeGreaterThan(20);
     expect(manifest.logo).toBe("assets/logo.svg");

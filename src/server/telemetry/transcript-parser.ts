@@ -56,6 +56,9 @@ export interface TranscriptSessionState {
   lastEventTs?: string;
   firstUserTitle?: string;
   inferredWorkspaceName?: string;
+  maxSeenStepIndex?: number;
+  lastRollbackStepIndex?: number;
+  lastRollbackAtMs?: number;
 }
 
 /**
@@ -312,6 +315,64 @@ export function parseAnnotationTitle(raw: string): string | undefined {
   return undefined;
 }
 
+const ANNOTATION_LAST_USER_VIEW_RE =
+  /last_user_view_time\s*:\s*\{[^}]*seconds\s*:\s*(\d+)(?:[^}]*nanos\s*:\s*(\d+))?[^}]*\}/;
+
+/**
+ * Extracts `last_user_view_time` (in epoch milliseconds) from an Antigravity `.pbtxt` annotation file.
+ */
+export function parseAnnotationLastUserViewTimeMs(raw: string): number | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const match = ANNOTATION_LAST_USER_VIEW_RE.exec(raw);
+  if (!match) {
+    return undefined;
+  }
+  const seconds = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return undefined;
+  }
+  const nanos = match[2] ? Number.parseInt(match[2], 10) : 0;
+  const extraMs = Number.isFinite(nanos) && nanos > 0 ? Math.floor(nanos / 1_000_000) : 0;
+  return seconds * 1000 + extraMs;
+}
+
+export interface AnnotationMetadata {
+  title?: string;
+  lastUserViewTimeMs?: number;
+}
+
+/**
+ * Reads and parses title and `last_user_view_time` from `<brainRoot>/../annotations/<conversationId>.pbtxt`.
+ */
+export async function readAnnotationMetadata(
+  brainRoot: string,
+  conversationId: string,
+): Promise<AnnotationMetadata> {
+  if (
+    !conversationId ||
+    conversationId === "." ||
+    conversationId === ".." ||
+    path.basename(conversationId) !== conversationId
+  ) {
+    return {};
+  }
+
+  const annotationPath = path.resolve(brainRoot, "..", "annotations", `${conversationId}.pbtxt`);
+  try {
+    const raw = await fs.readFile(annotationPath, "utf8");
+    const title = parseAnnotationTitle(raw);
+    const lastUserViewTimeMs = parseAnnotationLastUserViewTimeMs(raw);
+    return {
+      ...(title !== undefined ? { title } : {}),
+      ...(lastUserViewTimeMs !== undefined ? { lastUserViewTimeMs } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Reads and parses `<brainRoot>/../annotations/<conversationId>.pbtxt` fail-openly.
  */
@@ -319,22 +380,8 @@ export async function readAnnotationTitle(
   brainRoot: string,
   conversationId: string,
 ): Promise<string | undefined> {
-  if (
-    !conversationId ||
-    conversationId === "." ||
-    conversationId === ".." ||
-    path.basename(conversationId) !== conversationId
-  ) {
-    return undefined;
-  }
-
-  const annotationPath = path.resolve(brainRoot, "..", "annotations", `${conversationId}.pbtxt`);
-  try {
-    const raw = await fs.readFile(annotationPath, "utf8");
-    return parseAnnotationTitle(raw);
-  } catch {
-    return undefined;
-  }
+  const meta = await readAnnotationMetadata(brainRoot, conversationId);
+  return meta.title;
 }
 const WORKSPACE_ARG_KEYS = [
   "Cwd",
@@ -799,6 +846,15 @@ function handleGenericStep(
 
       const existing = state.tasksByKey.get(taskKey);
       const isTerminal = existing?.status === "completed" || existing?.status === "failed";
+      const existingFinishedMs = existing?.finishedAt
+        ? Date.parse(existing.finishedAt)
+        : Number.NaN;
+      const currentCreatedMs = createdAt ? Date.parse(createdAt) : Number.NaN;
+      const isRestartAfterTerminal =
+        isTerminal &&
+        Number.isFinite(existingFinishedMs) &&
+        Number.isFinite(currentCreatedMs) &&
+        currentCreatedMs > existingFinishedMs;
       const scheduleDescMatch = taskDescription
         ? SCHEDULE_TASK_DESC_RE.exec(taskDescription)
         : null;
@@ -828,13 +884,17 @@ function handleGenericStep(
         taskStepIndex,
         taskKind,
         scheduleSubtype,
-        title: pendingCmd?.title || existing?.title || taskDescription || `task-${taskStepIndex}`,
-        commandLine: pendingCmd?.commandLine || existing?.commandLine || taskDescription,
-        startedAt: existing?.startedAt ?? createdAt,
-        finishedAt: existing?.finishedAt,
-        lastHeartbeatAt: existing?.lastHeartbeatAt,
-        exitCode: existing?.exitCode,
-        status: isTerminal ? existing.status : "running",
+        title: isRestartAfterTerminal
+          ? pendingCmd?.title || taskDescription || existing?.title || `task-${taskStepIndex}`
+          : pendingCmd?.title || existing?.title || taskDescription || `task-${taskStepIndex}`,
+        commandLine: isRestartAfterTerminal
+          ? pendingCmd?.commandLine || taskDescription || existing?.commandLine
+          : pendingCmd?.commandLine || existing?.commandLine || taskDescription,
+        startedAt: isRestartAfterTerminal ? createdAt : (existing?.startedAt ?? createdAt),
+        finishedAt: isRestartAfterTerminal ? undefined : existing?.finishedAt,
+        lastHeartbeatAt: isRestartAfterTerminal ? undefined : existing?.lastHeartbeatAt,
+        exitCode: isRestartAfterTerminal ? undefined : existing?.exitCode,
+        status: isRestartAfterTerminal ? "running" : isTerminal ? existing.status : "running",
         isApprovalPending: false,
         isSyntheticApproval: false,
       });
@@ -1052,8 +1112,45 @@ export function parseTranscriptLines(
           state.firstUserTitle = extractedTitle;
         }
       }
+      if (
+        stepIndex !== undefined &&
+        state.maxSeenStepIndex !== undefined &&
+        stepIndex <= state.maxSeenStepIndex
+      ) {
+        for (const [taskKey, task] of state.tasksByKey.entries()) {
+          if (task.taskStepIndex >= stepIndex) {
+            state.tasksByKey.delete(taskKey);
+            state.activeApprovalKeys.delete(taskKey);
+          }
+        }
+        for (const [pendingStep, pendingCmd] of state.pendingToolCommandsByStep.entries()) {
+          if (pendingStep >= stepIndex) {
+            state.pendingToolCommandsByStep.delete(pendingStep);
+            if (state.lastPendingTool === pendingCmd) {
+              state.lastPendingTool = undefined;
+            }
+          }
+        }
+        state.hasPendingApproval = state.activeApprovalKeys.size > 0;
+        state.maxSeenStepIndex = stepIndex;
+        state.lastRollbackStepIndex = stepIndex;
+        const parsedCreatedMs = createdAt ? Date.parse(createdAt) : Number.NaN;
+        state.lastRollbackAtMs = Number.isFinite(parsedCreatedMs) ? parsedCreatedMs : undefined;
+      } else if (stepIndex !== undefined) {
+        state.maxSeenStepIndex =
+          state.maxSeenStepIndex === undefined
+            ? stepIndex
+            : Math.max(state.maxSeenStepIndex, stepIndex);
+      }
       clearSyntheticApprovals(state);
       continue;
+    }
+
+    if (stepIndex !== undefined) {
+      state.maxSeenStepIndex =
+        state.maxSeenStepIndex === undefined
+          ? stepIndex
+          : Math.max(state.maxSeenStepIndex, stepIndex);
     }
 
     if (type === "PLANNER_RESPONSE") {
@@ -1180,10 +1277,18 @@ async function readUndeliveredMessages(
     if (!entry.isFile() || entry.name.endsWith(".json")) {
       continue;
     }
-    totalCount += 1;
 
     const meta = await readUndeliveredMessageMetadata(messagesDir, undeliveredDir, entry.name);
     const sender = typeof meta?.sender === "string" ? meta.sender.trim() : "";
+    if (sender.toLowerCase() === "user") {
+      // User-queued messages (e.g. wakeup prompts sent while the agent is busy) live in
+      // messages/undelivered/<uuid> with sender="user" until dequeued; exclude them from
+      // session and task undelivered counts to prevent observer-effect inflation.
+      continue;
+    }
+
+    totalCount += 1;
+
     const content = typeof meta?.content === "string" ? meta.content : "";
 
     let attributedTaskKey: string | undefined;
@@ -1270,13 +1375,15 @@ export async function scanSessionFilesystemTelemetry(
     ? path.resolve(options.brainRoot)
     : path.dirname(path.resolve(options.brainDir));
 
-  const [diskTaskLogs, subagents, undelivered, annotationTitle] = await Promise.all([
+  const [diskTaskLogs, subagents, undelivered, annotationMeta] = await Promise.all([
     readTaskLogFilenames(tasksDir),
     readSubagentSummaries(subagentsDir),
     readUndeliveredMessages(messagesDir, options.conversationId),
-    readAnnotationTitle(resolvedBrainRoot, options.conversationId),
+    readAnnotationMetadata(resolvedBrainRoot, options.conversationId),
   ]);
   const undeliveredCount = undelivered.totalCount;
+  const annotationTitle = annotationMeta.title;
+  const lastUserViewTimeMs = annotationMeta.lastUserViewTimeMs;
 
   const tasksByKey = new Map<string, ParsedTranscriptTask>(options.state.tasksByKey);
   const seenSteps = new Set<number>();
@@ -1286,10 +1393,24 @@ export async function scanSessionFilesystemTelemetry(
     }
   }
 
-  for (const [stepIndex] of diskTaskLogs) {
+  for (const [stepIndex, logPath] of diskTaskLogs) {
     if (!seenSteps.has(stepIndex)) {
       const taskKey = `${options.conversationId}/task-${stepIndex}`;
       if (!tasksByKey.has(taskKey)) {
+        if (
+          options.state.lastRollbackStepIndex !== undefined &&
+          stepIndex >= options.state.lastRollbackStepIndex &&
+          options.state.lastRollbackAtMs !== undefined
+        ) {
+          try {
+            const info = await fs.stat(logPath);
+            if (info.mtimeMs < options.state.lastRollbackAtMs) {
+              continue;
+            }
+          } catch {
+            continue;
+          }
+        }
         tasksByKey.set(taskKey, {
           taskKey,
           conversationId: options.conversationId,
@@ -1392,6 +1513,7 @@ export async function scanSessionFilesystemTelemetry(
     ...(workspaceName !== undefined ? { workspaceName } : {}),
     ...(annotationTitle !== undefined ? { annotationTitle } : {}),
     ...(resolvedSessionTitle !== undefined ? { sessionTitle: resolvedSessionTitle } : {}),
+    ...(lastUserViewTimeMs !== undefined ? { lastUserViewTimeMs } : {}),
     lastActivityAt: maxIsoTimestamp(timestamps, nowMs),
     undeliveredCount,
     tasks,
