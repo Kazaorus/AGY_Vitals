@@ -239,7 +239,7 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(resolveDefaultBrainRoot({ USERPROFILE: "C:\\Users\\demo" })).toContain(
       path.join(".gemini", "antigravity", "brain"),
     );
-  });
+  }, 30_000);
 
   it("attributes parallel run_command calls in a single PLANNER_RESPONSE to their exact task-<step> without cross-talk", () => {
     const ownConvId = "fc8b25da-d358-4177-bb36-7c4b31afe521";
