@@ -1,5 +1,7 @@
 import { Activity, Play, RotateCcw } from "lucide-react";
 import type { LaneStatusSnapshot, SchedulerMetricsSnapshot } from "../../shared";
+import type { I18nTranslator } from "../../shared/i18n";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface SchedulerStressCardProps {
   metrics: SchedulerMetricsSnapshot;
@@ -9,18 +11,20 @@ export interface SchedulerStressCardProps {
   compact?: boolean;
 }
 
-function getConcurrencyBannerLabel(inFlightCount: number): string {
+function getConcurrencyBannerLabel(inFlightCount: number, t: I18nTranslator): string {
   if (inFlightCount === 0) {
-    return "0/4 Idle";
+    return t("diagnostics.stress.concurrencyIdle");
   }
   if (inFlightCount >= 4) {
-    return "4/4 Ceiling Reached";
+    return t("diagnostics.stress.concurrencyCeiling");
   }
-  return `${inFlightCount}/4 Active`;
+  return t("diagnostics.stress.concurrencyActive", { count: inFlightCount });
 }
 
-function getQueueCountLabel(queuedCount: number): string {
-  return queuedCount === 1 ? "1 call queued" : `${queuedCount} calls queued`;
+function getQueueCountLabel(queuedCount: number, t: I18nTranslator): string {
+  return queuedCount === 1
+    ? t("diagnostics.stress.queuedOne")
+    : t("diagnostics.stress.queuedMany", { count: queuedCount });
 }
 
 function getLaneBarClass(lane: LaneStatusSnapshot): string {
@@ -36,17 +40,23 @@ function getLaneBarClass(lane: LaneStatusSnapshot): string {
   return "w-0 bg-surface-3";
 }
 
-function getLaneStateText(lane: LaneStatusSnapshot): string {
+function getLaneStateText(lane: LaneStatusSnapshot, t: I18nTranslator): string {
   if (lane.state === "in_flight") {
-    return lane.activeToolName ? `in_flight (${lane.activeToolName})` : "in_flight";
+    return lane.activeToolName
+      ? t("diagnostics.stress.laneInFlightWithTool", { toolName: lane.activeToolName })
+      : t("diagnostics.stress.laneInFlight");
   }
   if (lane.state === "error") {
-    return lane.lastError ? `error: ${lane.lastError}` : "error";
+    return lane.lastError
+      ? t("diagnostics.stress.laneErrorWithDetail", { error: lane.lastError })
+      : t("diagnostics.stress.laneError");
   }
   if (lane.state === "queued") {
-    return "queued";
+    return t("diagnostics.stress.laneQueued");
   }
-  return lane.completedCount > 0 ? `idle (${lane.completedCount} done)` : "idle";
+  return lane.completedCount > 0
+    ? t("diagnostics.stress.laneIdleDone", { count: lane.completedCount })
+    : t("diagnostics.stress.laneIdle");
 }
 
 /**
@@ -59,24 +69,25 @@ export function SchedulerStressCard({
   onResetMetrics,
   compact = false,
 }: SchedulerStressCardProps) {
+  const { t } = useI18n();
   const primaryCtaLabel = running
-    ? "Running 4-Lane Stress Test…"
+    ? t("diagnostics.stress.runningCta")
     : metrics.totalDispatched > 0
-      ? "Re-run 4-Lane Stress Test"
-      : "Run 4-Lane Stress Test";
+      ? t("diagnostics.stress.rerunCta")
+      : t("diagnostics.stress.runCta");
 
   const peakWithinCeiling = metrics.peakInFlightCount <= metrics.maxConcurrency;
 
   return (
     <section
-      aria-label="4-Lane ToolScheduler Stress Test"
+      aria-label={t("diagnostics.stress.title")}
       aria-busy={running}
       className={`min-w-0 rounded-lg border border-line-1 bg-surface-2 ${compact ? "p-4" : "p-4"}`}
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <Activity className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
-          <h2 className="text-lg font-semibold text-fg-1">4-Lane ToolScheduler Stress Test</h2>
+          <h2 className="text-lg font-semibold text-fg-1">{t("diagnostics.stress.title")}</h2>
         </div>
         <span
           className={`rounded border px-2 py-1 text-xs font-semibold ${
@@ -85,7 +96,7 @@ export function SchedulerStressCard({
               : "border-status-err-border bg-status-err-bg text-status-err"
           }`}
         >
-          {peakWithinCeiling ? "PASS (<= 4)" : "FAIL (> 4)"}
+          {peakWithinCeiling ? t("diagnostics.stress.pass") : t("diagnostics.stress.fail")}
         </span>
       </div>
 
@@ -106,16 +117,16 @@ export function SchedulerStressCard({
           className="inline-flex items-center gap-2 rounded border border-line-1 bg-surface-1 px-4 py-2 text-sm font-normal text-fg-1 hover:bg-surface-3 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
         >
           <RotateCcw className="h-4 w-4" aria-hidden="true" />
-          <span>Reset Stress Metrics</span>
+          <span>{t("diagnostics.stress.resetMetrics")}</span>
         </button>
       </div>
 
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded border border-line-1 bg-surface-1 px-2 py-2">
         <span className="text-xs font-semibold text-fg-1">
-          {getConcurrencyBannerLabel(metrics.inFlightCount)}
+          {getConcurrencyBannerLabel(metrics.inFlightCount, t)}
         </span>
         <span className="text-xs font-semibold text-fg-2">
-          {getQueueCountLabel(metrics.queuedCount)}
+          {getQueueCountLabel(metrics.queuedCount, t)}
         </span>
         <span
           className={`rounded border px-2 py-1 text-xs font-semibold ${
@@ -125,8 +136,8 @@ export function SchedulerStressCard({
           }`}
         >
           {metrics.documentHidden
-            ? `Hidden (${metrics.pollIntervalMs}ms)`
-            : `Visible (${metrics.pollIntervalMs}ms)`}
+            ? t("diagnostics.stress.hiddenInterval", { ms: metrics.pollIntervalMs })
+            : t("diagnostics.stress.visibleInterval", { ms: metrics.pollIntervalMs })}
         </span>
       </div>
 
@@ -134,9 +145,11 @@ export function SchedulerStressCard({
         {metrics.lanes.map((lane) => (
           <div key={lane.laneId} className="rounded border border-line-1 bg-surface-1 p-2">
             <div className="mb-1 flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-fg-1">Lane {lane.laneId}</span>
+              <span className="text-xs font-semibold text-fg-1">
+                {t("diagnostics.stress.laneLabel", { laneId: lane.laneId })}
+              </span>
               <span className="truncate font-mono text-xs font-normal text-fg-2">
-                {getLaneStateText(lane)}
+                {getLaneStateText(lane, t)}
                 {lane.lastDurationMs !== undefined ? ` · ${lane.lastDurationMs}ms` : ""}
               </span>
             </div>
@@ -149,21 +162,29 @@ export function SchedulerStressCard({
 
       <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
         <div className="rounded border border-line-1 bg-surface-1 p-2">
-          <div className="text-xs font-semibold text-fg-3">Dispatched</div>
+          <div className="text-xs font-semibold text-fg-3">
+            {t("diagnostics.stress.metric.dispatched")}
+          </div>
           <div className="font-mono text-sm font-normal text-fg-1">{metrics.totalDispatched}</div>
         </div>
         <div className="rounded border border-line-1 bg-surface-1 p-2">
-          <div className="text-xs font-semibold text-fg-3">Peak In-Flight</div>
+          <div className="text-xs font-semibold text-fg-3">
+            {t("diagnostics.stress.metric.peakInFlight")}
+          </div>
           <div className="font-mono text-sm font-normal text-fg-1">
             {metrics.peakInFlightCount}/{metrics.maxConcurrency}
           </div>
         </div>
         <div className="rounded border border-line-1 bg-surface-1 p-2">
-          <div className="text-xs font-semibold text-fg-3">Deduped</div>
+          <div className="text-xs font-semibold text-fg-3">
+            {t("diagnostics.stress.metric.deduped")}
+          </div>
           <div className="font-mono text-sm font-normal text-fg-1">{metrics.totalDeduped}</div>
         </div>
         <div className="rounded border border-line-1 bg-surface-1 p-2">
-          <div className="text-xs font-semibold text-fg-3">Completed</div>
+          <div className="text-xs font-semibold text-fg-3">
+            {t("diagnostics.stress.metric.completed")}
+          </div>
           <div className="font-mono text-sm font-normal text-fg-1">{metrics.totalCompleted}</div>
         </div>
       </div>

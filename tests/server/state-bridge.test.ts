@@ -244,10 +244,15 @@ describe("StateBridge health-snap.json and ui-prefs.json", () => {
     expect(normalized.wrapLinesDefault).toBe(false);
     expect(normalized.autoEscalateEnabled).toBe(true);
     expect(normalized.governanceStrictPreToolUse).toBe(true);
+    expect(normalized.locale).toBe("auto");
+
+    const withLocale = await bridge.writeUiPrefs({ locale: "zh-CN" });
+    expect(withLocale.locale).toBe("zh-CN");
 
     const updated = await bridge.writeUiPrefs({ governanceStrictPreToolUse: false });
     expect(updated.governanceStrictPreToolUse).toBe(false);
     expect(updated.silenceThresholdMs).toBe(42_000);
+    expect(updated.locale).toBe("zh-CN");
 
     const restartedBridge = new StateBridge({ dataDir });
     const reloaded = await restartedBridge.readUiPrefs();
@@ -255,6 +260,11 @@ describe("StateBridge health-snap.json and ui-prefs.json", () => {
     expect(reloaded.silenceThresholdMs).toBe(42_000);
     expect(reloaded.defaultHealthFilter).toBe("all");
     expect(reloaded.collapseTerminalDefault).toBe(true);
+    expect(reloaded.locale).toBe("zh-CN");
+
+    const resetPrefs = await restartedBridge.writeUiPrefs({}, { resetToDefaults: true });
+    expect(resetPrefs.locale).toBe("auto");
+    expect((await new StateBridge({ dataDir }).readUiPrefs()).locale).toBe("auto");
   });
 
   it("normalizes legacy DONE/FAILED defaultHealthFilter values and fills missing Phase 5 defaults", async () => {
@@ -265,6 +275,7 @@ describe("StateBridge health-snap.json and ui-prefs.json", () => {
     expect(missingDefaults.defaultHealthFilter).toBe("all");
     expect(missingDefaults.collapseTerminalDefault).toBe(true);
     expect(missingDefaults.governanceStrictPreToolUse).toBe(true);
+    expect(missingDefaults.contextAttachGranularity).toBe("compact");
 
     await fs.writeFile(
       path.join(dataDir, UI_PREFS_FILENAME),
@@ -280,7 +291,26 @@ describe("StateBridge health-snap.json and ui-prefs.json", () => {
       }),
       "utf8",
     );
-    expect((await bridge.readUiPrefs()).defaultHealthFilter).toBe("terminal");
+    const legacyNormalized = await bridge.readUiPrefs();
+    expect(legacyNormalized.defaultHealthFilter).toBe("terminal");
+    expect(legacyNormalized.contextAttachGranularity).toBe("compact");
+
+    const updatedGranularity = await bridge.writeUiPrefs({
+      contextAttachGranularity: "with_log_tail",
+    });
+    expect(updatedGranularity.contextAttachGranularity).toBe("with_log_tail");
+    expect((await new StateBridge({ dataDir }).readUiPrefs()).contextAttachGranularity).toBe(
+      "with_log_tail",
+    );
+    await expect(
+      bridge.writeUiPrefs({
+        contextAttachGranularity: "bogus" as unknown as "compact",
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof UiPrefsValidationFailure &&
+        err.errors.some((e) => e.code === "INVALID_CONTEXT_GRANULARITY"),
+    );
 
     await fs.writeFile(
       path.join(dataDir, UI_PREFS_FILENAME),
@@ -627,5 +657,68 @@ describe("StateBridge events.jsonl incremental tailing & rotation", () => {
     expect(reset.autoEscalateTaskCooldownMs).toBe(600_000);
     expect(reset.autoEscalateSessionCooldownMs).toBe(180_000);
     expect(reset.autoEscalateMaxPerSession).toBe(3);
+  });
+
+  it("serializes concurrent writeUiPrefs calls via prefsWriteChain without losing locale or wrapLinesDefault", async () => {
+    const dataDir = await makeTempDir("agy-vitals-bridge-concurrent-prefs-");
+    const bridge = new StateBridge({ dataDir });
+
+    const [localeResult, wrapResult] = await Promise.all([
+      bridge.writeUiPrefs({ locale: "zh-CN" }),
+      bridge.writeUiPrefs({ wrapLinesDefault: false }),
+    ]);
+
+    expect(localeResult.locale).toBe("zh-CN");
+    expect(wrapResult.wrapLinesDefault).toBe(false);
+
+    const raw = await fs.readFile(path.join(dataDir, UI_PREFS_FILENAME), "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    expect(isUiPrefs(parsed)).toBe(true);
+    const reloaded = await new StateBridge({ dataDir }).readUiPrefs();
+    expect(reloaded.locale).toBe("zh-CN");
+    expect(reloaded.wrapLinesDefault).toBe(false);
+  });
+
+  it("sanitizes an unregistered well-formed persisted locale to auto without discarding other prefs", async () => {
+    const dataDir = await makeTempDir("agy-vitals-bridge-unregistered-locale-");
+    const persistedWithThirdPartyLocale = {
+      schemaVersion: 1,
+      updatedAt: "2026-12-02T08:00:00.000Z",
+      silenceThresholdMs: 42_000,
+      deadlockConfirmMs: 90_000,
+      autoFollowDefault: false,
+      wrapLinesDefault: false,
+      autoEscalateEnabled: true,
+      governanceStrictPreToolUse: false,
+      defaultHealthFilter: "alerts",
+      collapseTerminalDefault: false,
+      locale: "ja",
+    };
+
+    expect(isUiPrefs(persistedWithThirdPartyLocale)).toBe(false);
+    await fs.writeFile(
+      path.join(dataDir, UI_PREFS_FILENAME),
+      JSON.stringify(persistedWithThirdPartyLocale),
+      "utf8",
+    );
+
+    const bridge = new StateBridge({ dataDir });
+    const recovered = await bridge.readUiPrefs();
+    expect(recovered.locale).toBe("auto");
+    expect(recovered.silenceThresholdMs).toBe(42_000);
+    expect(recovered.deadlockConfirmMs).toBe(90_000);
+    expect(recovered.autoFollowDefault).toBe(false);
+    expect(recovered.wrapLinesDefault).toBe(false);
+    expect(recovered.autoEscalateEnabled).toBe(true);
+    expect(recovered.governanceStrictPreToolUse).toBe(false);
+    expect(recovered.defaultHealthFilter).toBe("alerts");
+    expect(recovered.collapseTerminalDefault).toBe(false);
+
+    // Patch validation remains strict against unregistered locale codes
+    await expect(bridge.writeUiPrefs({ locale: "ja" })).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof UiPrefsValidationFailure &&
+        err.errors.some((e) => e.code === "INVALID_LOCALE_PREF"),
+    );
   });
 });

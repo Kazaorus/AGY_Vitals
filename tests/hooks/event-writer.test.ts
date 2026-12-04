@@ -195,6 +195,37 @@ describe("buildMinimalBridgeEvent", () => {
     expect(postInvalidMetrics?.durationMs).toBeUndefined();
     expect(isBridgeEvent(postInvalidMetrics)).toBe(true);
   });
+
+  it("records warn decision and redacted/truncated matchedRuleId (<=128 chars) only on PreToolUse", () => {
+    const warnEvent = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-p10",
+        toolCall: { id: "c-warn", name: "run_command", args: { CommandLine: "npm test" } },
+      },
+      "PreToolUse",
+      "warn",
+      `cli-pack/C:\\Users\\Jane Doe\\${"rule-".repeat(40)}`,
+    );
+    expect(warnEvent?.decision).toBe("warn");
+    expect(warnEvent?.matchedRuleId).toBeDefined();
+    expect(warnEvent?.matchedRuleId).not.toContain("Jane Doe");
+    expect(warnEvent?.matchedRuleId).toContain("<USER>");
+    expect((warnEvent?.matchedRuleId ?? "").length).toBeLessThanOrEqual(128);
+    expect(isBridgeEvent(warnEvent)).toBe(true);
+
+    const postIgnoredRule = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PostToolUse",
+        conversationId: "conv-p10",
+      },
+      "PostToolUse",
+      undefined,
+      "cli-pack/should-ignore",
+    );
+    expect(postIgnoredRule?.matchedRuleId).toBeUndefined();
+    expect(isBridgeEvent(postIgnoredRule)).toBe(true);
+  });
 });
 
 describe("appendBridgeEventSync 4 KiB budget & fail-open", () => {
@@ -230,7 +261,8 @@ describe("appendBridgeEventSync 4 KiB budget & fail-open", () => {
     const hugeWithDecisionAndExit = {
       ...hugeEvent,
       hookEventName: "PreToolUse" as const,
-      decision: "deny" as const,
+      decision: "warn" as const,
+      matchedRuleId: "cli-pack/warn-rule-01",
       exitCode: 2,
     };
     const compactedDir = makeTempDir("agy-vitals-ev-compact-");
@@ -241,8 +273,13 @@ describe("appendBridgeEventSync 4 KiB budget & fail-open", () => {
     expect(Buffer.byteLength(`${compactedLine}\n`, "utf8")).toBeLessThan(
       BRIDGE_EVENT_MAX_LINE_BYTES,
     );
-    const compactedParsed = JSON.parse(compactedLine) as { decision?: string; exitCode?: number };
-    expect(compactedParsed.decision).toBe("deny");
+    const compactedParsed = JSON.parse(compactedLine) as {
+      decision?: string;
+      matchedRuleId?: string;
+      exitCode?: number;
+    };
+    expect(compactedParsed.decision).toBe("warn");
+    expect(compactedParsed.matchedRuleId).toBe("cli-pack/warn-rule-01");
     expect(compactedParsed.exitCode).toBe(2);
     expect(isBridgeEvent(compactedParsed)).toBe(true);
   });

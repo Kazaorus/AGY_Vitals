@@ -7,6 +7,7 @@ import {
   type SessionEscalationSummary,
   type SurfaceType,
 } from "../../shared";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface AutoEscalateBannerProps {
   surface: SurfaceType;
@@ -58,6 +59,7 @@ export function AutoEscalateBanner({
   onResetCircuitBreaker,
   busy = false,
 }: AutoEscalateBannerProps) {
+  const { t } = useI18n();
   const isInline = surface === "inline";
   const enabled = escalation?.enabled === true;
   const readyCandidates = enabled ? (escalation?.readyCandidates ?? []) : [];
@@ -170,7 +172,7 @@ export function AutoEscalateBanner({
         <section
           role="status"
           aria-live="polite"
-          aria-label="Auto-Escalate Countdown"
+          aria-label={t("escalate.countdown.ariaLabel")}
           data-testid="auto-escalate-countdown"
           className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warn-border border-l-[3px] border-l-status-warn bg-status-warn-bg px-4 py-2"
         >
@@ -178,11 +180,17 @@ export function AutoEscalateBanner({
             <Zap size={16} className="mt-1 shrink-0 text-status-warn" aria-hidden="true" />
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <p className="text-sm font-semibold text-fg-1">
-                Auto-escalating {activeCandidate.taskKey} ({activeCandidate.healthState}) in{" "}
-                {secondsLeft}s…
+                {t("escalate.countdown.message", {
+                  taskKey: activeCandidate.taskKey,
+                  healthState: activeCandidate.healthState,
+                  seconds: secondsLeft,
+                })}
               </p>
               <span className="font-mono text-xs font-semibold text-fg-2">
-                Session escalations: {sessionUsed}/{sessionMaxLabel}
+                {t("escalate.countdown.sessionQuota", {
+                  used: sessionUsed,
+                  max: sessionMaxLabel,
+                })}
               </span>
             </div>
           </div>
@@ -194,7 +202,7 @@ export function AutoEscalateBanner({
               onClick={handleCancelClick}
               className="inline-flex h-8 items-center rounded border border-line-1 bg-surface-1 px-4 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3 disabled:opacity-50"
             >
-              Cancel Escalation
+              {t("escalate.countdown.cancel")}
             </button>
             <button
               type="button"
@@ -203,7 +211,7 @@ export function AutoEscalateBanner({
               className="inline-flex h-8 items-center gap-2 rounded bg-accent px-4 text-sm font-normal text-fg-inverse transition-opacity hover:opacity-90 disabled:opacity-50"
             >
               <Send size={16} aria-hidden="true" />
-              <span>Send Escalation Now</span>
+              <span>{t("escalate.countdown.sendNow")}</span>
             </button>
           </div>
         </section>
@@ -214,7 +222,9 @@ export function AutoEscalateBanner({
           role="status"
           aria-live="polite"
           aria-label={
-            surface === "global" ? "Auto-Escalate Global Notice" : "Auto-Escalate Safe Copy Notice"
+            surface === "global"
+              ? t("escalate.degraded.globalAriaLabel")
+              : t("escalate.degraded.safeCopyAriaLabel")
           }
           data-testid={
             surface === "global" ? "auto-escalate-global-notice" : "auto-escalate-unverified-notice"
@@ -225,8 +235,8 @@ export function AutoEscalateBanner({
             <Zap size={16} className="mt-1 shrink-0 text-status-info" aria-hidden="true" />
             <p className="min-w-0 text-sm font-semibold text-fg-1">
               {surface === "global"
-                ? `Auto-Escalate requires a session side pane (aux_pane). ${readyCandidates.length} task(s) are ready for wakeup.`
-                : `Direct Auto-Escalate paused: host session binding unverified. Copy the wakeup prompt for ${readyCandidates.length} task(s) to paste into the target session.`}
+                ? t("escalate.degraded.globalMessage", { count: readyCandidates.length })
+                : t("escalate.degraded.unverifiedMessage", { count: readyCandidates.length })}
             </p>
           </div>
 
@@ -239,14 +249,14 @@ export function AutoEscalateBanner({
               className="inline-flex h-8 items-center gap-2 rounded bg-accent px-4 text-sm font-normal text-fg-inverse transition-opacity hover:opacity-90"
             >
               <Copy size={16} aria-hidden="true" />
-              <span>Copy Wakeup Prompt</span>
+              <span>{t("action.copyWakeupPrompt")}</span>
             </button>
             <button
               type="button"
               onClick={() => setDismissedGlobalKey(globalNoticeKey)}
               className="inline-flex h-8 items-center rounded border border-line-1 bg-surface-1 px-4 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3"
             >
-              Dismiss Notice
+              {t("workspace.notice.dismiss")}
             </button>
           </div>
         </section>
@@ -256,15 +266,17 @@ export function AutoEscalateBanner({
         <section
           role="status"
           aria-live="polite"
-          aria-label="Auto-Escalate Circuit Breaker"
+          aria-label={t("escalate.breaker.ariaLabel")}
           data-testid="auto-escalate-circuit-breaker"
           className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warn-border border-l-[3px] border-l-status-warn bg-status-warn-bg px-4 py-2"
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <AlertTriangle size={16} className="shrink-0 text-status-warn" aria-hidden="true" />
             <p className="min-w-0 text-sm font-semibold text-fg-1">
-              Auto-Escalate circuit breaker reached ({trippedSession.escalationCount}/
-              {trippedSession.maxPerSession}).
+              {t("escalate.breaker.message", {
+                used: trippedSession.escalationCount,
+                max: trippedSession.maxPerSession,
+              })}
             </p>
           </div>
 
@@ -277,7 +289,7 @@ export function AutoEscalateBanner({
             className="inline-flex h-8 items-center gap-2 rounded border border-line-1 bg-surface-1 px-4 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3 disabled:opacity-50"
           >
             <RotateCcw size={16} aria-hidden="true" />
-            <span>Reset Circuit Breaker</span>
+            <span>{t("escalate.breaker.reset")}</span>
           </button>
         </section>
       ) : null}

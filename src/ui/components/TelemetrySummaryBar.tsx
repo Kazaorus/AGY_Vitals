@@ -4,6 +4,7 @@ import {
   type HealthFilterKey,
   type TelemetrySnapshot,
 } from "../../shared";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface TelemetrySummaryBarProps {
   snapshot: TelemetrySnapshot | null;
@@ -15,19 +16,18 @@ export interface TelemetrySummaryBarProps {
 
 interface FilterSlotDef {
   key: HealthFilterKey;
-  label: string;
   dotClass?: string;
 }
 
 const FILTER_SLOTS: readonly FilterSlotDef[] = [
-  { key: "all", label: "All" },
-  { key: "alerts", label: "Alerts" },
-  { key: "ACTIVE", label: "Active", dotClass: "vitals-dot-active" },
-  { key: "SILENT_COMPUTING", label: "Silent", dotClass: "vitals-dot-silent" },
-  { key: "NEEDS_APPROVAL", label: "Approval", dotClass: "vitals-dot-approval" },
-  { key: "SUSPECTED_DEADLOCK", label: "Deadlock", dotClass: "vitals-dot-critical" },
-  { key: "ZOMBIE_STALE", label: "Zombie", dotClass: "vitals-dot-critical" },
-  { key: "terminal", label: "Done·Failed" },
+  { key: "all" },
+  { key: "alerts" },
+  { key: "ACTIVE", dotClass: "vitals-dot-active" },
+  { key: "SILENT_COMPUTING", dotClass: "vitals-dot-silent" },
+  { key: "NEEDS_APPROVAL", dotClass: "vitals-dot-approval" },
+  { key: "SUSPECTED_DEADLOCK", dotClass: "vitals-dot-critical" },
+  { key: "ZOMBIE_STALE", dotClass: "vitals-dot-critical" },
+  { key: "terminal" },
 ] as const;
 
 /**
@@ -40,10 +40,12 @@ export function TelemetrySummaryBar({
   onFilterChange,
   countsOverride,
 }: TelemetrySummaryBarProps) {
+  const { t } = useI18n();
+
   if (loading && !snapshot) {
     return (
       <section
-        aria-label="Telemetry Summary"
+        aria-label={t("summary.ariaLabel")}
         aria-busy="true"
         className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line-1 bg-surface-2 px-4 py-2"
       >
@@ -60,7 +62,10 @@ export function TelemetrySummaryBar({
 
   const { summary, conversationStatus, maxSessions } = snapshot;
   const counts = countsOverride ?? computeHealthFilterCounts(snapshot.tasks);
-  const sourceLabel = conversationStatus.mode === "ls_and_fs" ? "LS + FS" : "FS-Only";
+  const sourceLabel =
+    conversationStatus.mode === "ls_and_fs"
+      ? t("summary.source.lsAndFs")
+      : t("summary.source.fsOnly");
 
   const handleCapsuleClick = (key: HealthFilterKey) => {
     if (key === activeFilter && key !== "all") {
@@ -72,11 +77,11 @@ export function TelemetrySummaryBar({
 
   return (
     <section
-      aria-label="Telemetry Summary"
+      aria-label={t("summary.ariaLabel")}
       className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line-1 bg-surface-2 px-4 py-2 text-xs font-semibold text-fg-2"
     >
       <fieldset
-        aria-label="Filter Tasks by Health State"
+        aria-label={t("summary.filterFieldsetLabel")}
         className="m-0 flex flex-wrap items-center gap-1 border-0 p-0"
       >
         {FILTER_SLOTS.map((slot) => {
@@ -133,7 +138,7 @@ export function TelemetrySummaryBar({
                 />
               ) : null}
 
-              <span>{slot.label}</span>
+              <span>{t(`summary.slot.${slot.key}`)}</span>
               <span
                 className={`font-mono ${
                   slot.key === "alerts" && count > 0 ? "text-status-err" : ""
@@ -148,7 +153,7 @@ export function TelemetrySummaryBar({
 
       <div className="flex flex-wrap items-center gap-2">
         <span className="inline-flex items-center gap-1 whitespace-nowrap">
-          <span>Sessions:</span>
+          <span>{t("summary.sessionsLabel")}</span>
           <span className="font-mono">
             {summary.activeSessionCount} / {maxSessions}
           </span>
@@ -161,7 +166,7 @@ export function TelemetrySummaryBar({
               : "whitespace-nowrap rounded border border-status-warn-border bg-status-warn-bg px-2 py-1 leading-none text-status-warn"
           }
         >
-          Source: {sourceLabel}
+          {t("summary.sourceLabel", { source: sourceLabel })}
         </span>
       </div>
     </section>

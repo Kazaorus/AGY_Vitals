@@ -17,9 +17,13 @@ import {
   validateStagingDir,
 } from "../../scripts/build.mjs";
 import { deployPlugin, uninstallPlugin } from "../../scripts/deploy.mjs";
+import type { RulesListSnapshot, SaveRulePackResult } from "../../src/server/rules/index";
 import {
+  ACTIVE_RULES_FILENAME,
+  type AnalyticsQueryResult,
   APP_RESOURCE_MIME,
   APP_RESOURCE_URI,
+  deriveDraftRuleFromHangPattern,
   EVENTS_LOG_FILENAME,
   HEALTH_SNAP_FILENAME,
   type HealthSnapshot,
@@ -33,6 +37,8 @@ import {
   isTelemetrySnapshot,
   MAX_LOG_TAIL_RESPONSE_BYTES,
   MCP_TOOL_NAMES,
+  RESCUE_AUDIT_FILENAME,
+  validateCustomHygieneRule,
 } from "../../src/shared/index";
 
 const SENTINEL_CSRF_TOKEN = "csrf_e2e_sentinel_secret_value_do_not_leak_98765";
@@ -554,4 +560,212 @@ describe("AGY Vitals end-to-end build, hook, stdio MCP server, and deploy pipeli
       fs.rmSync(phase4DataDir, { recursive: true, force: true });
     }
   });
+
+  it("completes Phase 10 custom rule pack E2E loop from MCP save through hook enforcement to analytics attribution and rule drafting", async () => {
+    const p10DataDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-vitals-e2e-p10-data-"));
+    const p10BrainRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-vitals-e2e-p10-brain-"));
+    const auditPath = path.join(p10DataDir, RESCUE_AUDIT_FILENAME);
+    const sentinelAuditContent = `${JSON.stringify({
+      schemaVersion: 1,
+      action: "kill_tree",
+      ts: "2026-12-01T00:00:00.000Z",
+      conversationId: SAMPLE_CONV_ID,
+      taskKey: "sentinel-task",
+      status: "killed",
+    })}\n`;
+    fs.writeFileSync(auditPath, sentinelAuditContent, "utf8");
+
+    const shellBin = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+    const hookCommand = "node dist/hooks/entry.cjs";
+    const shellArgs =
+      process.platform === "win32" ? ["/d", "/s", "/c", hookCommand] : ["-c", hookCommand];
+    const serverEntry = path.join(stagingDir, "dist/server/index.mjs");
+
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [
+        serverEntry,
+        `--data-dir=${p10DataDir}`,
+        `--plugin-root=${stagingDir}`,
+        `--brain-root=${p10BrainRoot}`,
+      ],
+      env: {
+        ...Object.fromEntries(
+          Object.entries(process.env).filter(
+            (entry): entry is [string, string] => typeof entry[1] === "string",
+          ),
+        ),
+        ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:1",
+        PLUGIN_DATA: p10DataDir,
+      },
+    });
+
+    const client = new Client({ name: "agy-vitals-p10-e2e-client", version: "1.0.0" });
+    await client.connect(transport);
+
+    try {
+      // 1. Save custom rule pack via app-only MCP tool and verify active-rules.json compilation.
+      const saveRes = await client.callTool({
+        name: MCP_TOOL_NAMES.SAVE_RULE_PACK,
+        arguments: {
+          pack: {
+            schemaVersion: 1,
+            id: "e2e-custom-pack",
+            name: "E2E Custom Pack",
+            version: "1.0.0",
+            enabled: true,
+            rules: [
+              {
+                id: "block-rm-rf",
+                enabled: true,
+                matcher: "regex",
+                pattern: "rm\\s+-rf\\s+/",
+                flags: "i",
+                severity: "deny",
+                message: "Avoid destructive recursive root-path deletion.",
+              },
+              {
+                id: "warn-pip-install",
+                enabled: true,
+                matcher: "commandPrefix",
+                pattern: "pip install",
+                severity: "warn",
+                message: "Consider passing --no-input to pip install.",
+              },
+            ],
+          },
+        },
+      });
+      expect(saveRes.isError).not.toBe(true);
+      const savePayload = saveRes.structuredContent as SaveRulePackResult;
+      expect(savePayload.ok).toBe(true);
+      if (savePayload.ok) {
+        expect(savePayload.activeRuleCount).toBe(2);
+      }
+
+      const activeRulesPath = path.join(p10DataDir, ACTIVE_RULES_FILENAME);
+      expect(fs.existsSync(activeRulesPath)).toBe(true);
+      const activeRules = JSON.parse(fs.readFileSync(activeRulesPath, "utf8")) as {
+        d: Array<{ i: string }>;
+        w: Array<{ i: string }>;
+      };
+      expect(activeRules.d.map((r) => r.i)).toEqual(["e2e-custom-pack/block-rm-rf"]);
+      expect(activeRules.w.map((r) => r.i)).toEqual(["e2e-custom-pack/warn-pip-install"]);
+
+      const listRulesRes = await client.callTool({
+        name: MCP_TOOL_NAMES.LIST_RULES,
+        arguments: {},
+      });
+      expect(listRulesRes.isError).not.toBe(true);
+      const listRulesPayload = listRulesRes.structuredContent as RulesListSnapshot;
+      expect(listRulesPayload.builtinRules).toHaveLength(5);
+      expect(listRulesPayload.packs.map((pack) => pack.id)).toContain("e2e-custom-pack");
+
+      // 2. Execute real built dist/hooks/entry.cjs for custom deny, warn, and # agy-vitals:allow bypass.
+      const invokePreTool = (toolCallId: string, stepIdx: number, commandLine: string) =>
+        spawnSync(shellBin, shellArgs, {
+          cwd: stagingDir,
+          input: JSON.stringify({
+            hookEventName: "PreToolUse",
+            conversationId: SAMPLE_CONV_ID,
+            stepIdx,
+            toolCall: {
+              id: toolCallId,
+              name: "run_command",
+              args: { CommandLine: commandLine },
+            },
+          }),
+          encoding: "utf8",
+          timeout: 5000,
+          env: {
+            ...process.env,
+            PLUGIN_DATA: p10DataDir,
+          },
+        });
+
+      const customDenyProc = invokePreTool("call-p10-deny", 20, "rm -rf /tmp/e2e-unsafe");
+      expect(customDenyProc.status).toBe(0);
+      const customDenyOut = JSON.parse(customDenyProc.stdout.trim()) as {
+        decision: string;
+        reason?: string;
+      };
+      expect(customDenyOut.decision).toBe("deny");
+      expect(customDenyOut.reason).toContain("e2e-custom-pack/block-rm-rf");
+      expect(customDenyOut.reason).toContain("# agy-vitals:allow");
+
+      const customWarnProc = invokePreTool("call-p10-warn", 21, "pip install requests");
+      expect(customWarnProc.status).toBe(0);
+      expect(JSON.parse(customWarnProc.stdout.trim())).toEqual({ decision: "allow" });
+
+      const customBypassProc = invokePreTool(
+        "call-p10-bypass",
+        22,
+        "rm -rf /tmp/e2e-unsafe # agy-vitals:allow",
+      );
+      expect(customBypassProc.status).toBe(0);
+      expect(JSON.parse(customBypassProc.stdout.trim())).toEqual({ decision: "allow" });
+
+      const eventsLines = fs
+        .readFileSync(path.join(p10DataDir, EVENTS_LOG_FILENAME), "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => JSON.parse(line) as { decision?: string; matchedRuleId?: string });
+      expect(eventsLines).toHaveLength(3);
+      expect(eventsLines.map((ev) => [ev.decision, ev.matchedRuleId])).toEqual([
+        ["deny", "e2e-custom-pack/block-rm-rf"],
+        ["warn", "e2e-custom-pack/warn-pip-install"],
+        ["bypassed", "e2e-custom-pack/block-rm-rf"],
+      ]);
+
+      // 3. Poll bridge events via LIST_TASKS, query GET_ANALYTICS, and verify tiered attribution.
+      const listTasksRes = await client.callTool({
+        name: MCP_TOOL_NAMES.LIST_TASKS,
+        arguments: { surface: "aux_pane", conversationId: SAMPLE_CONV_ID },
+      });
+      expect(listTasksRes.isError).not.toBe(true);
+
+      const analyticsRes = await client.callTool({
+        name: MCP_TOOL_NAMES.GET_ANALYTICS,
+        arguments: { timeWindow: "7d", scope: "all" },
+      });
+      expect(analyticsRes.isError).not.toBe(true);
+      const analytics = analyticsRes.structuredContent as AnalyticsQueryResult;
+      expect(analytics.kpi.denyCount).toBe(1);
+      expect(analytics.kpi.warnCount).toBe(1);
+      expect(analytics.kpi.overwriteCount).toBe(0);
+      expect(analytics.kpi.governanceBlocksTotal).toBe(2);
+
+      const rmPattern = analytics.topHangPatterns.find((pattern) =>
+        pattern.matchedRuleIds.includes("e2e-custom-pack/block-rm-rf"),
+      );
+      expect(rmPattern).toBeDefined();
+      expect(rmPattern?.blockCount).toBe(1);
+      expect(rmPattern?.warnCount).toBe(0);
+
+      const pipPattern = analytics.topHangPatterns.find((pattern) =>
+        pattern.matchedRuleIds.includes("e2e-custom-pack/warn-pip-install"),
+      );
+      expect(pipPattern).toBeDefined();
+      expect(pipPattern?.blockCount).toBe(1);
+      expect(pipPattern?.warnCount).toBe(1);
+      expect(pipPattern?.warnRuleIds).toEqual(["e2e-custom-pack/warn-pip-install"]);
+
+      // rescue-audit.jsonl must remain strictly untouched.
+      expect(fs.readFileSync(auditPath, "utf8")).toBe(sentinelAuditContent);
+
+      // 4. Derive a safe warn draft rule from the attributed hang pattern.
+      expect(pipPattern).toBeDefined();
+      if (pipPattern) {
+        const draftRule = deriveDraftRuleFromHangPattern(pipPattern);
+        expect(draftRule.severity).toBe("warn");
+        expect(draftRule.enabled).toBe(true);
+        expect(draftRule.pattern).toBe("pip install");
+        expect(validateCustomHygieneRule(draftRule).ok).toBe(true);
+      }
+    } finally {
+      await client.close();
+      fs.rmSync(p10DataDir, { recursive: true, force: true });
+      fs.rmSync(p10BrainRoot, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

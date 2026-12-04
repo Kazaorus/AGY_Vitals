@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ANALYTICS_TOP_LIMIT_DEFAULT,
+  ANALYTICS_TOP_LIMIT_INLINE,
+  type AnalyticsClearResult,
+  type AnalyticsQueryResult,
+  type AnalyticsScope,
+  type AnalyticsTimeWindow,
   type BaselineExportReport,
   DEFAULT_UI_PREFS,
+  deriveDraftRuleFromHangPattern,
   getTaskCompositeId,
+  type HangPatternProfileEntry,
   type HealthFilterKey,
   INLINE_MAX_HEIGHT_PX,
   LOG_TAIL_DEFAULT_CHUNK_BYTES,
@@ -17,14 +25,25 @@ import {
   type ThemeSwatchReading,
   type UiPrefsPatch,
 } from "../shared";
-import { type ActiveViewMode, type UseMcpAppOptions, useMcpApp } from "./bridge/use-mcp-app";
+import {
+  type ActiveViewMode,
+  type AnalyticsErrorOperation,
+  type RulesErrorOperation,
+  type UpdateModelContextResult,
+  type UseMcpAppOptions,
+  useMcpApp,
+} from "./bridge/use-mcp-app";
+import type { AttachedContextPillState } from "./components/AttachedContextPillBar";
 import { HostDiagnosticsView } from "./components/HostDiagnosticsView";
+import { InsightsView } from "./components/InsightsView";
 import { LiveLogDrawer } from "./components/LiveLogDrawer";
 import { ReadinessCapsuleStrip } from "./components/ReadinessCapsuleStrip";
+import { type RulesDraftSeed, RulesView } from "./components/RulesView";
 import { SettingsView } from "./components/SettingsView";
 import { SurfaceHeader } from "./components/SurfaceHeader";
 import { TelemetryWorkspace } from "./components/TelemetryWorkspace";
 import { readLiveThemeTokenSwatches } from "./components/ThemeTokenSwatchesCard";
+import { I18nProvider, useI18n } from "./i18n/I18nProvider";
 
 export interface AppProps extends UseMcpAppOptions {}
 
@@ -73,8 +92,8 @@ function toShortErrorCode(error: unknown): string {
 
 /**
  * Multi-surface optical shell for AGY Vitals (aux_pane, global, and inline).
- * Supports three mutually exclusive header views (Tasks / Settings / Host Diagnostics)
- * and decoupled persisted preference defaults (D-13..D-16).
+ * Supports four mutually exclusive header views (Tasks / Insights / Settings / Host Diagnostics)
+ * and decoupled persisted preference defaults (D-13..D-16, Phase 9 D-01..D-03).
  */
 export function App(props: AppProps = {}) {
   const [activeView, setActiveView] = useState<ActiveViewMode>("tasks");
@@ -83,6 +102,8 @@ export function App(props: AppProps = {}) {
     surface,
     diagnostics,
     telemetry,
+    analytics,
+    rulesData,
     prefs,
     capabilities,
     hostContext,
@@ -91,15 +112,27 @@ export function App(props: AppProps = {}) {
     themeRevision,
     loading,
     telemetryLoading,
+    analyticsLoading,
+    rulesLoading,
     prefsLoading,
     diagnosticsRefreshing,
     telemetryRefreshing,
+    analyticsRefreshing,
+    analyticsClearing,
+    rulesRefreshing,
+    rulesMutating,
+    dryRunResult,
+    dryRunRunning,
     prefsRefreshing,
     prefsSaving,
     stressRunning,
     retryingConversation,
     errorCode,
     telemetryErrorCode,
+    analyticsErrorCode,
+    analyticsErrorOperation,
+    rulesErrorCode,
+    rulesErrorOperation,
     prefsLoadError,
     prefsSaveError,
     connected,
@@ -107,6 +140,14 @@ export function App(props: AppProps = {}) {
     setPinnedConversationId,
     refreshHostSnapshot,
     refreshTelemetry,
+    getAnalytics,
+    clearAnalytics,
+    refreshRules,
+    saveRulePack,
+    saveLocalRule,
+    toggleRule,
+    deleteRule,
+    testRules,
     refreshPrefs,
     updatePrefs,
     resetPrefs,
@@ -116,6 +157,8 @@ export function App(props: AppProps = {}) {
     resetStressMetrics,
     openRawLogInAuxPane,
     sendWakeupMessage,
+    updateModelContext,
+    clearModelContext,
     killProcessTree,
     recordEscalation,
     resetEscalation,
@@ -125,7 +168,20 @@ export function App(props: AppProps = {}) {
   });
 
   const effectiveView: ActiveViewMode =
-    surface === "inline" && activeView === "settings" ? "tasks" : activeView;
+    surface === "inline" && (activeView === "settings" || activeView === "rules")
+      ? "tasks"
+      : activeView;
+
+  const draftSeedSeqRef = useRef(0);
+  const [rulesDraftSeed, setRulesDraftSeed] = useState<RulesDraftSeed | null>(null);
+
+  const [analyticsTimeWindow, setAnalyticsTimeWindow] = useState<AnalyticsTimeWindow>("7d");
+  const [analyticsScope, setAnalyticsScope] = useState<AnalyticsScope>(() =>
+    surface === "global" ? "all" : "current",
+  );
+  const effectiveAnalyticsScope: AnalyticsScope = surface === "global" ? "all" : analyticsScope;
+  const analyticsTopLimit =
+    surface === "inline" ? ANALYTICS_TOP_LIMIT_INLINE : ANALYTICS_TOP_LIMIT_DEFAULT;
 
   const [activeHealthFilter, setActiveHealthFilter] = useState<HealthFilterKey>("all");
   const initializedFromPrefsRef = useRef(false);
@@ -140,6 +196,41 @@ export function App(props: AppProps = {}) {
   const [drawerState, setDrawerState] = useState<LogDrawerState | null>(null);
   const drawerStateRef = useRef<LogDrawerState | null>(null);
   drawerStateRef.current = drawerState;
+  const [attachedContext, setAttachedContext] = useState<AttachedContextPillState | null>(null);
+
+  useEffect(() => {
+    if (!attachedContext) {
+      return;
+    }
+    if (
+      surface === "global" ||
+      telemetry?.focusSource !== "host" ||
+      (attachedContext.hostConversationId !== undefined &&
+        telemetry?.focusedConversationId !== attachedContext.hostConversationId)
+    ) {
+      setAttachedContext(null);
+    }
+  }, [attachedContext, surface, telemetry?.focusSource, telemetry?.focusedConversationId]);
+
+  const handleDiagnosticsUpdateModelContext = useCallback(
+    async (text: string): Promise<UpdateModelContextResult> => {
+      const res = await updateModelContext(text);
+      if (res.ok) {
+        setAttachedContext(null);
+      }
+      return res;
+    },
+    [updateModelContext],
+  );
+
+  const handleDiagnosticsClearModelContext =
+    useCallback(async (): Promise<UpdateModelContextResult> => {
+      const res = await clearModelContext();
+      if (res.ok) {
+        setAttachedContext(null);
+      }
+      return res;
+    }, [clearModelContext]);
 
   const selectedTaskId = drawerState?.taskId ?? null;
 
@@ -198,6 +289,106 @@ export function App(props: AppProps = {}) {
       return next;
     });
   }, [diagnostics, connected, capabilities.serverTools, refreshHostSnapshot]);
+
+  const handleToggleInsights = useCallback(() => {
+    const next: ActiveViewMode = activeView === "insights" ? "tasks" : "insights";
+    setActiveView(next);
+    if (next === "insights" && connected && capabilities.serverTools) {
+      void getAnalytics({
+        timeWindow: analyticsTimeWindow,
+        scope: effectiveAnalyticsScope,
+        topLimit: analyticsTopLimit,
+      });
+    }
+  }, [
+    activeView,
+    connected,
+    capabilities.serverTools,
+    getAnalytics,
+    analyticsTimeWindow,
+    effectiveAnalyticsScope,
+    analyticsTopLimit,
+  ]);
+
+  const handleToggleRules = useCallback(() => {
+    if (surface === "inline") {
+      return;
+    }
+    setActiveView((prev) => {
+      const next = prev === "rules" ? "tasks" : "rules";
+      if (next === "rules" && rulesData === null && connected && capabilities.serverTools) {
+        void refreshRules();
+      }
+      return next;
+    });
+  }, [surface, rulesData, connected, capabilities.serverTools, refreshRules]);
+
+  const handleRefreshRules = useCallback(() => {
+    void refreshRules({ manual: true });
+  }, [refreshRules]);
+
+  const handleDraftRuleFromInsights = useCallback(
+    (pattern: HangPatternProfileEntry) => {
+      if (surface === "inline") {
+        return;
+      }
+      const draftRule = deriveDraftRuleFromHangPattern(pattern);
+      const sampleCommand = pattern.sampleCommandRedacted ?? "";
+      draftSeedSeqRef.current += 1;
+      setRulesDraftSeed({
+        id: draftSeedSeqRef.current,
+        draftRule,
+        sampleCommand,
+      });
+      setActiveView("rules");
+    },
+    [surface],
+  );
+
+  const handleRefreshAnalytics = useCallback(() => {
+    void getAnalytics({
+      timeWindow: analyticsTimeWindow,
+      scope: effectiveAnalyticsScope,
+      topLimit: analyticsTopLimit,
+      manual: true,
+    });
+  }, [getAnalytics, analyticsTimeWindow, effectiveAnalyticsScope, analyticsTopLimit]);
+
+  const handleAnalyticsTimeWindowChange = useCallback(
+    (nextWindow: AnalyticsTimeWindow) => {
+      setAnalyticsTimeWindow(nextWindow);
+      if (connected && capabilities.serverTools) {
+        void getAnalytics({
+          timeWindow: nextWindow,
+          scope: effectiveAnalyticsScope,
+          topLimit: analyticsTopLimit,
+        });
+      }
+    },
+    [connected, capabilities.serverTools, getAnalytics, effectiveAnalyticsScope, analyticsTopLimit],
+  );
+
+  const handleAnalyticsScopeChange = useCallback(
+    (nextScope: AnalyticsScope) => {
+      const resolvedScope: AnalyticsScope = surface === "global" ? "all" : nextScope;
+      setAnalyticsScope(resolvedScope);
+      if (connected && capabilities.serverTools) {
+        void getAnalytics({
+          timeWindow: analyticsTimeWindow,
+          scope: resolvedScope,
+          topLimit: analyticsTopLimit,
+        });
+      }
+    },
+    [
+      surface,
+      connected,
+      capabilities.serverTools,
+      getAnalytics,
+      analyticsTimeWindow,
+      analyticsTopLimit,
+    ],
+  );
 
   const handleBackToTasks = useCallback(() => {
     setActiveView("tasks");
@@ -593,19 +784,331 @@ export function App(props: AppProps = {}) {
       ? diagnosticsRefreshing
       : effectiveView === "settings"
         ? prefsRefreshing
-        : telemetryRefreshing;
+        : effectiveView === "insights"
+          ? analyticsRefreshing
+          : effectiveView === "rules"
+            ? rulesRefreshing
+            : telemetryRefreshing;
   const headerOnRefresh =
     effectiveView === "diagnostics"
       ? handleRefreshDiagnostics
       : effectiveView === "settings"
         ? handleReloadPrefs
-        : handleRefreshTelemetry;
+        : effectiveView === "insights"
+          ? handleRefreshAnalytics
+          : effectiveView === "rules"
+            ? handleRefreshRules
+            : handleRefreshTelemetry;
+
+  return (
+    <I18nProvider
+      localePref={prefs?.locale ?? DEFAULT_UI_PREFS.locale}
+      hostLocale={hostContext.locale}
+    >
+      <AppShell
+        surface={surface}
+        inlineMaxHeight={inlineMaxHeight}
+        tightInline={tightInline}
+        hostContext={hostContext}
+        effectiveView={effectiveView}
+        headerLoading={headerLoading}
+        headerOnRefresh={headerOnRefresh}
+        handleToggleInsights={handleToggleInsights}
+        handleToggleRules={handleToggleRules}
+        handleToggleSettings={handleToggleSettings}
+        handleToggleDiagnostics={handleToggleDiagnostics}
+        capabilities={capabilities}
+        telemetry={telemetry}
+        analytics={analytics}
+        analyticsTimeWindow={analyticsTimeWindow}
+        effectiveAnalyticsScope={effectiveAnalyticsScope}
+        analyticsLoading={analyticsLoading}
+        analyticsRefreshing={analyticsRefreshing}
+        analyticsClearing={analyticsClearing}
+        analyticsErrorCode={analyticsErrorCode}
+        analyticsErrorOperation={analyticsErrorOperation}
+        handleAnalyticsTimeWindowChange={handleAnalyticsTimeWindowChange}
+        handleAnalyticsScopeChange={handleAnalyticsScopeChange}
+        handleRefreshAnalytics={handleRefreshAnalytics}
+        clearAnalytics={clearAnalytics}
+        handleDraftRuleFromInsights={handleDraftRuleFromInsights}
+        rulesData={rulesData}
+        rulesLoading={rulesLoading}
+        rulesRefreshing={rulesRefreshing}
+        rulesMutating={rulesMutating}
+        rulesErrorCode={rulesErrorCode}
+        rulesErrorOperation={rulesErrorOperation}
+        dryRunResult={dryRunResult}
+        dryRunRunning={dryRunRunning}
+        rulesDraftSeed={rulesDraftSeed}
+        handleRefreshRules={handleRefreshRules}
+        saveRulePack={saveRulePack}
+        saveLocalRule={saveLocalRule}
+        toggleRule={toggleRule}
+        deleteRule={deleteRule}
+        testRules={testRules}
+        retryingConversation={retryingConversation}
+        handleRetryConversation={handleRetryConversation}
+        diagnostics={diagnostics}
+        schedulerMetrics={schedulerMetrics}
+        loading={loading}
+        themeRevision={themeRevision}
+        diagnosticsRefreshing={diagnosticsRefreshing}
+        stressRunning={stressRunning}
+        errorCode={errorCode}
+        handleRefreshDiagnostics={handleRefreshDiagnostics}
+        handleRunStressTest={handleRunStressTest}
+        resetStressMetrics={resetStressMetrics}
+        buildExportReport={buildExportReport}
+        prefs={prefs}
+        prefsLoading={prefsLoading}
+        prefsSaving={prefsSaving}
+        prefsLoadError={prefsLoadError}
+        prefsSaveError={prefsSaveError}
+        handleBackToTasks={handleBackToTasks}
+        handleReloadPrefs={handleReloadPrefs}
+        handleUpdatePrefs={handleUpdatePrefs}
+        handleResetPrefs={handleResetPrefs}
+        activeEscalationSessionId={activeEscalationSessionId}
+        handleResetEscalation={handleResetEscalation}
+        telemetryLoading={telemetryLoading}
+        telemetryRefreshing={telemetryRefreshing}
+        telemetryErrorCode={telemetryErrorCode}
+        selectedTaskId={selectedTaskId}
+        handleSelectTask={handleSelectTask}
+        handleRefreshTelemetry={handleRefreshTelemetry}
+        activeHealthFilter={activeHealthFilter}
+        setActiveHealthFilter={setActiveHealthFilter}
+        collapseTerminalDefault={collapseTerminalDefault}
+        killProcessTree={killProcessTree}
+        openRawLogInAuxPane={openRawLogInAuxPane}
+        sendWakeupMessage={sendWakeupMessage}
+        updateModelContext={updateModelContext}
+        clearModelContext={clearModelContext}
+        handleDiagnosticsUpdateModelContext={handleDiagnosticsUpdateModelContext}
+        handleDiagnosticsClearModelContext={handleDiagnosticsClearModelContext}
+        attachedContext={attachedContext}
+        setAttachedContext={setAttachedContext}
+        recordEscalation={recordEscalation}
+        resetEscalation={resetEscalation}
+        readLogTail={readLogTail}
+        pinnedConversationId={pinnedConversationId}
+        setPinnedConversationId={setPinnedConversationId}
+        drawerState={drawerState}
+        defaultWrapLines={defaultWrapLines}
+        effectivePendingNewBytes={effectivePendingNewBytes}
+        handleAutoFollowChange={handleAutoFollowChange}
+        handleLoadEarlier={handleLoadEarlier}
+        loadInitialTailForTask={loadInitialTailForTask}
+      />
+    </I18nProvider>
+  );
+}
+
+interface AppShellProps {
+  surface: SurfaceType;
+  inlineMaxHeight: number;
+  tightInline: boolean;
+  hostContext: ReturnType<typeof useMcpApp>["hostContext"];
+  effectiveView: ActiveViewMode;
+  headerLoading: boolean;
+  headerOnRefresh: () => void;
+  handleToggleInsights: () => void;
+  handleToggleRules: () => void;
+  handleToggleSettings: () => void;
+  handleToggleDiagnostics: () => void;
+  capabilities: ReturnType<typeof useMcpApp>["capabilities"];
+  telemetry: ReturnType<typeof useMcpApp>["telemetry"];
+  analytics: AnalyticsQueryResult | null;
+  analyticsTimeWindow: AnalyticsTimeWindow;
+  effectiveAnalyticsScope: AnalyticsScope;
+  analyticsLoading: boolean;
+  analyticsRefreshing: boolean;
+  analyticsClearing: boolean;
+  analyticsErrorCode: string | null;
+  analyticsErrorOperation: AnalyticsErrorOperation | null;
+  handleAnalyticsTimeWindowChange: (next: AnalyticsTimeWindow) => void;
+  handleAnalyticsScopeChange: (next: AnalyticsScope) => void;
+  handleRefreshAnalytics: () => void;
+  clearAnalytics: () => Promise<AnalyticsClearResult | null>;
+  handleDraftRuleFromInsights: (pattern: HangPatternProfileEntry) => void;
+  rulesData: ReturnType<typeof useMcpApp>["rulesData"];
+  rulesLoading: boolean;
+  rulesRefreshing: boolean;
+  rulesMutating: boolean;
+  rulesErrorCode: string | null;
+  rulesErrorOperation: RulesErrorOperation | null;
+  dryRunResult: ReturnType<typeof useMcpApp>["dryRunResult"];
+  dryRunRunning: boolean;
+  rulesDraftSeed: RulesDraftSeed | null;
+  handleRefreshRules: () => void;
+  saveRulePack: ReturnType<typeof useMcpApp>["saveRulePack"];
+  saveLocalRule: ReturnType<typeof useMcpApp>["saveLocalRule"];
+  toggleRule: ReturnType<typeof useMcpApp>["toggleRule"];
+  deleteRule: ReturnType<typeof useMcpApp>["deleteRule"];
+  testRules: ReturnType<typeof useMcpApp>["testRules"];
+  retryingConversation: boolean;
+  handleRetryConversation: () => void;
+  diagnostics: ReturnType<typeof useMcpApp>["diagnostics"];
+  schedulerMetrics: ReturnType<typeof useMcpApp>["schedulerMetrics"];
+  loading: boolean;
+  themeRevision: number;
+  diagnosticsRefreshing: boolean;
+  stressRunning: boolean;
+  errorCode: string | null;
+  handleRefreshDiagnostics: () => void;
+  handleRunStressTest: () => void;
+  resetStressMetrics: () => void;
+  buildExportReport: (themeSwatches?: ThemeSwatchReading[]) => BaselineExportReport;
+  prefs: ReturnType<typeof useMcpApp>["prefs"];
+  prefsLoading: boolean;
+  prefsSaving: boolean;
+  prefsLoadError: string | null;
+  prefsSaveError: string | null;
+  handleBackToTasks: () => void;
+  handleReloadPrefs: () => void;
+  handleUpdatePrefs: (patch: UiPrefsPatch) => Promise<boolean>;
+  handleResetPrefs: () => Promise<boolean>;
+  activeEscalationSessionId: string | undefined;
+  handleResetEscalation: (conversationId?: string) => Promise<boolean>;
+  telemetryLoading: boolean;
+  telemetryRefreshing: boolean;
+  telemetryErrorCode: string | null;
+  selectedTaskId: string | null;
+  handleSelectTask: (task: TelemetryTask | null) => void;
+  handleRefreshTelemetry: () => void;
+  activeHealthFilter: HealthFilterKey;
+  setActiveHealthFilter: (next: HealthFilterKey) => void;
+  collapseTerminalDefault: boolean;
+  killProcessTree: ReturnType<typeof useMcpApp>["killProcessTree"];
+  openRawLogInAuxPane: ReturnType<typeof useMcpApp>["openRawLogInAuxPane"];
+  sendWakeupMessage: ReturnType<typeof useMcpApp>["sendWakeupMessage"];
+  updateModelContext: ReturnType<typeof useMcpApp>["updateModelContext"];
+  clearModelContext: ReturnType<typeof useMcpApp>["clearModelContext"];
+  handleDiagnosticsUpdateModelContext: (text: string) => Promise<UpdateModelContextResult>;
+  handleDiagnosticsClearModelContext: () => Promise<UpdateModelContextResult>;
+  attachedContext: AttachedContextPillState | null;
+  setAttachedContext: (next: AttachedContextPillState | null) => void;
+  recordEscalation: ReturnType<typeof useMcpApp>["recordEscalation"];
+  resetEscalation: ReturnType<typeof useMcpApp>["resetEscalation"];
+  readLogTail: ReturnType<typeof useMcpApp>["readLogTail"];
+  pinnedConversationId: string;
+  setPinnedConversationId: (conversationId: string) => void;
+  drawerState: LogDrawerState | null;
+  defaultWrapLines: boolean;
+  effectivePendingNewBytes: number;
+  handleAutoFollowChange: (next: boolean) => void;
+  handleLoadEarlier: () => Promise<void>;
+  loadInitialTailForTask: (task: TelemetryTask) => Promise<void>;
+}
+
+function AppShell({
+  surface,
+  inlineMaxHeight,
+  tightInline,
+  hostContext,
+  effectiveView,
+  headerLoading,
+  headerOnRefresh,
+  handleToggleInsights,
+  handleToggleRules,
+  handleToggleSettings,
+  handleToggleDiagnostics,
+  capabilities,
+  telemetry,
+  analytics,
+  analyticsTimeWindow,
+  effectiveAnalyticsScope,
+  analyticsLoading,
+  analyticsRefreshing,
+  analyticsClearing,
+  analyticsErrorCode,
+  analyticsErrorOperation,
+  handleAnalyticsTimeWindowChange,
+  handleAnalyticsScopeChange,
+  handleRefreshAnalytics,
+  clearAnalytics,
+  handleDraftRuleFromInsights,
+  rulesData,
+  rulesLoading,
+  rulesRefreshing,
+  rulesMutating,
+  rulesErrorCode,
+  rulesErrorOperation,
+  dryRunResult,
+  dryRunRunning,
+  rulesDraftSeed,
+  handleRefreshRules,
+  saveRulePack,
+  saveLocalRule,
+  toggleRule,
+  deleteRule,
+  testRules,
+  retryingConversation,
+  handleRetryConversation,
+  diagnostics,
+  schedulerMetrics,
+  loading,
+  themeRevision,
+  diagnosticsRefreshing,
+  stressRunning,
+  errorCode,
+  handleRefreshDiagnostics,
+  handleRunStressTest,
+  resetStressMetrics,
+  buildExportReport,
+  prefs,
+  prefsLoading,
+  prefsSaving,
+  prefsLoadError,
+  prefsSaveError,
+  handleBackToTasks,
+  handleReloadPrefs,
+  handleUpdatePrefs,
+  handleResetPrefs,
+  activeEscalationSessionId,
+  handleResetEscalation,
+  telemetryLoading,
+  telemetryRefreshing,
+  telemetryErrorCode,
+  selectedTaskId,
+  handleSelectTask,
+  handleRefreshTelemetry,
+  activeHealthFilter,
+  setActiveHealthFilter,
+  collapseTerminalDefault,
+  killProcessTree,
+  openRawLogInAuxPane,
+  sendWakeupMessage,
+  updateModelContext,
+  clearModelContext,
+  handleDiagnosticsUpdateModelContext,
+  handleDiagnosticsClearModelContext,
+  attachedContext,
+  setAttachedContext,
+  recordEscalation,
+  resetEscalation,
+  readLogTail,
+  pinnedConversationId,
+  setPinnedConversationId,
+  drawerState,
+  defaultWrapLines,
+  effectivePendingNewBytes,
+  handleAutoFollowChange,
+  handleLoadEarlier,
+  loadInitialTailForTask,
+}: AppShellProps) {
+  const { t } = useI18n();
   const headerRefreshLabel =
     effectiveView === "diagnostics"
-      ? "Refresh Host Snapshot"
+      ? t("header.refreshDiagnostics")
       : effectiveView === "settings"
-        ? "Reload Preferences"
-        : "Refresh Telemetry";
+        ? t("header.reloadPrefs")
+        : effectiveView === "insights"
+          ? t("header.refreshAnalytics")
+          : effectiveView === "rules"
+            ? t("header.refreshRules")
+            : t("header.refreshTelemetry");
 
   return (
     <div
@@ -619,6 +1122,8 @@ export function App(props: AppProps = {}) {
         activeView={effectiveView}
         loading={headerLoading}
         onRefresh={headerOnRefresh}
+        onToggleInsights={handleToggleInsights}
+        onToggleRules={handleToggleRules}
         onToggleSettings={handleToggleSettings}
         onToggleDiagnostics={handleToggleDiagnostics}
         capabilities={capabilities}
@@ -654,12 +1159,51 @@ export function App(props: AppProps = {}) {
               onRunStressTest={handleRunStressTest}
               onResetMetrics={resetStressMetrics}
               buildExportReport={buildExportReport}
+              onUpdateModelContext={handleDiagnosticsUpdateModelContext}
+              onClearModelContext={handleDiagnosticsClearModelContext}
             />
           </>
+        ) : effectiveView === "insights" ? (
+          <InsightsView
+            surface={surface}
+            analytics={analytics}
+            timeWindow={analyticsTimeWindow}
+            scope={effectiveAnalyticsScope}
+            loading={analyticsLoading}
+            refreshing={analyticsRefreshing}
+            clearing={analyticsClearing}
+            errorCode={analyticsErrorCode}
+            errorOperation={analyticsErrorOperation}
+            onTimeWindowChange={handleAnalyticsTimeWindowChange}
+            onScopeChange={handleAnalyticsScopeChange}
+            onRefresh={handleRefreshAnalytics}
+            onClearAnalytics={clearAnalytics}
+            onDraftRule={surface !== "inline" ? handleDraftRuleFromInsights : undefined}
+          />
+        ) : effectiveView === "rules" ? (
+          <RulesView
+            surface={surface}
+            rulesData={rulesData}
+            loading={rulesLoading}
+            refreshing={rulesRefreshing}
+            mutating={rulesMutating}
+            errorCode={rulesErrorCode}
+            errorOperation={rulesErrorOperation}
+            dryRunResult={dryRunResult}
+            dryRunRunning={dryRunRunning}
+            draftSeed={rulesDraftSeed}
+            onRefresh={handleRefreshRules}
+            onSaveRulePack={saveRulePack}
+            onSaveLocalRule={saveLocalRule}
+            onToggleRule={toggleRule}
+            onDeleteRule={deleteRule}
+            onTestRules={testRules}
+          />
         ) : effectiveView === "settings" ? (
           <SettingsView
             surface={surface}
             prefs={prefs}
+            hostLocale={hostContext.locale}
             loading={prefsLoading}
             saving={prefsSaving}
             loadError={prefsLoadError}
@@ -697,6 +1241,13 @@ export function App(props: AppProps = {}) {
             onPinSessionChange={setPinnedConversationId}
             drawerContentTaskId={drawerState?.taskId ?? null}
             drawerContentText={drawerState?.content ?? ""}
+            defaultContextGranularity={
+              prefs?.contextAttachGranularity ?? DEFAULT_UI_PREFS.contextAttachGranularity
+            }
+            attachedContext={attachedContext}
+            onAttachedContextChange={setAttachedContext}
+            onUpdateModelContext={updateModelContext}
+            onClearModelContext={clearModelContext}
             renderDrawer={(task, drawerOptions) => {
               const current = drawerState;
               if (!current || current.taskId !== getTaskCompositeId(task)) {

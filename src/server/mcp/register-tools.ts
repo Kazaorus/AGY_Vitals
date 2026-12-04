@@ -2,15 +2,30 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
+  ANALYTICS_SCOPES,
+  ANALYTICS_TIME_WINDOWS,
   APP_RESOURCE_URI,
+  CONTEXT_ATTACH_GRANULARITIES,
   type EntrypointToolResult,
   HEALTH_FILTER_KEYS,
   type HostContextProbeKeys,
   LOG_TAIL_DEFAULT_CHUNK_BYTES,
   LOG_TAIL_MAX_CHUNK_BYTES,
   type LogTailResponse,
+  MAX_ANALYTICS_PAYLOAD_BYTES,
+  MAX_EXEMPTION_PATTERN_CHARS,
   MAX_LOG_TAIL_RESPONSE_BYTES,
   MAX_MODEL_DIAGNOSTICS_BYTES,
+  MAX_RULE_EXEMPTIONS,
+  MAX_RULE_MESSAGE_CHARS,
+  MAX_RULE_PACK_AUTHOR_CHARS,
+  MAX_RULE_PACK_DESCRIPTION_CHARS,
+  MAX_RULE_PACK_NAME_CHARS,
+  MAX_RULE_PACK_VERSION_CHARS,
+  MAX_RULE_PATTERN_CHARS,
+  MAX_RULE_TITLE_CHARS,
+  MAX_RULES_PAYLOAD_BYTES,
+  MAX_RULES_PER_PACK,
   MCP_TOOL_NAMES,
   normalizeHealthFilterKey,
   type PingLaneResult,
@@ -26,6 +41,7 @@ import {
 import { UiPrefsValidationFailure } from "../bridge/state-bridge";
 import type { ServerRuntimeConfig } from "../cli";
 import { buildHostDiagnosticsReport } from "../diagnostics/host-diagnostics";
+import { MAX_RULE_PACK_JSON_BYTES } from "../rules/index";
 import { TelemetryService } from "../telemetry/telemetry-service";
 
 const MAX_ENTRYPOINT_PAYLOAD_BYTES = 64 * 1024;
@@ -83,6 +99,8 @@ const updatePrefsInputSchema = z.object({
   autoEscalateSessionCooldownMs: z.number().int().optional(),
   autoEscalateMaxPerSession: z.number().int().optional(),
   governanceStrictPreToolUse: z.boolean().optional(),
+  locale: z.string().trim().min(2).max(32).optional(),
+  contextAttachGranularity: z.enum(CONTEXT_ATTACH_GRANULARITIES).optional(),
 });
 
 const getDiagnosticsInputSchema = z.object({
@@ -110,6 +128,97 @@ const recordEscalationInputSchema = z.object({
 
 const resetEscalationInputSchema = z.object({
   conversationId: z.string().min(1).optional(),
+});
+
+const getAnalyticsInputSchema = z.object({
+  timeWindow: z.enum(ANALYTICS_TIME_WINDOWS).default("7d"),
+  scope: z.enum(ANALYTICS_SCOPES).default("current"),
+  conversationId: z.string().min(1).max(128).optional(),
+  conversationIds: z.array(z.string().min(1).max(128)).max(64).optional(),
+  topLimit: z.number().int().min(1).max(20).optional(),
+});
+
+const clearAnalyticsInputSchema = z.object({});
+
+const listRulesInputSchema = z.object({});
+
+const hygieneRuleExemptionInputSchema = z.union([
+  z.string().min(1).max(MAX_EXEMPTION_PATTERN_CHARS),
+  z.object({
+    matcher: z.enum(["substring", "regex"]),
+    pattern: z.string().min(1).max(MAX_EXEMPTION_PATTERN_CHARS),
+    flags: z.string().max(4).optional(),
+  }),
+]);
+
+const customHygieneRuleInputSchema = z.object({
+  id: z.string().min(1).max(64),
+  title: z.string().max(MAX_RULE_TITLE_CHARS).optional(),
+  enabled: z.boolean(),
+  matcher: z.enum(["commandPrefix", "substring", "regex"]),
+  pattern: z.string().min(1).max(MAX_RULE_PATTERN_CHARS),
+  flags: z.string().max(4).optional(),
+  severity: z.enum(["deny", "warn", "hint"]),
+  message: z.string().min(1).max(MAX_RULE_MESSAGE_CHARS),
+  exemptions: z.array(hygieneRuleExemptionInputSchema).max(MAX_RULE_EXEMPTIONS).optional(),
+});
+
+const rulePackInputSchema = z.object({
+  schemaVersion: z.literal(1),
+  id: z.string().min(1).max(48),
+  name: z.string().min(1).max(MAX_RULE_PACK_NAME_CHARS),
+  version: z.string().min(1).max(MAX_RULE_PACK_VERSION_CHARS),
+  description: z.string().max(MAX_RULE_PACK_DESCRIPTION_CHARS).optional(),
+  author: z.string().max(MAX_RULE_PACK_AUTHOR_CHARS).optional(),
+  enabled: z.boolean(),
+  updatedAt: z.string().max(64).optional(),
+  rules: z.array(customHygieneRuleInputSchema).max(MAX_RULES_PER_PACK),
+});
+
+const saveRulePackInputSchema = z.object({
+  packJson: z.string().min(1).max(MAX_RULE_PACK_JSON_BYTES).optional(),
+  pack: rulePackInputSchema.optional(),
+  confirmOverwrite: z.boolean().optional(),
+});
+
+const saveLocalRuleInputSchema = z.object({
+  rule: customHygieneRuleInputSchema,
+  allowOverwriteRuleId: z.boolean().optional(),
+});
+
+const toggleRuleInputSchema = z.object({
+  packId: z
+    .string()
+    .min(1)
+    .max(48)
+    .regex(/^[a-z0-9][a-z0-9_-]{0,47}$/),
+  ruleId: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)
+    .optional(),
+  enabled: z.boolean(),
+});
+
+const deleteRuleInputSchema = z.object({
+  packId: z
+    .string()
+    .min(1)
+    .max(48)
+    .regex(/^[a-z0-9][a-z0-9_-]{0,47}$/),
+  ruleId: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)
+    .optional(),
+});
+
+const testRulesInputSchema = z.object({
+  command: z.string().min(1).max(4_096),
+  strictMode: z.boolean().optional(),
+  draftRule: customHygieneRuleInputSchema.optional(),
 });
 
 function toStructuredRecord(value: object): Record<string, unknown> {
@@ -331,6 +440,106 @@ function assertPayloadUnderBudget(
   }
 }
 
+function fitRulesPayloadUnderBudget(
+  response: {
+    content: Array<{ type: "text"; text: string }>;
+    structuredContent: Record<string, unknown>;
+  },
+  toolName: string,
+  budgetBytes = MAX_RULES_PAYLOAD_BYTES,
+): void {
+  if (Buffer.byteLength(JSON.stringify(response), "utf8") < budgetBytes) {
+    return;
+  }
+
+  const sc = response.structuredContent;
+
+  // Stage 1: Binary-trim conflicts array while preserving totalConflictCount + conflictsTruncated.
+  if (Array.isArray(sc.conflicts) && sc.conflicts.length > 0) {
+    const originalConflicts = sc.conflicts;
+    if (typeof sc.totalConflictCount !== "number") {
+      sc.totalConflictCount = originalConflicts.length;
+    }
+    sc.conflictsTruncated = true;
+
+    let lo = 0;
+    let hi = originalConflicts.length;
+    let bestCount = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      sc.conflicts = originalConflicts.slice(0, mid);
+      if (Buffer.byteLength(JSON.stringify(response), "utf8") < budgetBytes) {
+        bestCount = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    sc.conflicts = originalConflicts.slice(0, bestCount);
+    if (Buffer.byteLength(JSON.stringify(response), "utf8") < budgetBytes) {
+      return;
+    }
+  }
+
+  // Stage 2: Strip optional metadata from packs/rules on the response copy so LIST_RULES/DELETE_RULE recover cleanly.
+  if (Array.isArray(sc.packs)) {
+    sc.packs = sc.packs.map((pack) => {
+      if (!isPlainObjectRecord(pack)) {
+        return pack;
+      }
+      const { description: _d, author: _a, rules, ...restPack } = pack;
+      const trimmedRules = Array.isArray(rules)
+        ? rules.map((rule) => {
+            if (!isPlainObjectRecord(rule)) {
+              return rule;
+            }
+            const { title: _t, ...restRule } = rule;
+            return restRule;
+          })
+        : rules;
+      return { ...restPack, rules: trimmedRules };
+    });
+    if (Buffer.byteLength(JSON.stringify(response), "utf8") < budgetBytes) {
+      return;
+    }
+  }
+
+  // Stage 3: Last-resort trim of shadowed/hint/exempted arrays on TEST_RULES or message/exemption previews.
+  for (const key of ["shadowedMatches", "exemptedMatches", "hintMatches"] as const) {
+    if (Array.isArray(sc[key]) && sc[key].length > 0) {
+      sc[key] = [];
+      if (Buffer.byteLength(JSON.stringify(response), "utf8") < budgetBytes) {
+        return;
+      }
+    }
+  }
+
+  if (Array.isArray(sc.packs)) {
+    sc.packs = sc.packs.map((pack) => {
+      if (!isPlainObjectRecord(pack) || !Array.isArray(pack.rules)) {
+        return pack;
+      }
+      return {
+        ...pack,
+        rules: pack.rules.map((rule) => {
+          if (!isPlainObjectRecord(rule)) {
+            return rule;
+          }
+          const { exemptions: _ex, ...restRule } = rule;
+          return {
+            ...restRule,
+            ...(typeof restRule.message === "string"
+              ? { message: restRule.message.slice(0, 120) }
+              : {}),
+          };
+        }),
+      };
+    });
+  }
+
+  assertPayloadUnderBudget(response, toolName, budgetBytes);
+}
+
 function formatTelemetryText(snapshot: TelemetrySnapshot): string {
   const parts = [
     `${PLUGIN_DISPLAY_NAME} Telemetry`,
@@ -448,6 +657,8 @@ function formatUiPrefsText(prefs: UiPrefs): string {
     `collapseTerminal=${String(prefs.collapseTerminalDefault ?? true)}`,
     `strictPreTool=${String(prefs.governanceStrictPreToolUse ?? true)}`,
     `autoEscalate=${String(prefs.autoEscalateEnabled)}`,
+    `locale=${prefs.locale ?? "auto"}`,
+    `contextGranularity=${prefs.contextAttachGranularity ?? "compact"}`,
   ].join(" | ");
 }
 
@@ -464,8 +675,8 @@ function formatRescueKillText(result: RescueKillTreeResult): string {
 
 /**
  * Registers all 4 model-visible tools (`aux_pane`, `global`, `inline`, and read-only `vitals_get_diagnostics`)
- * and 10 app-only diagnostics, scheduling, telemetry, log tail, retry, preferences, rescue, and escalation tools
- * (14 tools total) on the MCP server.
+ * and 18 app-only diagnostics, scheduling, telemetry, log tail, retry, preferences, rescue, escalation,
+ * reliability analytics, and declarative hygiene rule-pack tools (22 tools total) on the MCP server.
  */
 export function registerVitalsTools(
   server: McpServer,
@@ -968,6 +1179,270 @@ export function registerVitalsTools(
         structuredContent: toStructuredRecord(result),
       };
       assertPayloadUnderBudget(response, MCP_TOOL_NAMES.RESET_ESCALATION);
+      return response;
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOL_NAMES.GET_ANALYTICS,
+    {
+      title: "Get Reliability Analytics",
+      description:
+        "App-only read-only tool returning cross-session task reliability KPIs, root-cause distributions, and normalized hang/governance pattern profiles.",
+      inputSchema: getAnalyticsInputSchema,
+      _meta: {
+        ui: {
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args, extra) => {
+      const metaConversationId = extractMetaConversationId(extra);
+      const result = await resolvedTelemetryService.getAnalytics(
+        {
+          timeWindow: args?.timeWindow ?? "7d",
+          scope: args?.scope ?? "current",
+          conversationId: args?.conversationId,
+          conversationIds: args?.conversationIds,
+          topLimit: args?.topLimit,
+        },
+        metaConversationId,
+      );
+      const response = {
+        content: [
+          {
+            type: "text" as const,
+            text: `${PLUGIN_DISPLAY_NAME} Analytics | window=${result.timeWindow} | scope=${result.scope} | tasks=${result.kpi.totalTasks} | blocks=${result.kpi.governanceBlocksTotal}`,
+          },
+        ],
+        structuredContent: toStructuredRecord(result),
+      };
+      assertPayloadUnderBudget(response, MCP_TOOL_NAMES.GET_ANALYTICS, MAX_ANALYTICS_PAYLOAD_BYTES);
+      return response;
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOL_NAMES.CLEAR_ANALYTICS,
+    {
+      title: "Clear Reliability Analytics",
+      description:
+        "App-only tool clearing task-history.jsonl and advancing the clearedAt watermark in analytics-meta.json while strictly preserving rescue-audit.jsonl.",
+      inputSchema: clearAnalyticsInputSchema,
+      _meta: {
+        ui: {
+          visibility: ["app"],
+        },
+      },
+    },
+    async () => {
+      const result = await resolvedTelemetryService.clearAnalytics();
+      const response = {
+        content: [
+          {
+            type: "text" as const,
+            text: `${PLUGIN_DISPLAY_NAME} Analytics Cleared | tasks=${result.clearedTaskRecords} | blocks=${result.clearedGovernanceRecords} | auditPreserved=${String(result.auditLogPreserved)}`,
+          },
+        ],
+        structuredContent: toStructuredRecord(result),
+      };
+      assertPayloadUnderBudget(
+        response,
+        MCP_TOOL_NAMES.CLEAR_ANALYTICS,
+        MAX_ANALYTICS_PAYLOAD_BYTES,
+      );
+      return response;
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOL_NAMES.LIST_RULES,
+    {
+      title: "List Hygiene Rules",
+      description:
+        "App-only read-only tool returning built-in read-only rules, custom rule packs, conflicts, strict governance state, and capacity limits.",
+      inputSchema: listRulesInputSchema,
+      _meta: {
+        ui: {
+          visibility: ["app"],
+        },
+      },
+    },
+    async () => {
+      const payload = await resolvedTelemetryService.listRules();
+      const response = {
+        content: [
+          {
+            type: "text" as const,
+            text: `${PLUGIN_DISPLAY_NAME} Rules | packs=${payload.packs.length} | active=${payload.activeRuleCount} | conflicts=${payload.totalConflictCount ?? payload.conflicts.length}`,
+          },
+        ],
+        structuredContent: toStructuredRecord(payload),
+      };
+      fitRulesPayloadUnderBudget(response, MCP_TOOL_NAMES.LIST_RULES, MAX_RULES_PAYLOAD_BYTES);
+      return response;
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOL_NAMES.SAVE_RULE_PACK,
+    {
+      title: "Save Hygiene Rule Pack",
+      description:
+        "App-only tool validating and atomically persisting a declarative custom rule pack with ReDoS checks, overwrite confirmation, and active-rules.json compilation.",
+      inputSchema: saveRulePackInputSchema,
+      _meta: {
+        ui: {
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args) => {
+      const result = await resolvedTelemetryService.saveRulePack({
+        packJson: args?.packJson,
+        pack: args?.pack,
+        confirmOverwrite: args?.confirmOverwrite,
+      });
+      const summaryText = result.ok
+        ? `${PLUGIN_DISPLAY_NAME} Rule Pack Saved | pack=${result.pack.id} | active=${result.activeRuleCount}`
+        : result.requiresOverwriteConfirm
+          ? `${PLUGIN_DISPLAY_NAME} Rule Pack Overwrite Confirm Required | pack=${result.overwritePreview.packId}`
+          : `${PLUGIN_DISPLAY_NAME} Rule Pack Rejected | issues=${result.issues.length}`;
+      const response = {
+        content: [{ type: "text" as const, text: summaryText }],
+        structuredContent: toStructuredRecord(result),
+      };
+      fitRulesPayloadUnderBudget(response, MCP_TOOL_NAMES.SAVE_RULE_PACK, MAX_RULES_PAYLOAD_BYTES);
+      return response;
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOL_NAMES.SAVE_LOCAL_RULE,
+    {
+      title: "Save Local Custom Hygiene Rule",
+      description:
+        "App-only tool inserting or updating a single rule inside the personal local-custom rule pack and recompiling active-rules.json.",
+      inputSchema: saveLocalRuleInputSchema,
+      _meta: {
+        ui: {
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args) => {
+      const result = await resolvedTelemetryService.saveLocalRule({
+        rule: args.rule,
+        allowOverwriteRuleId: args.allowOverwriteRuleId,
+      });
+      const summaryText = result.ok
+        ? `${PLUGIN_DISPLAY_NAME} Local Rule Saved | rule=${result.rule.id} | active=${result.activeRuleCount}`
+        : `${PLUGIN_DISPLAY_NAME} Local Rule Rejected | issues=${result.issues.length}`;
+      const response = {
+        content: [{ type: "text" as const, text: summaryText }],
+        structuredContent: toStructuredRecord(result),
+      };
+      fitRulesPayloadUnderBudget(response, MCP_TOOL_NAMES.SAVE_LOCAL_RULE, MAX_RULES_PAYLOAD_BYTES);
+      return response;
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOL_NAMES.TOGGLE_RULE,
+    {
+      title: "Toggle Hygiene Rule or Pack",
+      description:
+        "App-only tool enabling or disabling an entire custom rule pack or a single rule within a pack and recompiling active-rules.json.",
+      inputSchema: toggleRuleInputSchema,
+      _meta: {
+        ui: {
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args) => {
+      const result = await resolvedTelemetryService.toggleRule({
+        packId: args.packId,
+        ruleId: args.ruleId,
+        enabled: args.enabled,
+      });
+      const summaryText = result.ok
+        ? `${PLUGIN_DISPLAY_NAME} Rule Toggled | pack=${result.pack.id} | active=${result.activeRuleCount}`
+        : `${PLUGIN_DISPLAY_NAME} Rule Toggle Failed | code=${result.errorCode}`;
+      const response = {
+        content: [{ type: "text" as const, text: summaryText }],
+        structuredContent: toStructuredRecord(result),
+      };
+      fitRulesPayloadUnderBudget(response, MCP_TOOL_NAMES.TOGGLE_RULE, MAX_RULES_PAYLOAD_BYTES);
+      return response;
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOL_NAMES.DELETE_RULE,
+    {
+      title: "Delete Hygiene Rule or Pack",
+      description:
+        "App-only tool deleting a custom rule pack or single rule within a pack and recompiling active-rules.json.",
+      inputSchema: deleteRuleInputSchema,
+      _meta: {
+        ui: {
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args) => {
+      const result = await resolvedTelemetryService.deleteRule({
+        packId: args.packId,
+        ruleId: args.ruleId,
+      });
+      const summaryText = result.ok
+        ? `${PLUGIN_DISPLAY_NAME} Rule Deleted | pack=${result.deletedPackId} | deletedPack=${String(result.deletedPack)} | active=${result.activeRuleCount}`
+        : `${PLUGIN_DISPLAY_NAME} Rule Delete Failed | code=${result.errorCode}`;
+      const response = {
+        content: [{ type: "text" as const, text: summaryText }],
+        structuredContent: toStructuredRecord(result),
+      };
+      fitRulesPayloadUnderBudget(response, MCP_TOOL_NAMES.DELETE_RULE, MAX_RULES_PAYLOAD_BYTES);
+      return response;
+    },
+  );
+
+  registerAppTool(
+    server,
+    MCP_TOOL_NAMES.TEST_RULES,
+    {
+      title: "Dry-Run Hygiene Rules Tester",
+      description:
+        "App-only zero-side-effect simulator evaluating a command against built-in rules, persisted custom packs (including hints), and an optional unsaved draft rule.",
+      inputSchema: testRulesInputSchema,
+      _meta: {
+        ui: {
+          visibility: ["app"],
+        },
+      },
+    },
+    async (args) => {
+      const result = await resolvedTelemetryService.testRules({
+        command: args.command,
+        strictMode: args.strictMode,
+        draftRule: args.draftRule,
+      });
+      const summaryText = result.ok
+        ? `${PLUGIN_DISPLAY_NAME} Dry-Run | decision=${result.decision} | rule=${result.matchedRuleId ?? "none"} | hints=${result.hintMatches.length}`
+        : `${PLUGIN_DISPLAY_NAME} Dry-Run Rejected | issues=${result.issues.length}`;
+      const response = {
+        content: [{ type: "text" as const, text: summaryText }],
+        structuredContent: toStructuredRecord(result),
+      };
+      fitRulesPayloadUnderBudget(response, MCP_TOOL_NAMES.TEST_RULES, MAX_RULES_PAYLOAD_BYTES);
       return response;
     },
   );

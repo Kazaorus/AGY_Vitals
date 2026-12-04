@@ -22,11 +22,16 @@ import {
   type TaskHealthDiagnostics,
   type TelemetryTask,
 } from "../../shared";
+import type { I18nTranslator } from "../../shared/i18n";
 import { copyTextWithFallback } from "../bridge/clipboard";
+import { useI18n } from "../i18n/I18nProvider";
 import { AnsiLogLine } from "./AnsiLogLine";
 import { formatBytes, getEffectiveTaskStatusPresentation } from "./TaskCapsuleRow";
 
+export type ClipboardFallbackKind = "log" | "json" | "markdown" | "wakeup" | "context";
+
 export interface DrawerClipboardFallback {
+  kind?: ClipboardFallbackKind;
   label: string;
   text: string;
 }
@@ -68,14 +73,23 @@ function formatByteRangeHint(
   endOffset: number,
   totalBytes: number,
   hasEarlier: boolean,
+  t: I18nTranslator,
 ): string {
   if (totalBytes === 0 && endOffset === 0) {
-    return "0 B";
+    return t("drawer.byteRange.empty");
   }
   if (!hasEarlier) {
-    return `Showing ${formatBytes(startOffset)} – ${formatBytes(endOffset)} (Start of log)`;
+    return t("drawer.byteRange.fromStart", {
+      start: formatBytes(startOffset),
+      end: formatBytes(endOffset),
+    });
   }
-  return `Showing ${formatBytes(startOffset)} – ${formatBytes(endOffset)} of ${formatBytes(totalBytes)} · ${formatBytes(startOffset)} earlier`;
+  return t("drawer.byteRange.bounded", {
+    start: formatBytes(startOffset),
+    end: formatBytes(endOffset),
+    total: formatBytes(totalBytes),
+    earlier: formatBytes(startOffset),
+  });
 }
 
 function getDrawerContainerClass(
@@ -93,24 +107,34 @@ function getDrawerContainerClass(
   return expandedFullHeight ? `${base} max-h-[75vh]` : `${base} max-h-[360px]`;
 }
 
-function formatDrawerHealthSummary(health: TaskHealthDiagnostics): string {
-  const parts: string[] = [`Health: ${health.healthState}`];
+function formatDrawerHealthSummary(health: TaskHealthDiagnostics, t: I18nTranslator): string {
+  const parts: string[] = [t("drawer.healthPrefix", { healthState: health.healthState })];
   if (health.rootCause) {
     parts.push(health.rootCause);
   }
   const tree = health.processTree;
   if (tree?.rootPid !== undefined) {
     if (tree.orphanPids.length > 0) {
-      const orphanSuffix =
-        tree.orphanPids.length > 1 ? `orphan ×${tree.orphanPids.length}` : "orphan";
-      parts.push(`PID ${tree.rootPid} (${orphanSuffix})`);
+      parts.push(
+        tree.orphanPids.length > 1
+          ? t("drawer.healthOrphanMultiple", {
+              pid: tree.rootPid,
+              count: tree.orphanPids.length,
+            })
+          : t("drawer.healthOrphanSingle", { pid: tree.rootPid }),
+      );
     } else if (tree.descendantPids.length > 0) {
-      parts.push(`PID ${tree.rootPid} (+${tree.descendantPids.length})`);
+      parts.push(
+        t("drawer.healthDescendants", {
+          pid: tree.rootPid,
+          count: tree.descendantPids.length,
+        }),
+      );
     } else {
       parts.push(`PID ${tree.rootPid}`);
     }
   } else if (tree && tree.orphanPids.length > 0) {
-    parts.push(`Orphans: ${tree.orphanPids.join(", ")}`);
+    parts.push(t("drawer.healthOrphansList", { pids: tree.orphanPids.join(", ") }));
   }
 
   if (health.listeningPorts.length > 0) {
@@ -118,11 +142,11 @@ function formatDrawerHealthSummary(health: TaskHealthDiagnostics): string {
       .slice(0, 4)
       .map((port) => `:${port.localPort}`)
       .join(", ");
-    parts.push(`Ports: ${ports}`);
+    parts.push(t("drawer.healthPorts", { ports }));
   }
 
   if (health.probeMode === "noop_fallback") {
-    parts.push("Fallback (FS/LS)");
+    parts.push(t("drawer.healthFallback"));
   }
 
   return parts.join(" · ");
@@ -160,6 +184,7 @@ export function LiveLogDrawer({
   clipboardFallback: externalClipboardFallback = null,
   onDismissClipboardFallback,
 }: LiveLogDrawerProps) {
+  const { t } = useI18n();
   const [effectiveWrapLines, setEffectiveWrapLines] = useState(wrapLines);
   const [expandedFullHeight, setExpandedFullHeight] = useState(false);
   const [copiedFeedback, setCopiedFeedback] = useState(false);
@@ -223,9 +248,9 @@ export function LiveLogDrawer({
       el.scrollTop = el.scrollHeight;
     }
   }, [autoFollow, lineCount]);
-  const statusPresentation = getEffectiveTaskStatusPresentation(task);
-  const byteRangeHint = formatByteRangeHint(startOffset, endOffset, totalBytes, hasEarlier);
-  const healthSummaryText = task.health ? formatDrawerHealthSummary(task.health) : null;
+  const statusPresentation = getEffectiveTaskStatusPresentation(task, t);
+  const byteRangeHint = formatByteRangeHint(startOffset, endOffset, totalBytes, hasEarlier, t);
+  const healthSummaryText = task.health ? formatDrawerHealthSummary(task.health, t) : null;
 
   const handleViewportScroll = () => {
     const el = viewportRef.current;
@@ -270,17 +295,18 @@ export function LiveLogDrawer({
     } else {
       setCopiedFeedback(false);
       setLocalFallback({
-        label: "Redacted log fallback preview",
+        kind: "log",
+        label: t("drawer.clipboardFallback.logLabel"),
         text: result.fallbackText ?? redacted,
       });
     }
   };
 
   const loadEarlierLabel = loadingEarlier
-    ? "Loading Earlier 32 KB…"
+    ? t("drawer.loadingEarlier")
     : hasEarlier
-      ? "Load Earlier 32 KB"
-      : "Start of Log Reached";
+      ? t("drawer.loadEarlier")
+      : t("drawer.startOfLog");
 
   const containerClass = getDrawerContainerClass(layoutMode, expandedFullHeight);
   const isMissingUncreatedLog = !task.logExists && errorCode === "FILE_NOT_FOUND";
@@ -289,6 +315,24 @@ export function LiveLogDrawer({
     !hasFatalReadError &&
     !loadingInitial &&
     (isMissingUncreatedLog || (!task.logExists && totalBytes === 0 && content.length === 0));
+
+  const autoFollowLabel = t("drawer.toggleAutoFollow");
+  const lineWrapLabel = t("drawer.toggleLineWrap");
+  const copyRedactedLabel = t("drawer.copyRedactedLog");
+  const copiedRedactedLabel = t("drawer.copiedRedactedLog");
+  const copyJsonReportLabel = t("drawer.copyJsonReport");
+  const copiedJsonLabel = t("drawer.copiedJson");
+  const openRawLogLabel = t("drawer.openRawLog");
+  const heightToggleLabel = expandedFullHeight
+    ? t("drawer.restoreDrawerHeight")
+    : t("drawer.expandFullHeight");
+  const closeDrawerLabel = t("drawer.closeDrawer");
+  const drawerAriaLabel = t("drawer.ariaLabel");
+  const isLogFallback =
+    activeFallback !== null &&
+    (activeFallback.kind === "log" ||
+      (activeFallback.kind === undefined &&
+        activeFallback.label === "Redacted log fallback preview"));
 
   const drawerBody = (
     <>
@@ -332,8 +376,8 @@ export function LiveLogDrawer({
           <button
             type="button"
             onClick={() => onAutoFollowChange(!autoFollow)}
-            aria-label="Toggle Auto-Follow"
-            title="Toggle Auto-Follow"
+            aria-label={autoFollowLabel}
+            title={autoFollowLabel}
             aria-pressed={autoFollow}
             className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-semibold transition-colors ${
               autoFollow
@@ -349,14 +393,14 @@ export function LiveLogDrawer({
               }
               aria-hidden="true"
             />
-            <span>{autoFollow ? "Following" : "Paused"}</span>
+            <span>{autoFollow ? t("drawer.following") : t("drawer.paused")}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setEffectiveWrapLines((prev) => !prev)}
-            aria-label="Toggle Line Wrap"
-            title="Toggle Line Wrap"
+            aria-label={lineWrapLabel}
+            title={lineWrapLabel}
             aria-pressed={effectiveWrapLines}
             className={`flex h-8 w-8 items-center justify-center rounded border transition-colors ${
               effectiveWrapLines
@@ -372,8 +416,8 @@ export function LiveLogDrawer({
             onClick={() => {
               void handleCopyRedacted();
             }}
-            aria-label="Copy Redacted Log"
-            title={copiedFeedback ? "Copied Redacted Log" : "Copy Redacted Log"}
+            aria-label={copyRedactedLabel}
+            title={copiedFeedback ? copiedRedactedLabel : copyRedactedLabel}
             className="inline-flex h-8 items-center gap-1 rounded border border-line-1 bg-surface-1 px-2 text-xs font-semibold text-fg-1 transition-colors hover:bg-surface-3"
           >
             {copiedFeedback ? (
@@ -381,7 +425,7 @@ export function LiveLogDrawer({
             ) : (
               <Copy size={16} aria-hidden="true" />
             )}
-            <span>{copiedFeedback ? "Copied Redacted Log" : "Copy Redacted Log"}</span>
+            <span>{copiedFeedback ? copiedRedactedLabel : copyRedactedLabel}</span>
           </button>
 
           {onCopyJsonReport ? (
@@ -391,8 +435,8 @@ export function LiveLogDrawer({
                 setLocalFallback(null);
                 void onCopyJsonReport();
               }}
-              aria-label="Copy JSON Report"
-              title={copiedJsonFeedback ? "Copied JSON" : "Copy JSON Report"}
+              aria-label={copyJsonReportLabel}
+              title={copiedJsonFeedback ? copiedJsonLabel : copyJsonReportLabel}
               className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-semibold transition-colors ${
                 copiedJsonFeedback
                   ? "border-status-ok-border bg-status-ok-bg text-status-ok"
@@ -404,7 +448,7 @@ export function LiveLogDrawer({
               ) : (
                 <FileJson size={16} aria-hidden="true" />
               )}
-              <span>{copiedJsonFeedback ? "Copied JSON" : "Copy JSON"}</span>
+              <span>{copiedJsonFeedback ? copiedJsonLabel : t("drawer.copyJson")}</span>
             </button>
           ) : null}
 
@@ -412,8 +456,8 @@ export function LiveLogDrawer({
             <button
               type="button"
               onClick={onOpenRawLog}
-              aria-label="Open Raw Log"
-              title="Open Raw Log"
+              aria-label={openRawLogLabel}
+              title={openRawLogLabel}
               className="flex h-8 w-8 items-center justify-center rounded border border-line-1 bg-surface-1 text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
             >
               <ExternalLink size={16} aria-hidden="true" />
@@ -424,8 +468,8 @@ export function LiveLogDrawer({
             <button
               type="button"
               onClick={() => setExpandedFullHeight((prev) => !prev)}
-              aria-label={expandedFullHeight ? "Restore Drawer Height" : "Expand Full Height"}
-              title={expandedFullHeight ? "Restore Drawer Height" : "Expand Full Height"}
+              aria-label={heightToggleLabel}
+              title={heightToggleLabel}
               className="flex h-8 w-8 items-center justify-center rounded border border-line-1 bg-surface-1 text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
             >
               {expandedFullHeight ? (
@@ -439,8 +483,8 @@ export function LiveLogDrawer({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close Log Drawer"
-            title="Close Log Drawer"
+            aria-label={closeDrawerLabel}
+            title={closeDrawerLabel}
             className="flex h-8 w-8 items-center justify-center rounded border border-line-1 bg-surface-1 text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
           >
             <X size={16} aria-hidden="true" />
@@ -467,7 +511,7 @@ export function LiveLogDrawer({
           role="status"
           className="border-b border-status-info-border bg-status-info-bg px-4 py-1 text-xs font-semibold text-status-info"
         >
-          Log file rotated or truncated — reloaded from byte 0.
+          {t("drawer.truncatedNotice")}
         </div>
       ) : null}
 
@@ -479,16 +523,16 @@ export function LiveLogDrawer({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="min-w-0 flex-1 text-sm font-normal text-status-err">
-              {activeFallback.label === "Redacted log fallback preview"
-                ? "Clipboard write blocked by iframe sandbox. Select the redacted log text in the fallback preview below and press Ctrl+C to copy manually."
-                : "Clipboard write blocked by iframe sandbox. Select the redacted text below and press Ctrl+C to copy manually."}
+              {isLogFallback
+                ? t("drawer.clipboardFallback.logMessage")
+                : t("drawer.clipboardFallback.genericMessage")}
             </p>
             <button
               type="button"
               onClick={handleDismissFallback}
               className="inline-flex h-8 shrink-0 items-center rounded border border-line-1 bg-surface-1 px-2 text-xs font-semibold text-fg-1 transition-colors hover:bg-surface-3"
             >
-              Dismiss Notice
+              {t("workspace.notice.dismiss")}
             </button>
           </div>
           <textarea
@@ -523,8 +567,7 @@ export function LiveLogDrawer({
                   aria-hidden="true"
                 />
                 <span className="min-w-0">
-                  Unable to read task log ({errorCode}). The log file may have been rotated or
-                  removed — click &quot;Refresh Telemetry&quot; to resync task list.
+                  {t("drawer.readError", { errorCode: errorCode ?? "READ_ERROR" })}
                 </span>
               </div>
               <button
@@ -533,12 +576,12 @@ export function LiveLogDrawer({
                 className="inline-flex shrink-0 items-center gap-2 rounded border border-status-err-border bg-surface-1 px-4 py-2 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3"
               >
                 <RefreshCw size={16} aria-hidden="true" />
-                <span>Refresh Telemetry</span>
+                <span>{t("workspace.refreshTelemetry")}</span>
               </button>
             </div>
           ) : loadingInitial ? (
             <section
-              aria-label="Loading task log"
+              aria-label={t("drawer.loadingLabel")}
               aria-busy="true"
               className="flex flex-col gap-2 p-4"
             >
@@ -549,19 +592,17 @@ export function LiveLogDrawer({
           ) : isNoLogYetEmpty ? (
             <div className="flex flex-col items-center justify-center gap-2 px-4 py-12 text-center">
               <FileText size={24} className="text-fg-3" aria-hidden="true" />
-              <h4 className="text-lg font-semibold text-fg-1">No Log Output Yet</h4>
+              <h4 className="text-lg font-semibold text-fg-1">{t("drawer.noLogYet.title")}</h4>
               <p className="max-w-[480px] text-sm font-normal text-fg-2">
-                No log output yet — this task has not written a log file to disk yet. Output will
-                stream here automatically once available.
+                {t("drawer.noLogYet.body")}
               </p>
             </div>
           ) : totalBytes === 0 && content.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 px-4 py-12 text-center">
               <FileText size={24} className="text-fg-3" aria-hidden="true" />
-              <h4 className="text-lg font-semibold text-fg-1">Log File Is Empty</h4>
+              <h4 className="text-lg font-semibold text-fg-1">{t("drawer.emptyLog.title")}</h4>
               <p className="max-w-[480px] text-sm font-normal text-fg-2">
-                This task log exists (0 B) and has not emitted output yet. Auto-Follow will stream
-                new bytes automatically as soon as output arrives.
+                {t("drawer.emptyLog.body")}
               </p>
             </div>
           ) : (
@@ -582,8 +623,8 @@ export function LiveLogDrawer({
             <ArrowDownToLine size={16} aria-hidden="true" />
             <span>
               {pendingNewBytes > 0
-                ? `Resume Auto-Follow (+${formatBytes(pendingNewBytes)})`
-                : "Resume Auto-Follow"}
+                ? t("drawer.resumeAutoFollowWithBytes", { bytes: formatBytes(pendingNewBytes) })
+                : t("drawer.resumeAutoFollow")}
             </span>
           </button>
         ) : null}
@@ -594,7 +635,7 @@ export function LiveLogDrawer({
   if (layoutMode === "inline") {
     return (
       <section
-        aria-label="Live Log Drawer"
+        aria-label={drawerAriaLabel}
         data-layout-mode={layoutMode}
         data-expanded={String(expandedFullHeight)}
         style={{ maxHeight: `${inlineMaxHeightPx}px` }}
@@ -607,7 +648,7 @@ export function LiveLogDrawer({
 
   return (
     <aside
-      aria-label="Live Log Drawer"
+      aria-label={drawerAriaLabel}
       data-layout-mode={layoutMode}
       data-expanded={String(expandedFullHeight)}
       className={containerClass}

@@ -1,4 +1,5 @@
 import type { AnsiLogLine as AnsiLogLineModel, AnsiSpan, AnsiSpanColor } from "../../shared";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface AnsiLogLineProps {
   line: AnsiLogLineModel;
@@ -47,6 +48,7 @@ function getSpanClassName(span: AnsiSpan): string {
  * and semantic error/warning row highlighting (D-05).
  */
 export function AnsiLogLine({ line, wrapLines }: AnsiLogLineProps) {
+  const { t } = useI18n();
   const rowToneClass =
     line.severity === "error"
       ? "border-l-4 border-status-err bg-status-err-bg"
@@ -56,9 +58,9 @@ export function AnsiLogLine({ line, wrapLines }: AnsiLogLineProps) {
 
   const rowAriaLabel =
     line.severity === "error"
-      ? "Error log line"
+      ? t("ansi.errorLineLabel")
       : line.severity === "warn"
-        ? "Warning log line"
+        ? t("ansi.warnLineLabel")
         : undefined;
 
   const textContainerClass = wrapLines

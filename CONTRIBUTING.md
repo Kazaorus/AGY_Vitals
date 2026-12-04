@@ -20,7 +20,7 @@ npm run build
 Before opening a Pull Request, verify that your changes preserve all core safety invariants:
 
 1. **Official Native Paths Only**: Never patch Antigravity host binaries, inject into Electron DOM via CDP, or introduce an external background daemon.
-2. **Strict Tool Visibility Isolation**: Destructive or state-mutating tools (`vitals_rescue_kill_tree`, `vitals_record_escalation`, `vitals_reset_escalation`, `vitals_update_prefs`) must remain `visibility: ["app"]` only. Never expose process termination to the LLM.
+2. **Strict Tool Visibility Isolation**: Destructive, analytics, rule-pack, and state-mutating tools (`vitals_rescue_kill_tree`, `vitals_record_escalation`, `vitals_reset_escalation`, `vitals_update_prefs`, `vitals_get_analytics`, `vitals_clear_analytics`, `vitals_list_rules`, `vitals_save_rule_pack`, `vitals_save_local_rule`, `vitals_toggle_rule`, `vitals_delete_rule`, `vitals_test_rules`) must remain `visibility: ["app"]` only. Never expose process termination or rule-pack mutations to the LLM.
 3. **Hook Bundle & Latency Budget**: Keep `dist/hooks/entry.cjs` strictly `< 20,480 B` with zero external runtime dependencies and Fail-Open error handling. Never introduce forced continuation loops into the `Stop` hook.
 4. **Stdio & Shell Hygiene**: Never call `console.log()` or `process.stdout.write()` inside `src/server/` (use `console.error()`). Always execute external binaries via `child_process.execFile` argument arrays (never `exec`).
 5. **MCP App CSP & Theme Rules**: Never use `localStorage`, `sessionStorage`, external CDN links, or static Tailwind `dark:` overrides in `src/ui/`. Derive all UI styling from Antigravity host CSS variables in `src/ui/styles/theme.css`.

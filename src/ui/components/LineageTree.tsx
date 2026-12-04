@@ -7,6 +7,8 @@ import {
   partitionTerminalTasks,
   type TelemetryTask,
 } from "../../shared";
+import type { I18nTranslator } from "../../shared/i18n";
+import { useI18n } from "../i18n/I18nProvider";
 import { SubagentNodeRow } from "./SubagentNodeRow";
 
 export interface LineageTreeProps {
@@ -45,27 +47,30 @@ function getDepthIndentClass(depth: number): string {
   return "pl-0";
 }
 
-function formatRunStateLabel(runState: ConversationRunState): { text: string; toneClass: string } {
+function formatRunStateLabel(
+  runState: ConversationRunState,
+  t: I18nTranslator,
+): { text: string; toneClass: string } {
   if (runState === "RUN_STATE_RUNNING") {
     return {
-      text: "LS: Running",
+      text: t("lineage.runState.running"),
       toneClass: "border-status-ok-border bg-status-ok-bg text-status-ok",
     };
   }
   if (runState === "RUN_STATE_CANCELLING") {
     return {
-      text: "LS: Cancelling",
+      text: t("lineage.runState.cancelling"),
       toneClass: "border-status-warn-border bg-status-warn-bg text-status-warn",
     };
   }
   if (runState === "RUN_STATE_IDLE") {
     return {
-      text: "LS: Idle",
+      text: t("lineage.runState.idle"),
       toneClass: "border-line-1 bg-surface-3 text-fg-2",
     };
   }
   return {
-    text: "LS: Unknown",
+    text: t("lineage.runState.unknown"),
     toneClass: "border-line-1 bg-surface-3 text-fg-3",
   };
 }
@@ -99,6 +104,7 @@ export function LineageTree({
   renderTaskRow,
   showRootHeader = true,
 }: LineageTreeProps) {
+  const { t } = useI18n();
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const [terminalExpandedByNode, setTerminalExpandedByNode] = useState<Record<string, boolean>>({});
   const [pastSubagentsExpandedByNode, setPastSubagentsExpandedByNode] = useState<
@@ -190,8 +196,8 @@ export function LineageTree({
               className="inline-flex min-h-8 items-center rounded border border-line-1 bg-surface-2 px-4 py-1 text-xs font-semibold text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
             >
               {isTerminalExpanded
-                ? `Hide ${collapsedCount} Completed`
-                : `Completed (+${collapsedCount})`}
+                ? t("lineage.hideCompleted", { count: collapsedCount })
+                : t("lineage.showCompleted", { count: collapsedCount })}
             </button>
           </div>
         ) : null}
@@ -213,8 +219,8 @@ export function LineageTree({
                   className="inline-flex min-h-8 items-center rounded border border-line-1 bg-surface-2 px-4 py-1 text-xs font-semibold text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
                 >
                   {isPastExpanded
-                    ? "Hide past subagents"
-                    : `+${node.pastEmptySubagents.length} past subagents`}
+                    ? t("lineage.hidePastSubagents")
+                    : t("lineage.showPastSubagents", { count: node.pastEmptySubagents.length })}
                 </button>
               </div>
             ) : null}
@@ -293,7 +299,7 @@ export function LineageTree({
           : root.title,
       conversationId: root.conversationId,
     });
-    const runStateBadge = root.lsRunState ? formatRunStateLabel(root.lsRunState) : null;
+    const runStateBadge = root.lsRunState ? formatRunStateLabel(root.lsRunState, t) : null;
 
     return (
       <div
@@ -320,13 +326,15 @@ export function LineageTree({
               {root.subtreePendingApprovalCount > 0 ? (
                 <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-status-warn-border bg-status-warn-bg px-2 py-1 text-xs font-semibold leading-none text-status-warn">
                   <span className="vitals-dot-approval" aria-hidden="true" />
-                  <span>Approval Needed ({root.subtreePendingApprovalCount})</span>
+                  <span>
+                    {t("lineage.approvalNeeded", { count: root.subtreePendingApprovalCount })}
+                  </span>
                 </span>
               ) : null}
 
               {root.undeliveredCount > 0 ? (
                 <span className="whitespace-nowrap rounded border border-status-warn-border bg-status-warn-bg px-2 py-1 text-xs font-semibold leading-none text-status-warn">
-                  {root.undeliveredCount} undelivered
+                  {t("lineage.undelivered", { count: root.undeliveredCount })}
                 </span>
               ) : null}
             </div>

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="plugin/assets/logo.svg" alt="AGY Vitals Logo" width="72" height="72" />
   <h1>AGY Vitals</h1>
-  <p><strong>Native Background Task, Subagent Lineage &amp; Safe Rescue Diagnostics Plugin for Google Antigravity 2.0</strong></p>
+  <p><strong>Native Background Task Diagnostics, Bilingual UI, Context Pills, Reliability Analytics, Custom Rule Packs &amp; Safe Rescue for Google Antigravity 2.0</strong></p>
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
@@ -12,7 +12,7 @@
   </p>
 
   <p>
-    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="SECURITY.md">Security</a>
+    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/custom-rule-packs.md">Rule Packs Guide</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="SECURITY.md">Security</a>
   </p>
 </div>
 
@@ -29,17 +29,19 @@ When running asynchronous background commands or multi-agent workflows in **Goog
 
 **AGY Vitals** solves these problems end-to-end using **100% official Antigravity 2.0 extension paths** (SEP-1865 MCP Apps, Lifecycle Hooks, `rules/AGENTS.md`, `skills/`, and `ConversationService`) — **zero Electron host patching, zero CDP DOM injection, zero external daemon, and zero `node_modules/` in the deployed plugin bundle**.
 
+> **What's New in `v2.0.0`:** Full **English / 简体中文 bilingual UI** (`656` paired keys), **SEP-1865 diagnostic context pills** (`app.updateModelContext()`), **cross-session Reliability Insights** (`HistoryLedger` + hang-pattern fingerprinting), and **declarative offline Custom Hygiene Rule Packs** with static ReDoS protection and a zero-write Dry-Run Tester ([read the Rule Packs Guide](docs/custom-rule-packs.md)). See [CHANGELOG.md](CHANGELOG.md) for the complete list.
+
 ---
 
 ## Multi-Surface Showcase
 
-AGY Vitals ships a single self-contained `ui://agy-vitals/app.html` (`~688 KB`, strict `default-src 'none'` CSP) that adapts automatically to Antigravity's light/dark theme tokens across all three native surfaces:
+AGY Vitals ships a single self-contained `ui://agy-vitals/app.html` (`~933 KB`, strict `default-src 'none'` CSP) with a responsive high-DPI 5-view header that adapts automatically to Antigravity's light/dark theme tokens across all three native surfaces:
 
-| Surface                  | Entrypoint         | Primary Focus                                                                                                                                                                                      |
-| ------------------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Session (`aux_pane`)** | Side Pane `+` Menu | Current conversation & subagent lineage, inline ANSI log drawer, one-click raw log open, `app.sendMessage()` wakeup, 5-guard process tree rescue, and opt-in Auto-Escalate 5s countdown            |
-| **Global (`global`)**    | Left Sidebar       | Cross-session health dashboard across up to 20 active conversations, alerts pinned to top, 3D filter bar (state + session + keyword), split-pane ANSI log viewer, and capability-gated degradation |
-| **Snapshot (`inline`)**  | Conversation Card  | Compact `<= 800px` inline diagnostic snapshot rendered on demand via `vitals_show_snapshot` or automatically whenever the model calls read-only `vitals_get_diagnostics`                           |
+| Surface                  | Entrypoint         | Primary Focus                                                                                                                                                                                                                                            |
+| ------------------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Session (`aux_pane`)** | Side Pane `+` Menu | Host-bound conversation & subagent lineage (`Host Bound` / `Pinned`), inline ANSI log drawer, raw log open, **Context Pill** attachment, **Reliability Insights**, **Hygiene Rule Packs**, `app.sendMessage()` wakeup, 5-guard rescue, and Auto-Escalate |
+| **Global (`global`)**    | Left Sidebar       | Cross-session health board across up to 20 active conversations, pinned alerts, 3D filter bar (state + session + keyword), split-pane ANSI log viewer, **Reliability Insights**, **Hygiene Rule Packs**, and capability-gated copy degradation           |
+| **Snapshot (`inline`)**  | Conversation Card  | Compact `<= 800px` inline diagnostic snapshot via `vitals_show_snapshot` or model `vitals_get_diagnostics`, supporting **Context Pill** attachment and read-only **Reliability Insights** (`Rules` and `Clear History` hidden for compactness)           |
 
 <table>
   <tr>
@@ -82,25 +84,55 @@ AGY Vitals ships a single self-contained `ui://agy-vitals/app.html` (`~688 KB`, 
 
 ### 2. Source-Level Governance Hooks, Rules & Zero-Token Inline Alerts
 
-- **Sub-75ms Zero-Dependency CJS Hook (`dist/hooks/entry.cjs`, `< 20 KB`)**:
-  - `PreToolUse` (`run_command`): Safely prepends `$env:PYTHONUNBUFFERED='1'; ` to safe single-line Python commands and hard-denies high-risk Windows handle-leak patterns (`Start-Process` without `-Wait` and stream redirection, `cmd /c start`, etc.) with actionable PowerShell 5.1 rewrites and a `# agy-vitals:allow` escape hatch.
-  - `PostToolUse` (`run_command|invoke_subagent|manage_task`): Appends redacted execution metadata to `${PLUGIN_DATA}/events.jsonl` to boost PID attribution accuracy.
-  - `Stop`: Strict 4-guard circuit breaker (`continuationActive` -> `terminationReason` -> `fullyIdle` -> idempotent lock) with **zero forced continuation loops**.
+- **Sub-75ms Zero-Dependency CJS Hook (`dist/hooks/entry.cjs`, `19.2 KB < 20 KB`)**:
+  - `PreToolUse` (`run_command`): Runs a single-pass PowerShell 5.1 lexical scanner (ignoring quoted strings and here-strings) and evaluates **5 fixed tiers**: 4 locked built-in hard denies (`Start-Process`/`saps`/`start`, `cmd /c start`, `[Diagnostics.Process]::Start()`, `wscript.exe`) → custom `deny` rules → automatic `$env:PYTHONUNBUFFERED='1'; ` rewrite on safe single-line Python/Pytest commands → custom `warn` rules → allow. Short-circuits via `fs.existsSync()` when no custom `active-rules.json` is present.
+  - `PostToolUse` (`run_command|invoke_subagent|manage_task`): Appends redacted execution metadata (including `matchedRuleId` and `warn` decisions) to `${PLUGIN_DATA}/events.jsonl` to boost PID attribution and feed analytics.
+  - `Stop`: Strict 4-guard circuit breaker (`continuationActive` → `terminationReason` → `fullyIdle` → idempotent lock) with **zero forced continuation loops**.
   - `PreInvocation` / `PostInvocation`: Renders concise `metadata.user_markdown` alerts (`systemMessage: ""`) with 5-minute deduplication cooldown — **zero token pollution** in model context.
 - **Built-in `rules/AGENTS.md` (`< 3 KB`) & `skills/vitals-triage/SKILL.md`**: Teaches agents Windows background command hygiene and structured deadlock triage.
 
-### 3. Safe Five-Guard One-Click Rescue, Wakeup & Redacted Reports
+### 3. Configurable Custom Hygiene Rule Packs (`v2.0.0`)
+
+- **100% Offline Declarative JSON (`schemaVersion: 1`)**: Manage up to `20` rule packs and `200` total custom rules (`<= 50` per pack) stored under `${PLUGIN_DATA}/rule-packs/*.json` and compiled atomically to the compact `{ v: 1, d, w }` runtime index `${PLUGIN_DATA}/active-rules.json` (`hint` and disabled rules are excluded from runtime execution).
+- **Three Matchers + Exemptions**: Supports `commandPrefix`, `substring`, and `regex` (`i`/`m` flags only) with up to `8` `substring` or `regex` exemptions per rule.
+- **Zero-Dependency Static ReDoS Guard**: Rejects unsupported flags, backreferences, lookarounds, unsupported group extensions (including ES2025 inline modifiers like `(?i:...)`), nested/nullable quantifiers, ambiguous quantified alternations, and quantifier bounds `> 100` before persisting.
+- **Three-Tab `RulesView` (`aux_pane` & `global`, 6 `app`-only tools)**:
+  - **Rule List**: Collapsed read-only 5 built-in core guards card, static conflict warnings (`builtin_precedence`, `python_rewrite_order`, `duplicate_pattern`, `prefix_shadow`, capped at `100`), per-pack & per-rule toggles, redacted **Copy JSON** export, and inline delete confirmations.
+  - **Dry-Run Tester**: Server-side zero-write simulation of the full 5-tier chain (with optional `Strict PreToolUse` toggle and unsaved draft injection), surfacing `winningMatch`, `shadowedMatches`, `exemptedMatches`, and `hintMatches`.
+  - **Import & Draft**: Offline JSON paste, local `.json` file upload (`<= 128 KiB`), one-click **Load Offline Example** starter pack, version/count diff overwrite confirmation, and a single-rule draft form saved to `local-custom` (defaulting to `warn`).
+- **Dual Escape Hatches**: Append unquoted `# agy-vitals:allow` (or `<# agy-vitals:allow #>`) for single-command bypass, or switch **Strict PreToolUse Governance** off in Settings.
+
+> **Full Guide:** See [Custom Hygiene Rule Packs Guide (`docs/custom-rule-packs.md`)](docs/custom-rule-packs.md) ([简体中文教程](docs/custom-rule-packs.zh-CN.md)) for the complete JSON Schema, ReDoS constraints, conflict diagnostics, UI walkthroughs, and ready-to-paste recipes.
+
+### 4. Cross-Session Reliability Insights (`v2.0.0`)
+
+- **Rotating Local History Ledger**: Dual-chain (`ingestChain` / `writeChain`) atomic persistence in `${PLUGIN_DATA}/task-history.jsonl` and `${PLUGIN_DATA}/analytics-meta.json` (auto-rotates at `2,000` records / `2 MiB` → keeps newest `1,500`). Works fully in **`FS-Only Mode`** and never scans historical `steps/`.
+- **Semantic Command Fingerprinting & Redaction**: Groups recurring hangs and governance hits by normalized command fingerprint while strictly redacting `<USER>` paths and credentials.
+- **Three-Surface `InsightsView`**: Filter by `7d` / `30d` / `All` and `Current Session` / `All Sessions` to inspect **4 KPIs** (Success Rate, Deadlock/Zombie Rate, Avg Quiet Duration, and pure Governance Blocks `deny + rewrite` with separate `warn` & `rescue` counts), **Root Cause Distribution**, and **Top Hang & Governance Patterns** with incremental `events.jsonl` polling.
+- **Insights → Rule Draft Bridge**: Expand any top hang pattern in `aux_pane` or `global` and click **Draft Rule** to auto-derive a safe `severity: "warn"` rule draft directly in **Hygiene Rule Packs**.
+- **Export & Safe Clear**: One-click redacted Markdown / JSON export with sandbox fallback preview. **Clear History** (hidden on `inline`) resets `task-history.jsonl` and advances the `clearedAt` watermark to prevent resurrection while keeping `${PLUGIN_DATA}/rescue-audit.jsonl` **strictly read-only and preserved**.
+
+### 5. SEP-1865 Diagnostic Context Pill (`v2.0.0`)
+
+- **Composer Context Injection (`app.updateModelContext()`)**: Attach a single task or current-session active alerts directly as a structured diagnostic context pill for your next prompt — in `compact` (`<= 2 KB`) or `with_log_tail` (`<= 6 KB`) UTF-8-safe plain text (configurable default in **Settings**).
+- **Host-Bound Safety & Degradation**: Direct pill attachment requires verified host session binding (`focusSource === "host"`) on `aux_pane` or `inline`. On `global`, pinned sessions, or foreign-session tasks, AGY Vitals safely degrades to copying redacted context to the clipboard.
+- **Persistent Bar & Host Self-Test**: A top-level `AttachedContextPillBar` tracks the active pill across views with **Refresh** and **Clear** (`{ content: [] }`), while **Host Diagnostics** includes a permanent **Context Pill Self-Test** card (`Test Attach (2 KB)` / `Test Replace (6 KB)` / `Test Clear`).
+
+### 6. Bilingual UI & Extensible i18n (`v2.0.0`)
+
+- **English & Simplified Chinese (`zh-CN`)**: `656` statically verified paired translation keys with zero external i18n runtime dependencies, physically isolated from `dist/hooks/entry.cjs` to protect hook size and cold-start speed.
+- **Auto-Detection & Cross-Surface Sync**: Automatically maps `hostContext.locale` (`zh-*` → `zh-CN`, fallback `en`), lets you pick `Auto` / `English` / `简体中文` in **Settings**, and syncs across open iframes via `ui-prefs.json` (`TelemetrySnapshot.uiPrefs`). Extensible via `registerLocalePack()`.
+- **Stable English Wire Formats**: Wakeup prompts, diagnostic reports, context pills, and model tool payloads remain in deterministic English for consistent LLM parsing regardless of UI language.
+
+### 7. Safe Five-Guard One-Click Rescue, Wakeup & Auto-Escalate
 
 - **Human-in-the-Loop Process Tree Termination (`vitals_rescue_kill_tree`, `app`-only)**:
   - Only exposed on `SUSPECTED_DEADLOCK` / `ZOMBIE_STALE` tasks with `high`/`medium` attribution confidence and killable PIDs, gated by an inline `KillConfirmBar` showing PIDs, redacted command, affected process count, and ports.
   - Executes 5 server-side guardrails: (1) self/ancestor/critical Windows & host process blocklist (including `/T` descendant blast-radius inspection while safely allowing `conhost.exe`), (2) authoritative snapshot confidence check, (3) live single-shot CIM `CreationDate` TOCTOU verification per root & orphan PID, (4) `execFile("taskkill.exe", ["/PID", pid, "/T", "/F"])` branching strictly on numeric exit code (`0` = killed, `128` = idempotent already exited), and (5) rotating redacted audit logging to `${PLUGIN_DATA}/rescue-audit.jsonl`.
-- **Raw Log & Embedded ANSI Drawer**: Opens raw logs via `com.google.antigravity/toggle-aux-pane` (`pathToFileURL()`), seamlessly falling back to the embedded byte-offset 16-color ANSI `LiveLogDrawer` on `-32601` or host rejection.
-- **One-Click Wakeup & Redacted Reports**: Sends `< 600`-char redacted structured wakeup prompts via `app.sendMessage()` in `aux_pane` (degrading to `Copy Wakeup Prompt` in `global`) and copies redacted Markdown / JSON diagnostic reports (last 40 lines / 8 KB, ANSI-stripped).
-
-### 4. Model-Safe Read-Only Diagnostics & Opt-In Auto-Escalate
-
-- **`vitals_get_diagnostics` (`visibility: ["model", "app"]`)**: Returns `< 50 KB` progressively trimmed, fully redacted diagnostics and automatically renders a compact `inline` snapshot card — completely isolated from all 10 `app`-only tools.
-- **Configurable Auto-Escalate to Model (Opt-In, Default Off)**: Persists preferences in `${PLUGIN_DATA}/ui-prefs.json` and circuit-breaker state in `${PLUGIN_DATA}/escalate-state.json`. When enabled in `aux_pane`, waits through a grace window (`30s` deadlock/zombie, `20s` silent completion) and a **5-second cancelable countdown banner** (`Cancel Escalation` / `Send Escalation Now`) before waking the session via `app.sendMessage()`. Never triggers on `NEEDS_APPROVAL`. All 3 circuit-breaker knobs (**Task Cooldown**, **Session Cooldown**, **Max Escalations per Session**, with `0 = disabled / unlimited`) are configurable in Settings alongside one-click **Reset Circuit Breaker**.
+- **Native Host Session Binding & Cross-Session Guardrail**: Extracts Antigravity's `antigravity.google/conversation_id` request metadata to verify `Host Bound` sessions. Direct `app.sendMessage()` wakeup and `Auto-Escalate` are permitted only for the host-bound session tree (with a 15-second cooldown); pinned or `global` views degrade to `Copy Wakeup Prompt`.
+- **Raw Log & Embedded ANSI Drawer**: Opens raw logs via `com.google.antigravity/toggle-aux-pane` (`pathToFileURL()`), falling back seamlessly to the embedded byte-offset 16-color ANSI `LiveLogDrawer` (`< 64 KB`/chunk).
+- **Model-Safe Read-Only Diagnostics (`vitals_get_diagnostics`)**: Returns `< 50 KB` progressively trimmed, fully redacted diagnostics and auto-renders a compact `inline` snapshot card — isolated from all 18 `app`-only tools.
+- **Configurable Auto-Escalate to Model (Opt-In, Default Off)**: Persists circuit-breaker state in `${PLUGIN_DATA}/escalate-state.json`, waits through a grace window (`30s` deadlock/zombie, `20s` silent completion) and a **5-second cancelable countdown banner** (never triggers on `NEEDS_APPROVAL`), with configurable **Task Cooldown**, **Session Cooldown**, **Max Escalations per Session** (`0 = disabled / unlimited`), and one-click **Reset Circuit Breaker**.
 
 ---
 
@@ -113,22 +145,24 @@ flowchart TD
     AuxUI["Session Side Pane (aux_pane)"]
     GlobalUI["Global Sidebar Board (global)"]
     InlineUI["Inline Snapshot Card (inline)"]
-    Hooks["Lifecycle Hooks (entry.cjs < 20 KB)"]
+    Hooks["Lifecycle Hooks (entry.cjs 19.2 KB)"]
     LS["ConversationService (Connect HTTP+JSON)"]
   end
 
   subgraph Server["AGY Vitals MCP Server (dist/server/index.mjs — Stdio)"]
     ModelTools["4 Model-Visible Tools (incl. vitals_get_diagnostics < 50 KB)"]
-    AppTools["10 App-Only Tools (incl. vitals_rescue_kill_tree & escalation)"]
+    AppTools["18 App-Only Tools (telemetry, prefs, rescue, analytics, rules)"]
     TelSvc["TelemetryService + Chokidar Narrow Watcher + Byte-Offset Tailer"]
     Diag["Win32ProcessProbe (On-Demand CIM) + 6-State HealthStateMachine"]
     Killer["Win32ProcessKiller (5 Guards + TOCTOU + taskkill /T /F)"]
     EscMgr["EscalationManager (Grace + Fingerprint + Circuit Breaker)"]
+    Ledger["HistoryLedger (Dual-Chain Atomic JSONL + Fingerprinter)"]
+    RuleStore["RulePackStore (ReDoS Guard + Conflict Check + Compiler)"]
   end
 
   subgraph Storage["Local Disk & Windows OS"]
     Brain[".system_generated/ (tasks, transcript, subagents, undelivered)"]
-    Data["${PLUGIN_DATA} (events.jsonl, health-snap.json, ui-prefs.json, escalate-state.json, rescue-audit.jsonl)"]
+    Data["${PLUGIN_DATA} (events.jsonl, health-snap.json, ui-prefs.json, escalate-state.json, rescue-audit.jsonl, task-history.jsonl, analytics-meta.json, rule-packs/*.json, active-rules.json)"]
     WinOS["Windows PowerShell 5.1 CIM / NetTCP / taskkill.exe"]
   end
 
@@ -136,24 +170,28 @@ flowchart TD
   ModelTools -.->|"ui:// auto-render"| InlineUI
   AuxUI -->|"4-Lane ToolScheduler (<= 4)"| AppTools
   GlobalUI -->|"4-Lane ToolScheduler (<= 4)"| AppTools
-  AuxUI -->|"toggle-aux-pane / app.sendMessage()"| Host
+  InlineUI -->|"4-Lane ToolScheduler (<= 4)"| AppTools
+  AuxUI -->|"toggle-aux-pane / sendMessage / updateModelContext"| Host
+  InlineUI -->|"updateModelContext"| Host
 
-  Hooks -->|"Append events.jsonl / Read health-snap.json"| Data
+  Hooks -->|"Append events.jsonl / Read active-rules.json & health-snap.json"| Data
   TelSvc <-->|"FS-Only fallback when LS unavailable"| LS
   TelSvc -->|"Narrow watch (never scans steps/)"| Brain
   TelSvc --> Diag --> WinOS
   TelSvc <--> Data
+  TelSvc --> Ledger <--> Data
+  AppTools --> RuleStore <--> Data
   AppTools --> Killer --> WinOS
   Killer --> Data
   TelSvc --> EscMgr <--> Data
 ```
 
-### MCP Tool Visibility Isolation (14 Tools Total)
+### MCP Tool Visibility Isolation (22 Tools Total)
 
-| Visibility                       | Tools                                                                                                                                                                                                                                                    | Purpose                                                                                                                                  |
-| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| **`["model", "app"]` (4 tools)** | `vitals_open_session`, `vitals_open_global`, `vitals_show_snapshot`, `vitals_get_diagnostics`                                                                                                                                                            | Safe read-only UI entrypoints and `< 50 KB` redacted model diagnostics                                                                   |
-| **`["app"]` Only (10 tools)**    | `vitals_list_tasks`, `vitals_read_log_tail`, `vitals_retry_conversation`, `vitals_get_host_diagnostics`, `vitals_ping_lane`, `vitals_get_prefs`, `vitals_update_prefs`, `vitals_rescue_kill_tree`, `vitals_record_escalation`, `vitals_reset_escalation` | UI-exclusive telemetry, pagination, persistence, process tree termination, and escalation accounting — **completely hidden from models** |
+| Visibility                       | Tools                                                                                                                                                                                                                                                                                                                                                                                                                                               | Purpose                                                                                                                                                               |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`["model", "app"]` (4 tools)** | `vitals_open_session`, `vitals_open_global`, `vitals_show_snapshot`, `vitals_get_diagnostics`                                                                                                                                                                                                                                                                                                                                                       | Safe read-only UI entrypoints and `< 50 KB` redacted model diagnostics                                                                                                |
+| **`["app"]` Only (18 tools)**    | `vitals_list_tasks`, `vitals_read_log_tail`, `vitals_retry_conversation`, `vitals_get_host_diagnostics`, `vitals_ping_lane`, `vitals_get_prefs`, `vitals_update_prefs`, `vitals_rescue_kill_tree`, `vitals_record_escalation`, `vitals_reset_escalation`, `vitals_get_analytics`, `vitals_clear_analytics`, `vitals_list_rules`, `vitals_save_rule_pack`, `vitals_save_local_rule`, `vitals_toggle_rule`, `vitals_delete_rule`, `vitals_test_rules` | UI-exclusive telemetry, pagination, persistence, process tree termination, escalation accounting, analytics ledger, and rule pack management — **hidden from models** |
 
 ---
 
@@ -167,7 +205,7 @@ flowchart TD
 
 ### Option 1: Install from GitHub Release (Zero `node_modules`)
 
-1. Download the latest `agy-vitals-v*.zip` archive (e.g. `agy-vitals-v1.0.2.zip`) from [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases).
+1. Download the latest `agy-vitals-v*.zip` archive (e.g. `agy-vitals-v2.0.0.zip`) from [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases).
 2. Extract the archive directly into:
    - **Windows**: `%USERPROFILE%\.gemini\config\plugins\agy-vitals\`
    - **macOS / Linux**: `~/.gemini/config/plugins/agy-vitals/`
@@ -195,12 +233,23 @@ npm run deploy:uninstall
 
 ---
 
+## Documentation
+
+- [Custom Hygiene Rule Packs Guide (English)](docs/custom-rule-packs.md)
+- [自定义防呆规则包配置教程（简体中文）](docs/custom-rule-packs.zh-CN.md)
+- [Changelog](CHANGELOG.md)
+- [Security Policy](SECURITY.md)
+- [Contributing Guide](CONTRIBUTING.md)
+- [Screenshot Guidelines](docs/screenshots/README.md)
+
+---
+
 ## Development & Verification
 
 ```bash
 npm run typecheck   # TypeScript 7.0 strict type checking
 npm run lint        # Biome 2 lint & formatting verification
-npm test            # Vitest 5 full suite (44 test files / 365 tests across shared, server, hooks, scripts, UI)
+npm test            # Vitest 5 full suite (56 test files / 528 tests across shared, server, hooks, scripts, integration, UI)
 npm run build       # Builds server ESM, < 20 KB hook CJS, single-file UI HTML, and validates dist-plugin/ gates
 ```
 

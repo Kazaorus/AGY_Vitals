@@ -1,87 +1,162 @@
-import fs from "node:fs";
-import path from "node:path";
+const fs = process.getBuiltinModule("node:fs") as typeof import("node:fs");
+const path = process.getBuiltinModule("node:path") as typeof import("node:path");
 
-const RETRYABLE_RENAME_ERRORS = new Set(["EPERM", "EBUSY", "EACCES"]);
-const MAX_RENAME_RETRIES = 3;
-const RETRY_DELAY_MS = 10;
+export { fs, path };
+
 let retrySleepArray: Int32Array | null = null;
-
-function sleepSync(delayMs: number): void {
-  if (retrySleepArray === null) {
-    retrySleepArray = new Int32Array(new SharedArrayBuffer(4));
-  }
-  Atomics.wait(retrySleepArray, 0, 0, delayMs);
-}
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function isNonNegNum(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+export function trimNonEmpty(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+export function readObj(
+  objs: readonly (Record<string, unknown> | null)[],
+  keys: readonly string[],
+): Record<string, unknown> | null {
+  for (const obj of objs) {
+    if (!obj) {
+      continue;
+    }
+    for (const key of keys) {
+      const value = obj[key];
+      if (isPlainRecord(value)) {
+        return value;
+      }
+    }
+  }
+  return null;
+}
+
+export function readStr(
+  objs: readonly (Record<string, unknown> | null)[],
+  keys: readonly string[],
+): string | undefined {
+  for (const obj of objs) {
+    if (!obj) {
+      continue;
+    }
+    for (const key of keys) {
+      const trimmed = trimNonEmpty(obj[key]);
+      if (trimmed !== undefined) {
+        return trimmed;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function readNum(
+  objs: readonly (Record<string, unknown> | null)[],
+  keys: readonly string[],
+  integerOnly?: boolean,
+): number | undefined {
+  for (const obj of objs) {
+    if (!obj) {
+      continue;
+    }
+    for (const key of keys) {
+      const val = obj[key];
+      if (
+        typeof val === "number" &&
+        Number.isFinite(val) &&
+        (integerOnly ? Number.isInteger(val) : val >= 0)
+      ) {
+        return val;
+      }
+    }
+  }
+  return undefined;
 }
 
 export function readNestedRecord(
   obj: Record<string, unknown> | null,
   keys: readonly string[],
 ): Record<string, unknown> | null {
-  if (obj === null) {
-    return null;
-  }
-  for (const key of keys) {
-    const value = obj[key];
-    if (isPlainRecord(value)) {
-      return value;
-    }
-  }
-  return null;
+  return readObj([obj], keys);
 }
 
 export function readNonEmptyString(
   obj: Record<string, unknown> | null,
   keys: readonly string[],
 ): string | undefined {
-  if (obj === null) {
-    return undefined;
-  }
-  for (const key of keys) {
-    const value = obj[key];
-    if (typeof value === "string" && value.trim().length > 0) {
-      return value.trim();
-    }
-  }
-  return undefined;
+  return readStr([obj], keys);
 }
 
-function isRetryableRenameError(error: unknown): boolean {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return false;
-  }
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" && RETRYABLE_RENAME_ERRORS.has(code);
-}
-
-export function readVersionedStateDoc(
-  filePath: string,
-  validateEntries: (entries: Record<string, unknown>) => boolean,
-): { schemaVersion: 1; updatedAt: string; entries: Record<string, unknown> } | null {
+/**
+ * Safely reads and parses a JSON file synchronously with optional max-byte guard.
+ * Short-circuits on missing files via `fs.existsSync` and fails open to `null`.
+ */
+export function readJsonSync(filePath: string, maxBytes?: number): unknown {
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      !isPlainRecord(parsed) ||
-      parsed.schemaVersion !== 1 ||
-      typeof parsed.updatedAt !== "string" ||
-      parsed.updatedAt.length === 0 ||
-      !isPlainRecord(parsed.entries) ||
-      !validateEntries(parsed.entries)
-    ) {
+    if (!fs.existsSync(filePath)) {
       return null;
     }
-    return {
-      schemaVersion: 1,
-      updatedAt: parsed.updatedAt,
-      entries: parsed.entries,
-    };
+    if (maxBytes !== undefined && fs.statSync(filePath).size > maxBytes) {
+      return null;
+    }
+    return JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
   } catch {
     return null;
   }
+}
+
+export function readVersionedStateDoc(
+  pluginDataDir: string,
+  filename: string,
+  validateEntries: (entries: Record<string, unknown>) => boolean,
+): { schemaVersion: 1; updatedAt: string; entries: Record<string, unknown> } {
+  const dir = pluginDataDir.trim();
+  const parsed = dir ? readJsonSync(path.join(dir, filename)) : null;
+  if (
+    !isPlainRecord(parsed) ||
+    parsed.schemaVersion !== 1 ||
+    typeof parsed.updatedAt !== "string" ||
+    parsed.updatedAt.length === 0 ||
+    !isPlainRecord(parsed.entries) ||
+    !validateEntries(parsed.entries)
+  ) {
+    return {
+      schemaVersion: 1,
+      updatedAt: new Date(0).toISOString(),
+      entries: {},
+    };
+  }
+  return {
+    schemaVersion: 1,
+    updatedAt: parsed.updatedAt,
+    entries: parsed.entries,
+  };
+}
+
+/**
+ * Prunes entries to `maxEntries` and atomically writes a v1 state document to `${pluginDataDir}/${filename}`.
+ */
+export function writeVersionedStateDoc<T>(
+  pluginDataDir: string,
+  filename: string,
+  entries: Record<string, T>,
+  maxEntries: number,
+  getTs: (entry: T) => number,
+  isAlive: (entry: T) => boolean,
+  nowMs = Date.now(),
+): boolean {
+  const trimmedDir = pluginDataDir.trim();
+  if (trimmedDir.length === 0) {
+    return false;
+  }
+  return writeJsonAtomicSync(path.join(trimmedDir, filename), {
+    schemaVersion: 1,
+    updatedAt: new Date(nowMs).toISOString(),
+    entries: pruneBoundedEntries(entries, maxEntries, getTs, isAlive),
+  });
 }
 
 export function pruneBoundedEntries<T>(
@@ -108,22 +183,24 @@ export function writeJsonAtomicSync(filePath: string, payload: unknown): boolean
     return false;
   }
 
-  const dir = path.dirname(targetPath);
-  const base = path.basename(targetPath, path.extname(targetPath)) || "state";
-  const nonce = Math.random().toString(16).slice(2, 8);
-  const tempPath = path.join(dir, `${base}.${process.pid}.${Date.now()}.${nonce}.tmp`);
+  const tempPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
 
   try {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     fs.writeFileSync(tempPath, JSON.stringify(payload), "utf8");
 
-    for (let attempt = 0; attempt <= MAX_RENAME_RETRIES; attempt += 1) {
+    for (let attempt = 0; attempt <= 3; attempt += 1) {
       try {
         fs.renameSync(tempPath, targetPath);
         return true;
       } catch (error) {
-        if (attempt < MAX_RENAME_RETRIES && isRetryableRenameError(error)) {
-          sleepSync(RETRY_DELAY_MS);
+        const code =
+          typeof error === "object" && error !== null
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (attempt < 3 && typeof code === "string" && /^(EPERM|EBUSY|EACCES)$/.test(code)) {
+          retrySleepArray ??= new Int32Array(new SharedArrayBuffer(4));
+          Atomics.wait(retrySleepArray, 0, 0, 10);
           continue;
         }
         throw error;

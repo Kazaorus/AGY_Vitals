@@ -7,6 +7,8 @@ import {
   type RedactedEnvEntry,
   redactUserPaths,
 } from "../../shared";
+import type { I18nTranslator } from "../../shared/i18n";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface EnvInheritanceCardProps {
   diagnostics: HostDiagnosticsReport | null;
@@ -15,11 +17,13 @@ export interface EnvInheritanceCardProps {
   compact?: boolean;
 }
 
-function getDisplayPreview(entry: RedactedEnvEntry): string {
+function getDisplayPreview(entry: RedactedEnvEntry, t: I18nTranslator): string {
+  if (entry.status === "missing") {
+    return entry.key === "ANTIGRAVITY_CSRF_TOKEN" || entry.preview === "missing"
+      ? t("diagnostics.env.status.missing")
+      : redactUserPaths(entry.preview);
+  }
   if (entry.key === "ANTIGRAVITY_CSRF_TOKEN") {
-    if (entry.status === "missing") {
-      return "missing";
-    }
     return entry.preview.startsWith("sha256:") ? entry.preview : hashSecretPreview(entry.preview);
   }
   return redactUserPaths(entry.preview);
@@ -27,9 +31,10 @@ function getDisplayPreview(entry: RedactedEnvEntry): string {
 
 interface EnvStatusBadgeProps {
   entry: RedactedEnvEntry;
+  t: I18nTranslator;
 }
 
-function EnvStatusBadge({ entry }: EnvStatusBadgeProps) {
+function EnvStatusBadge({ entry, t }: EnvStatusBadgeProps) {
   const isPresent = entry.status === "present";
   return (
     <span
@@ -43,7 +48,9 @@ function EnvStatusBadge({ entry }: EnvStatusBadgeProps) {
         className={`h-2 w-2 rounded-full ${isPresent ? "bg-status-ok" : "bg-status-warn"}`}
         aria-hidden="true"
       />
-      <span>{entry.status}</span>
+      <span>
+        {isPresent ? t("diagnostics.env.status.present") : t("diagnostics.env.status.missing")}
+      </span>
     </span>
   );
 }
@@ -51,34 +58,39 @@ function EnvStatusBadge({ entry }: EnvStatusBadgeProps) {
 interface EnvCellProps {
   entry: RedactedEnvEntry | undefined;
   sideLabel: string;
+  t: I18nTranslator;
 }
 
-function EnvCell({ entry, sideLabel }: EnvCellProps) {
+function EnvCell({ entry, sideLabel, t }: EnvCellProps) {
   if (!entry) {
     return (
       <div className="min-w-0 rounded border border-line-1 bg-surface-1 p-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-fg-3">{sideLabel}</span>
-          <span className="text-xs font-semibold text-fg-3">unavailable</span>
+          <span className="text-xs font-semibold text-fg-3">
+            {t("diagnostics.env.unavailable")}
+          </span>
         </div>
       </div>
     );
   }
 
-  const displayPreview = getDisplayPreview(entry);
+  const displayPreview = getDisplayPreview(entry, t);
 
   return (
     <div className="min-w-0 rounded border border-line-1 bg-surface-1 p-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1">
-          <EnvStatusBadge entry={entry} />
+          <EnvStatusBadge entry={entry} t={t} />
           {entry.key === "ANTIGRAVITY_CSRF_TOKEN" && entry.redacted ? (
             <span className="inline-flex items-center rounded border border-status-info-border bg-status-info-bg px-2 py-1 text-xs font-semibold text-status-info">
-              redacted
+              {t("diagnostics.env.redacted")}
             </span>
           ) : null}
         </div>
-        <span className="font-mono text-xs font-semibold text-fg-3">{entry.length} chars</span>
+        <span className="font-mono text-xs font-semibold text-fg-3">
+          {t("diagnostics.env.chars", { length: entry.length })}
+        </span>
       </div>
       <div
         className="mt-1 min-w-0 truncate font-mono text-xs font-normal text-fg-2"
@@ -95,7 +107,11 @@ function renderEnvRow(
   serverEntry: RedactedEnvEntry | undefined,
   hookEntry: RedactedEnvEntry | undefined,
   hookSynced: boolean,
+  t: I18nTranslator,
 ) {
+  const mcpServerSideLabel = t("diagnostics.env.sideMcpServer");
+  const hookSideLabel = t("diagnostics.env.sideHook");
+
   return (
     <div key={key} className="min-w-0 rounded border border-line-1 bg-surface-2 p-2">
       <div className="mb-2 flex items-center justify-between gap-2">
@@ -107,13 +123,13 @@ function renderEnvRow(
         className={hookSynced ? "grid grid-cols-1 gap-2 sm:grid-cols-2" : "grid grid-cols-1 gap-2"}
       >
         <div className="min-w-0">
-          <div className="mb-1 text-xs font-semibold text-fg-3">MCP Server</div>
-          <EnvCell entry={serverEntry} sideLabel="MCP Server" />
+          <div className="mb-1 text-xs font-semibold text-fg-3">{mcpServerSideLabel}</div>
+          <EnvCell entry={serverEntry} sideLabel={mcpServerSideLabel} t={t} />
         </div>
         {hookSynced ? (
           <div className="min-w-0">
-            <div className="mb-1 text-xs font-semibold text-fg-3">Hook</div>
-            <EnvCell entry={hookEntry} sideLabel="Hook" />
+            <div className="mb-1 text-xs font-semibold text-fg-3">{hookSideLabel}</div>
+            <EnvCell entry={hookEntry} sideLabel={hookSideLabel} t={t} />
           </div>
         ) : null}
       </div>
@@ -130,24 +146,25 @@ export function EnvInheritanceCard({
   onRefresh,
   compact = false,
 }: EnvInheritanceCardProps) {
+  const { t } = useI18n();
   const hookSynced = diagnostics?.hookProbeStatus === "synced" && diagnostics.hookProbe !== null;
   const hookStatusLabel =
     diagnostics?.hookProbeStatus === "synced"
-      ? "Synced"
+      ? t("diagnostics.readiness.hookSynced")
       : diagnostics?.hookProbeStatus === "corrupt"
-        ? "Corrupt"
-        : "Pending";
+        ? t("diagnostics.readiness.hookCorrupt")
+        : t("diagnostics.readiness.hookPending");
 
   return (
     <section
-      aria-label="Dual-Side Env Matrix"
+      aria-label={t("diagnostics.env.title")}
       aria-busy={loading}
       className={`min-w-0 rounded-lg border border-line-1 bg-surface-2 ${compact ? "p-4" : "p-4"}`}
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <ShieldCheck className="h-4 w-4 shrink-0 text-status-ok" aria-hidden="true" />
-          <h2 className="text-lg font-semibold text-fg-1">Dual-Side Env Matrix</h2>
+          <h2 className="text-lg font-semibold text-fg-1">{t("diagnostics.env.title")}</h2>
         </div>
         <span
           className={`inline-flex items-center rounded border px-2 py-1 text-xs font-semibold ${
@@ -156,7 +173,7 @@ export function EnvInheritanceCard({
               : "border-status-warn-border bg-status-warn-bg text-status-warn"
           }`}
         >
-          Hook: {hookStatusLabel}
+          {t("diagnostics.env.hookBadge", { status: hookStatusLabel })}
         </span>
       </div>
 
@@ -178,6 +195,7 @@ export function EnvInheritanceCard({
                 diagnostics?.server.env[key],
                 diagnostics?.hookProbe?.env[key],
                 hookSynced,
+                t,
               ),
             )}
           </div>
@@ -190,15 +208,15 @@ export function EnvInheritanceCard({
                   aria-hidden="true"
                 />
                 <div className="min-w-0 flex-1">
-                  <h3 className="text-lg font-semibold text-fg-1">Awaiting First Hook Probe</h3>
+                  <h3 className="text-lg font-semibold text-fg-1">
+                    {t("diagnostics.env.awaitingTitle")}
+                  </h3>
                   <p className="mt-1 text-sm font-normal text-fg-2">
-                    No hook probe snapshot recorded in PLUGIN_DATA yet. Run any tool call in
-                    Antigravity to trigger dist/hooks/entry.cjs, then click "Refresh Host Snapshot"
-                    to verify Hook environment inheritance.
+                    {t("diagnostics.env.awaitingBody")}
                   </p>
                   {diagnostics?.hookProbeStatus === "corrupt" && diagnostics.hookProbeError ? (
                     <p className="mt-2 font-mono text-xs font-normal text-status-err">
-                      Probe parse note: {diagnostics.hookProbeError}
+                      {t("diagnostics.env.parseNote", { error: diagnostics.hookProbeError })}
                     </p>
                   ) : null}
                   {onRefresh ? (
@@ -209,7 +227,7 @@ export function EnvInheritanceCard({
                         className="inline-flex items-center gap-2 rounded border border-line-1 bg-surface-1 px-4 py-2 text-sm font-normal text-fg-1 hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                       >
                         <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                        <span>Refresh Host Snapshot</span>
+                        <span>{t("diagnostics.refreshSnapshot")}</span>
                       </button>
                     </div>
                   ) : null}

@@ -5,6 +5,8 @@ import {
   type SchedulerMetricsSnapshot,
   type SurfaceType,
 } from "../../shared";
+import type { I18nTranslator } from "../../shared/i18n";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface ReadinessCapsuleStripProps {
   surface: SurfaceType;
@@ -51,6 +53,7 @@ function buildCapsules(
   diagnostics: HostDiagnosticsReport | null,
   capabilities: HostCapabilitiesSnapshot,
   schedulerMetrics: SchedulerMetricsSnapshot,
+  t: I18nTranslator,
 ): CapsuleItem[] {
   const totalEnv = PROBED_ENV_KEYS.length;
   const presentEnvCount = diagnostics
@@ -59,17 +62,17 @@ function buildCapsules(
   const envTone: CapsuleTone =
     presentEnvCount === totalEnv ? "ok" : presentEnvCount > 0 ? "warn" : "err";
 
-  let hookValue = "Pending";
+  let hookValue = t("diagnostics.readiness.hookPending");
   let hookTone: CapsuleTone = "warn";
-  let hookStatusText = "Hook probe pending";
+  let hookStatusText = t("diagnostics.readiness.hookPendingStatus");
   if (diagnostics?.hookProbeStatus === "synced") {
-    hookValue = "Synced";
+    hookValue = t("diagnostics.readiness.hookSynced");
     hookTone = "ok";
-    hookStatusText = "Hook probe synced";
+    hookStatusText = t("diagnostics.readiness.hookSyncedStatus");
   } else if (diagnostics?.hookProbeStatus === "corrupt") {
-    hookValue = "Corrupt";
+    hookValue = t("diagnostics.readiness.hookCorrupt");
     hookTone = "err";
-    hookStatusText = "Hook probe corrupt";
+    hookStatusText = t("diagnostics.readiness.hookCorruptStatus");
   }
 
   const capList = [
@@ -82,46 +85,55 @@ function buildCapsules(
   const capTone: CapsuleTone =
     capSupportedCount === capList.length ? "ok" : capSupportedCount > 0 ? "warn" : "err";
 
-  let schedulerValue = "0/4 Idle";
+  let schedulerValue = t("diagnostics.readiness.schedulerIdle");
   let schedulerTone: CapsuleTone = "info";
-  let schedulerStatusText = "Scheduler idle within 4-lane cap";
+  let schedulerStatusText = t("diagnostics.readiness.schedulerIdleStatus");
   if (schedulerMetrics.totalDispatched > 0) {
     if (schedulerMetrics.peakInFlightCount <= schedulerMetrics.maxConcurrency) {
-      schedulerValue = `${schedulerMetrics.peakInFlightCount}/4 Verified`;
+      schedulerValue = t("diagnostics.readiness.schedulerVerified", {
+        peak: schedulerMetrics.peakInFlightCount,
+      });
       schedulerTone = "ok";
-      schedulerStatusText = "Scheduler peak concurrency verified within 4-lane cap";
+      schedulerStatusText = t("diagnostics.readiness.schedulerVerifiedStatus");
     } else {
-      schedulerValue = `${schedulerMetrics.peakInFlightCount}/4 Exceeded`;
+      schedulerValue = t("diagnostics.readiness.schedulerExceeded", {
+        peak: schedulerMetrics.peakInFlightCount,
+      });
       schedulerTone = "err";
-      schedulerStatusText = "Scheduler peak concurrency exceeded 4-lane cap";
+      schedulerStatusText = t("diagnostics.readiness.schedulerExceededStatus");
     }
   }
 
   return [
     {
       id: "mcp-env",
-      label: "MCP Env",
+      label: t("diagnostics.readiness.mcpEnv"),
       value: `${presentEnvCount}/${totalEnv}`,
-      statusText: `${presentEnvCount} of ${totalEnv} server environment variables present`,
+      statusText: t("diagnostics.readiness.mcpEnvStatus", {
+        present: presentEnvCount,
+        total: totalEnv,
+      }),
       tone: envTone,
     },
     {
       id: "hook-probe",
-      label: "Hook Probe",
+      label: t("diagnostics.readiness.hookProbe"),
       value: hookValue,
       statusText: hookStatusText,
       tone: hookTone,
     },
     {
       id: "capabilities",
-      label: "Capabilities",
+      label: t("diagnostics.readiness.capabilities"),
       value: `${capSupportedCount}/4`,
-      statusText: `${capSupportedCount} of 4 core host capabilities supported`,
+      statusText: t("diagnostics.readiness.capabilitiesStatus", {
+        supported: capSupportedCount,
+      }),
       tone: capTone,
     },
     {
       id: "scheduler-gate",
-      label: "Scheduler Gate",
+      label: t("diagnostics.readiness.schedulerGate"),
       value: schedulerValue,
       statusText: schedulerStatusText,
       tone: schedulerTone,
@@ -139,11 +151,13 @@ export function ReadinessCapsuleStrip({
   schedulerMetrics,
   loading,
 }: ReadinessCapsuleStripProps) {
+  const { t } = useI18n();
   const gridClass = getGridClass(surface);
+  const regionLabel = t("diagnostics.readiness.ariaLabel");
 
   if (loading) {
     return (
-      <section aria-label="Host Readiness Summary" aria-busy="true" className={gridClass}>
+      <section aria-label={regionLabel} aria-busy="true" className={gridClass}>
         {["mcp-env", "hook-probe", "capabilities", "scheduler-gate"].map((id) => (
           <div
             key={id}
@@ -160,10 +174,10 @@ export function ReadinessCapsuleStrip({
     );
   }
 
-  const capsules = buildCapsules(diagnostics, capabilities, schedulerMetrics);
+  const capsules = buildCapsules(diagnostics, capabilities, schedulerMetrics, t);
 
   return (
-    <section aria-label="Host Readiness Summary" className={gridClass}>
+    <section aria-label={regionLabel} className={gridClass}>
       {capsules.map((item) => (
         <div
           key={item.id}

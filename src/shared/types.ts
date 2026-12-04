@@ -1,9 +1,13 @@
 import {
+  ANALYTICS_SCOPES,
+  ANALYTICS_TIME_WINDOWS,
+  CONTEXT_ATTACH_GRANULARITIES,
   DEFAULT_UI_PREFS,
   HEALTH_FILTER_KEYS,
   HEALTH_STATES,
   PROBED_ENV_KEYS,
   SURFACE_SUBTITLES,
+  UI_LOCALE_PREF_VALUES,
   UI_PREFS_LIMITS,
 } from "./constants";
 
@@ -509,6 +513,7 @@ export interface TelemetrySnapshot {
   sessions: TelemetrySession[];
   tasks: TelemetryTask[];
   escalation?: EscalationSnapshotState;
+  uiPrefs?: UiPrefs;
 }
 
 // ---------------------------------------------------------------------------
@@ -543,7 +548,14 @@ export interface LogTailResponse {
 // Phase 2 & Phase 4: PLUGIN_DATA Lock-Free State Bridge & Governance Contract
 // ---------------------------------------------------------------------------
 
-export type BridgeEventDecision = "allow" | "deny" | "ask" | "force_ask" | "rewritten" | "bypassed";
+export type BridgeEventDecision =
+  | "allow"
+  | "deny"
+  | "ask"
+  | "force_ask"
+  | "rewritten"
+  | "bypassed"
+  | "warn";
 
 export interface BridgeEvent {
   schemaVersion: 1;
@@ -556,6 +568,8 @@ export interface BridgeEvent {
   commandPreview?: string;
   cwd?: string;
   decision?: BridgeEventDecision;
+  matchedRuleId?: string;
+  matchedRuleIds?: readonly string[];
   exitCode?: number;
   durationMs?: number;
   error?: string;
@@ -596,6 +610,110 @@ export interface HealthSnapshot {
 }
 
 export type HealthFilterKey = (typeof HEALTH_FILTER_KEYS)[number];
+export type UiLocalePref = (typeof UI_LOCALE_PREF_VALUES)[number] | (string & {});
+export type ContextAttachGranularity = (typeof CONTEXT_ATTACH_GRANULARITIES)[number];
+
+const LOCALE_CODE_FORMAT_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/;
+const BUILTIN_LOCALE_PREF_SET = new Set<string>(UI_LOCALE_PREF_VALUES);
+const ALLOWED_LOCALE_CODES = new Set<string>(UI_LOCALE_PREF_VALUES);
+
+function findAllowedLocaleCode(normalizedLower: string): string | undefined {
+  for (const code of ALLOWED_LOCALE_CODES) {
+    if (code.toLowerCase() === normalizedLower) {
+      return code;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Registers a dynamically added extension locale code in the zero-dependency allowlist.
+ * Called by `registerLocalePack()` in `src/shared/i18n/registry.ts` so `src/shared/types.ts`
+ * never imports the i18n bundle.
+ */
+export function registerAllowedLocaleCode(code: string): void {
+  if (typeof code !== "string") {
+    return;
+  }
+  const trimmed = code.trim().replace(/_/g, "-");
+  if (
+    trimmed.length < 2 ||
+    trimmed.length > 32 ||
+    trimmed.toLowerCase() === "auto" ||
+    !LOCALE_CODE_FORMAT_RE.test(trimmed)
+  ) {
+    return;
+  }
+  if (!findAllowedLocaleCode(trimmed.toLowerCase())) {
+    ALLOWED_LOCALE_CODES.add(trimmed);
+  }
+}
+
+/**
+ * Removes an extension locale code from the zero-dependency allowlist.
+ * Built-in values ("auto", "en", "zh-CN") cannot be removed.
+ */
+export function unregisterAllowedLocaleCode(code: string): boolean {
+  if (typeof code !== "string") {
+    return false;
+  }
+  const trimmed = code.trim().replace(/_/g, "-");
+  if (!trimmed) {
+    return false;
+  }
+  const matched = findAllowedLocaleCode(trimmed.toLowerCase());
+  if (!matched || BUILTIN_LOCALE_PREF_SET.has(matched)) {
+    return false;
+  }
+  return ALLOWED_LOCALE_CODES.delete(matched);
+}
+
+/**
+ * Resets the zero-dependency locale allowlist back to built-in values for test isolation.
+ */
+export function resetAllowedLocaleCodesForTests(): void {
+  ALLOWED_LOCALE_CODES.clear();
+  for (const builtin of UI_LOCALE_PREF_VALUES) {
+    ALLOWED_LOCALE_CODES.add(builtin);
+  }
+}
+
+/**
+ * Checks whether a value is a syntactically well-formed locale preference string
+ * ("auto" or a valid BCP-47-like tag within 2..32 chars), regardless of runtime registration.
+ */
+export function isWellFormedLocaleCode(raw: unknown): raw is string {
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const trimmed = raw.trim().replace(/_/g, "-");
+  if (trimmed.length < 2 || trimmed.length > 32) {
+    return false;
+  }
+  return trimmed.toLowerCase() === "auto" || LOCALE_CODE_FORMAT_RE.test(trimmed);
+}
+
+function resolveAllowedLocaleCode(raw: unknown): string | undefined {
+  if (typeof raw !== "string") {
+    return undefined;
+  }
+  const trimmed = raw.trim().replace(/_/g, "-");
+  if (trimmed.length < 2 || trimmed.length > 32) {
+    return undefined;
+  }
+  const lower = trimmed.toLowerCase();
+  const exact = findAllowedLocaleCode(lower);
+  if (exact) {
+    return exact;
+  }
+  if (!LOCALE_CODE_FORMAT_RE.test(trimmed)) {
+    return undefined;
+  }
+  if (lower === "zh" || lower.startsWith("zh-")) {
+    return findAllowedLocaleCode("zh-cn");
+  }
+  return undefined;
+}
 
 export type UiPrefsPatch = Partial<Omit<UiPrefs, "schemaVersion" | "updatedAt">>;
 
@@ -610,7 +728,9 @@ export type UiPrefsValidationField =
   | "autoEscalateTaskCooldownMs"
   | "autoEscalateSessionCooldownMs"
   | "autoEscalateMaxPerSession"
-  | "governanceStrictPreToolUse";
+  | "governanceStrictPreToolUse"
+  | "locale"
+  | "contextAttachGranularity";
 
 export type UiPrefsValidationErrorCode =
   | "SILENCE_OUT_OF_RANGE"
@@ -619,6 +739,8 @@ export type UiPrefsValidationErrorCode =
   | "AUTO_ESCALATE_COOLDOWN_OUT_OF_RANGE"
   | "AUTO_ESCALATE_MAX_OUT_OF_RANGE"
   | "INVALID_HEALTH_FILTER"
+  | "INVALID_LOCALE_PREF"
+  | "INVALID_CONTEXT_GRANULARITY"
   | "INVALID_FIELD_TYPE";
 
 export interface UiPrefsValidationError {
@@ -645,6 +767,8 @@ export interface UiPrefs {
   governanceStrictPreToolUse?: boolean;
   defaultHealthFilter?: HealthFilterKey;
   collapseTerminalDefault?: boolean;
+  locale?: UiLocalePref;
+  contextAttachGranularity?: ContextAttachGranularity;
 }
 
 // ---------------------------------------------------------------------------
@@ -1445,7 +1569,8 @@ export function isTelemetrySnapshot(value: unknown): value is TelemetrySnapshot 
     value.sessions.every(isTelemetrySession) &&
     Array.isArray(value.tasks) &&
     value.tasks.every(isTelemetryTask) &&
-    (value.escalation === undefined || isEscalationSnapshotState(value.escalation))
+    (value.escalation === undefined || isEscalationSnapshotState(value.escalation)) &&
+    (value.uiPrefs === undefined || isUiPrefs(value.uiPrefs))
   );
 }
 
@@ -1491,7 +1616,8 @@ export function isBridgeEvent(value: unknown): value is BridgeEvent {
     value.decision === "ask" ||
     value.decision === "force_ask" ||
     value.decision === "rewritten" ||
-    value.decision === "bypassed";
+    value.decision === "bypassed" ||
+    value.decision === "warn";
   const exitCodeValid =
     value.exitCode === undefined ||
     (typeof value.exitCode === "number" && Number.isInteger(value.exitCode));
@@ -1507,6 +1633,8 @@ export function isBridgeEvent(value: unknown): value is BridgeEvent {
     isOptionalString(value.commandPreview) &&
     isOptionalString(value.cwd) &&
     decisionValid &&
+    isOptionalString(value.matchedRuleId) &&
+    (value.matchedRuleIds === undefined || isStringArray(value.matchedRuleIds)) &&
     exitCodeValid &&
     isOptionalFiniteNonNegativeNumber(value.durationMs) &&
     isOptionalString(value.error)
@@ -1565,6 +1693,7 @@ export function isHealthSnapshot(value: unknown): value is HealthSnapshot {
 }
 
 const HEALTH_FILTER_KEY_SET: ReadonlySet<string> = new Set(HEALTH_FILTER_KEYS);
+const CONTEXT_ATTACH_GRANULARITY_SET: ReadonlySet<string> = new Set(CONTEXT_ATTACH_GRANULARITIES);
 
 const BOOLEAN_PREF_FIELDS = [
   "collapseTerminalDefault",
@@ -1579,6 +1708,13 @@ type BooleanPrefField = (typeof BOOLEAN_PREF_FIELDS)[number];
 function clampInt(value: number, min: number, max: number): number {
   const rounded = Math.round(value);
   return Math.min(max, Math.max(min, rounded));
+}
+
+/**
+ * Runtime type guard for Phase 8 ContextAttachGranularity values.
+ */
+export function isContextAttachGranularity(value: unknown): value is ContextAttachGranularity {
+  return typeof value === "string" && CONTEXT_ATTACH_GRANULARITY_SET.has(value);
 }
 
 /**
@@ -1633,7 +1769,10 @@ export function isUiPrefs(value: unknown): value is UiPrefs {
       typeof value.governanceStrictPreToolUse === "boolean") &&
     isAcceptedStoredHealthFilter(value.defaultHealthFilter) &&
     (value.collapseTerminalDefault === undefined ||
-      typeof value.collapseTerminalDefault === "boolean")
+      typeof value.collapseTerminalDefault === "boolean") &&
+    (value.locale === undefined || resolveAllowedLocaleCode(value.locale) !== undefined) &&
+    (value.contextAttachGranularity === undefined ||
+      isContextAttachGranularity(value.contextAttachGranularity))
   );
 }
 
@@ -1728,6 +1867,10 @@ export function normalizeUiPrefs(
       typeof raw.collapseTerminalDefault === "boolean"
         ? raw.collapseTerminalDefault
         : DEFAULT_UI_PREFS.collapseTerminalDefault,
+    locale: resolveAllowedLocaleCode(raw.locale) ?? DEFAULT_UI_PREFS.locale,
+    contextAttachGranularity: isContextAttachGranularity(raw.contextAttachGranularity)
+      ? raw.contextAttachGranularity
+      : DEFAULT_UI_PREFS.contextAttachGranularity,
   };
 }
 
@@ -1894,6 +2037,34 @@ export function validateUiPrefsPatch(
     }
   }
 
+  let nextLocale: UiLocalePref = base.locale ?? DEFAULT_UI_PREFS.locale;
+  if (patch.locale !== undefined) {
+    const resolvedLocale = resolveAllowedLocaleCode(patch.locale);
+    if (resolvedLocale === undefined) {
+      errors.push({
+        field: "locale",
+        code: "INVALID_LOCALE_PREF",
+        message: "Locale preference must be 'auto' or a supported locale.",
+      });
+    } else {
+      nextLocale = resolvedLocale;
+    }
+  }
+
+  let nextContextGranularity: ContextAttachGranularity =
+    base.contextAttachGranularity ?? DEFAULT_UI_PREFS.contextAttachGranularity;
+  if (patch.contextAttachGranularity !== undefined) {
+    if (isContextAttachGranularity(patch.contextAttachGranularity)) {
+      nextContextGranularity = patch.contextAttachGranularity;
+    } else {
+      errors.push({
+        field: "contextAttachGranularity",
+        code: "INVALID_CONTEXT_GRANULARITY",
+        message: "Context attachment granularity must be 'compact' or 'with_log_tail'.",
+      });
+    }
+  }
+
   const nextBooleans: Record<BooleanPrefField, boolean> = {
     collapseTerminalDefault:
       base.collapseTerminalDefault ?? DEFAULT_UI_PREFS.collapseTerminalDefault,
@@ -1939,6 +2110,8 @@ export function validateUiPrefsPatch(
       governanceStrictPreToolUse: nextBooleans.governanceStrictPreToolUse,
       defaultHealthFilter: nextHealthFilter,
       collapseTerminalDefault: nextBooleans.collapseTerminalDefault,
+      locale: nextLocale,
+      contextAttachGranularity: nextContextGranularity,
     },
     errors: [],
   };
@@ -2270,5 +2443,239 @@ export function isModelDiagnosticsResult(value: unknown): value is ModelDiagnost
     value.tasks.every(isModelDiagnosticsTaskSummary) &&
     Array.isArray(value.suggestedNextActions) &&
     value.suggestedNextActions.every((item) => typeof item === "string")
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9: Cross-Session Task Reliability Analytics & Hang Pattern Profiling
+// ---------------------------------------------------------------------------
+
+export type AnalyticsTimeWindow = (typeof ANALYTICS_TIME_WINDOWS)[number];
+export type AnalyticsScope = (typeof ANALYTICS_SCOPES)[number];
+export type GovernanceBlockAction = "deny" | "overwrite" | "warn";
+
+export interface TaskHistoryRecord {
+  schemaVersion: 1;
+  kind: "task";
+  id: string;
+  conversationId: string;
+  taskKey: string;
+  parentConversationId?: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  finishedAt?: string;
+  finalStatus: TelemetryTaskStatus;
+  finalHealthState: HealthState;
+  peakHealthState: HealthState;
+  hadDeadlock: boolean;
+  hadZombie: boolean;
+  rootCause?: HealthRootCause;
+  maxQuietDurationMs: number;
+  rescued: boolean;
+  rescueStatus?: RescueKillTreeStatus;
+  rescuedAt?: string;
+  fingerprint: string;
+  executable: string;
+  sampleCommandRedacted: string;
+}
+
+export interface GovernanceBlockHistoryRecord {
+  schemaVersion: 1;
+  kind: "governance_block";
+  id: string;
+  ts: string;
+  conversationId: string;
+  action: GovernanceBlockAction;
+  decision: BridgeEventDecision;
+  matchedRuleIds: string[];
+  fingerprint: string;
+  executable: string;
+  sampleCommandRedacted: string;
+}
+
+export type HistoryLedgerEntry = TaskHistoryRecord | GovernanceBlockHistoryRecord;
+
+export interface AnalyticsMetaState {
+  schemaVersion: 1;
+  clearedAt?: string;
+  updatedAt?: string;
+}
+
+export interface AnalyticsKpiSummary {
+  totalTasks: number;
+  terminalTasks: number;
+  doneCount: number;
+  failedCount: number;
+  successRate: number | null;
+  deadlockOrZombieCount: number;
+  deadlockOrZombieRate: number | null;
+  avgQuietDurationMs: number | null;
+  governanceBlocksTotal: number;
+  denyCount: number;
+  overwriteCount: number;
+  warnCount: number;
+  rescueCount: number;
+  rescueSuccessCount: number;
+}
+
+export interface RootCauseDistributionItem {
+  rootCause: HealthRootCause;
+  count: number;
+  percentage: number;
+}
+
+export interface HangPatternProfileEntry {
+  fingerprint: string;
+  executable: string;
+  sampleCommandRedacted: string;
+  dominantRootCause?: HealthRootCause;
+  matchedRuleIds: string[];
+  totalHits: number;
+  deadlockCount: number;
+  zombieCount: number;
+  blockCount: number;
+  warnCount?: number;
+  warnRuleIds?: string[];
+  rescueCount: number;
+  lastSeenAt: string;
+}
+
+export interface AnalyticsQueryRequest {
+  timeWindow?: AnalyticsTimeWindow;
+  scope?: AnalyticsScope;
+  conversationId?: string;
+  conversationIds?: string[];
+  topLimit?: number;
+}
+
+export interface AnalyticsQueryResult {
+  schemaVersion: 1;
+  generatedAt: string;
+  timeWindow: AnalyticsTimeWindow;
+  scope: AnalyticsScope;
+  resolvedConversationId?: string;
+  clearedAt?: string;
+  kpi: AnalyticsKpiSummary;
+  rootCauseDistribution: RootCauseDistributionItem[];
+  topHangPatterns: HangPatternProfileEntry[];
+  totalLedgerEntries: number;
+}
+
+export interface AnalyticsClearResult {
+  ok: boolean;
+  clearedAt: string;
+  clearedTaskRecords: number;
+  clearedGovernanceRecords: number;
+  auditLogPreserved: true;
+}
+
+const ANALYTICS_TIME_WINDOW_SET: ReadonlySet<string> = new Set(ANALYTICS_TIME_WINDOWS);
+const ANALYTICS_SCOPE_SET: ReadonlySet<string> = new Set(ANALYTICS_SCOPES);
+
+function isBridgeEventDecision(value: unknown): value is BridgeEventDecision {
+  return (
+    value === "allow" ||
+    value === "deny" ||
+    value === "ask" ||
+    value === "force_ask" ||
+    value === "rewritten" ||
+    value === "bypassed" ||
+    value === "warn"
+  );
+}
+
+function isGovernanceBlockAction(value: unknown): value is GovernanceBlockAction {
+  return value === "deny" || value === "overwrite" || value === "warn";
+}
+
+/**
+ * Runtime type guard for Phase 9 AnalyticsTimeWindow values ("7d" | "30d" | "all").
+ */
+export function isAnalyticsTimeWindow(value: unknown): value is AnalyticsTimeWindow {
+  return typeof value === "string" && ANALYTICS_TIME_WINDOW_SET.has(value);
+}
+
+/**
+ * Runtime type guard for Phase 9 AnalyticsScope values ("current" | "all").
+ */
+export function isAnalyticsScope(value: unknown): value is AnalyticsScope {
+  return typeof value === "string" && ANALYTICS_SCOPE_SET.has(value);
+}
+
+/**
+ * Runtime type guard for TaskHistoryRecord entries persisted in task-history.jsonl.
+ */
+export function isTaskHistoryRecord(value: unknown): value is TaskHistoryRecord {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    value.schemaVersion === 1 &&
+    value.kind === "task" &&
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.conversationId) &&
+    isNonEmptyString(value.taskKey) &&
+    isOptionalString(value.parentConversationId) &&
+    isNonEmptyString(value.firstSeenAt) &&
+    isNonEmptyString(value.lastSeenAt) &&
+    isOptionalString(value.finishedAt) &&
+    isTelemetryTaskStatus(value.finalStatus) &&
+    isHealthState(value.finalHealthState) &&
+    isHealthState(value.peakHealthState) &&
+    typeof value.hadDeadlock === "boolean" &&
+    typeof value.hadZombie === "boolean" &&
+    (value.rootCause === undefined || isHealthRootCause(value.rootCause)) &&
+    isFiniteNonNegativeNumber(value.maxQuietDurationMs) &&
+    typeof value.rescued === "boolean" &&
+    (value.rescueStatus === undefined || isRescueKillTreeStatus(value.rescueStatus)) &&
+    isOptionalString(value.rescuedAt) &&
+    typeof value.fingerprint === "string" &&
+    typeof value.executable === "string" &&
+    typeof value.sampleCommandRedacted === "string"
+  );
+}
+
+/**
+ * Runtime type guard for GovernanceBlockHistoryRecord entries persisted in task-history.jsonl.
+ */
+export function isGovernanceBlockHistoryRecord(
+  value: unknown,
+): value is GovernanceBlockHistoryRecord {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    value.schemaVersion === 1 &&
+    value.kind === "governance_block" &&
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.ts) &&
+    isNonEmptyString(value.conversationId) &&
+    isGovernanceBlockAction(value.action) &&
+    isBridgeEventDecision(value.decision) &&
+    isStringArray(value.matchedRuleIds) &&
+    typeof value.fingerprint === "string" &&
+    typeof value.executable === "string" &&
+    typeof value.sampleCommandRedacted === "string"
+  );
+}
+
+/**
+ * Runtime type guard for discriminated HistoryLedgerEntry records in task-history.jsonl.
+ */
+export function isHistoryLedgerEntry(value: unknown): value is HistoryLedgerEntry {
+  return isTaskHistoryRecord(value) || isGovernanceBlockHistoryRecord(value);
+}
+
+/**
+ * Runtime type guard for AnalyticsMetaState persisted to analytics-meta.json.
+ */
+export function isAnalyticsMetaState(value: unknown): value is AnalyticsMetaState {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    value.schemaVersion === 1 &&
+    isOptionalString(value.clearedAt) &&
+    isOptionalString(value.updatedAt)
   );
 }

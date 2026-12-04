@@ -75,7 +75,7 @@ function makeSubagent(
     typeName: "explorer",
     role: "Researcher",
     state: "SUBAGENT_STATE_ALIVE",
-    workspaceUris: ["file:///f:/workspace/agy-vitals"],
+    workspaceUris: ["file:///f:/neiproj/agy-vitals"],
     ...overrides,
   };
 }

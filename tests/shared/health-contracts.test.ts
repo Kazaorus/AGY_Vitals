@@ -7,41 +7,56 @@ import {
   ALERT_STATE_MAX_ENTRIES,
   type AlertReadState,
   type AlertReadStateEntry,
+  ANALYTICS_META_FILENAME,
+  ANALYTICS_SCOPES,
+  ANALYTICS_TIME_WINDOWS,
+  ANALYTICS_TOP_LIMIT_DEFAULT,
+  ANALYTICS_TOP_LIMIT_INLINE,
+  type AnalyticsMetaState,
   type BridgeEvent,
   CIM_PROBE_MAX_BUFFER_BYTES,
   CIM_PROBE_TIMEOUT_MS,
   DEADLOCK_CONSECUTIVE_ZERO_SAMPLES,
   DEFAULT_UI_PREFS,
+  type GovernanceBlockHistoryRecord,
   HEALTH_FILTER_KEYS,
   HEALTH_STATES,
   type HealthFilterKey,
   type HealthSnapshot,
   type HealthStateCounts,
   type HealthUnreadAlert,
+  type HistoryLedgerEntry,
   INLINE_DRAWER_MAX_HEIGHT_PX,
   INLINE_DRAWER_TIGHT_MAX_HEIGHT_PX,
   INLINE_VISIBLE_TASK_LIMIT,
   isAlertReadState,
   isAlertReadStateEntry,
+  isAnalyticsMetaState,
+  isAnalyticsScope,
+  isAnalyticsTimeWindow,
   isBridgeEvent,
+  isGovernanceBlockHistoryRecord,
   isHealthFilterKey,
   isHealthRootCause,
   isHealthSnapshot,
   isHealthState,
   isHealthStateCounts,
   isHealthUnreadAlert,
+  isHistoryLedgerEntry,
   isListeningPortInfo,
   isProbeConfidence,
   isProbeMode,
   isProcessTreeDigest,
   isStopGuardState,
   isTaskHealthDiagnostics,
+  isTaskHistoryRecord,
   isTaskKind,
   isTelemetrySnapshot,
   isUiPrefs,
   isWakeupReason,
   LINEAGE_MAX_INDENT_DEPTH,
   type ListeningPortInfo,
+  MAX_ANALYTICS_PAYLOAD_BYTES,
   MAX_DENY_REASON_CHARS,
   MAX_RULES_AGENTS_BYTES,
   MCP_TOOL_NAMES,
@@ -60,7 +75,13 @@ import {
   STOP_GUARD_MAX_ENTRIES,
   STOP_GUARD_STATE_FILENAME,
   type StopGuardState,
+  TASK_HISTORY_FILENAME,
+  TASK_HISTORY_FLUSH_DEBOUNCE_MS,
+  TASK_HISTORY_MAX_BYTES,
+  TASK_HISTORY_MAX_RECORDS,
+  TASK_HISTORY_ROTATE_KEEP_RECORDS,
   type TaskHealthDiagnostics,
+  type TaskHistoryRecord,
   TERMINAL_VISIBLE_LIMIT,
   type TelemetrySnapshot,
   UI_PREFS_LIMITS,
@@ -746,7 +767,35 @@ describe("Phase 5 shared UI-prefs contracts, normalization, validation, and sess
       governanceStrictPreToolUse: true,
       defaultHealthFilter: "all",
       collapseTerminalDefault: true,
+      locale: "auto",
+      contextAttachGranularity: "compact",
     });
+
+    expect(
+      normalizeUiPrefs({
+        ...legacyPrefs,
+        contextAttachGranularity: "with_log_tail",
+      }).contextAttachGranularity,
+    ).toBe("with_log_tail");
+    expect(
+      normalizeUiPrefs({
+        ...legacyPrefs,
+        contextAttachGranularity: "invalid_mode" as unknown as UiPrefs["contextAttachGranularity"],
+      }).contextAttachGranularity,
+    ).toBe("compact");
+
+    expect(
+      normalizeUiPrefs({
+        ...legacyPrefs,
+        locale: "zh_CN",
+      }).locale,
+    ).toBe("zh-CN");
+    expect(
+      normalizeUiPrefs({
+        ...legacyPrefs,
+        locale: "bogus!",
+      }).locale,
+    ).toBe("auto");
 
     const diskDonePrefs = {
       ...legacyPrefs,
@@ -777,6 +826,14 @@ describe("Phase 5 shared UI-prefs contracts, normalization, validation, and sess
 
     expect(isUiPrefs({ ...legacyPrefs, defaultHealthFilter: "BOGUS" })).toBe(false);
     expect(isUiPrefs({ ...legacyPrefs, collapseTerminalDefault: "yes" })).toBe(false);
+    expect(isUiPrefs({ ...legacyPrefs, locale: "zh-CN" })).toBe(true);
+    expect(isUiPrefs({ ...legacyPrefs, locale: "zh_CN" })).toBe(true);
+    expect(isUiPrefs({ ...legacyPrefs, locale: "xx" })).toBe(false);
+    expect(isUiPrefs({ ...legacyPrefs, locale: 123 })).toBe(false);
+    expect(isUiPrefs({ ...legacyPrefs, contextAttachGranularity: "compact" })).toBe(true);
+    expect(isUiPrefs({ ...legacyPrefs, contextAttachGranularity: "with_log_tail" })).toBe(true);
+    expect(isUiPrefs({ ...legacyPrefs, contextAttachGranularity: "full" })).toBe(false);
+    expect(isUiPrefs({ ...legacyPrefs, contextAttachGranularity: 42 })).toBe(false);
   });
 
   it("enforces validateUiPrefsPatch integer bounds, cross-field invariants, and exact error copy", () => {
@@ -844,11 +901,31 @@ describe("Phase 5 shared UI-prefs contracts, normalization, validation, and sess
       ]);
     }
 
-    // Rejects NaN, floats, invalid health filter, and non-boolean fields
+    // Rejects NaN, floats, invalid health filter, non-boolean fields, and invalid locales
     expect(validateUiPrefsPatch(basePrefs, { silenceThresholdMs: Number.NaN }).ok).toBe(false);
     expect(validateUiPrefsPatch(basePrefs, { deadlockConfirmMs: 15_000.5 }).ok).toBe(false);
     expect(validateUiPrefsPatch(basePrefs, { defaultHealthFilter: "BOGUS" }).ok).toBe(false);
     expect(validateUiPrefsPatch(basePrefs, { collapseTerminalDefault: "true" }).ok).toBe(false);
+
+    for (const badLocale of [123, "", "invalid-locale!", "xx"]) {
+      const badLocaleRes = validateUiPrefsPatch(basePrefs, { locale: badLocale });
+      expect(badLocaleRes.ok).toBe(false);
+      if (!badLocaleRes.ok) {
+        expect(badLocaleRes.errors[0]).toEqual({
+          field: "locale",
+          code: "INVALID_LOCALE_PREF",
+          message: "Locale preference must be 'auto' or a supported locale.",
+        });
+      }
+    }
+
+    for (const goodLocale of ["auto", "en", "zh-CN", "zh_CN"]) {
+      const goodLocaleRes = validateUiPrefsPatch(basePrefs, { locale: goodLocale });
+      expect(goodLocaleRes.ok).toBe(true);
+      if (goodLocaleRes.ok) {
+        expect(goodLocaleRes.value.locale).toBe(goodLocale === "zh_CN" ? "zh-CN" : goodLocale);
+      }
+    }
 
     // Valid patch merges cleanly and normalizes DONE/FAILED to terminal
     const valid = validateUiPrefsPatch(
@@ -879,7 +956,31 @@ describe("Phase 5 shared UI-prefs contracts, normalization, validation, and sess
         governanceStrictPreToolUse: true,
         defaultHealthFilter: "terminal",
         collapseTerminalDefault: false,
+        locale: "auto",
+        contextAttachGranularity: "compact",
       });
+    }
+
+    for (const badGranularity of ["full", "", 123]) {
+      const badRes = validateUiPrefsPatch(basePrefs, { contextAttachGranularity: badGranularity });
+      expect(badRes.ok).toBe(false);
+      if (!badRes.ok) {
+        expect(badRes.errors[0]).toEqual({
+          field: "contextAttachGranularity",
+          code: "INVALID_CONTEXT_GRANULARITY",
+          message: "Context attachment granularity must be 'compact' or 'with_log_tail'.",
+        });
+      }
+    }
+
+    for (const goodGranularity of ["compact", "with_log_tail"] as const) {
+      const goodRes = validateUiPrefsPatch(basePrefs, {
+        contextAttachGranularity: goodGranularity,
+      });
+      expect(goodRes.ok).toBe(true);
+      if (goodRes.ok) {
+        expect(goodRes.value.contextAttachGranularity).toBe(goodGranularity);
+      }
     }
   });
 
@@ -923,5 +1024,104 @@ describe("Phase 5 shared UI-prefs contracts, normalization, validation, and sess
         sessions: [{ ...baseSnapshot.sessions[0], hasPendingApproval: "yes" }],
       }),
     ).toBe(false);
+  });
+});
+
+describe("Phase 9 shared analytics constants, BridgeEvent extension, and history ledger guards", () => {
+  it("freezes Phase 9 filenames, rotation limits, payload budgets, and MCP tool names", () => {
+    expect(TASK_HISTORY_FILENAME).toBe("task-history.jsonl");
+    expect(ANALYTICS_META_FILENAME).toBe("analytics-meta.json");
+    expect(TASK_HISTORY_MAX_RECORDS).toBe(2_000);
+    expect(TASK_HISTORY_MAX_BYTES).toBe(2 * 1024 * 1024);
+    expect(TASK_HISTORY_ROTATE_KEEP_RECORDS).toBe(1_500);
+    expect(TASK_HISTORY_FLUSH_DEBOUNCE_MS).toBe(5_000);
+    expect(MAX_ANALYTICS_PAYLOAD_BYTES).toBe(256 * 1024);
+    expect(ANALYTICS_TOP_LIMIT_DEFAULT).toBe(10);
+    expect(ANALYTICS_TOP_LIMIT_INLINE).toBe(5);
+    expect(ANALYTICS_TIME_WINDOWS).toEqual(["7d", "30d", "all"]);
+    expect(ANALYTICS_SCOPES).toEqual(["current", "all"]);
+    expect(MCP_TOOL_NAMES.GET_ANALYTICS).toBe("vitals_get_analytics");
+    expect(MCP_TOOL_NAMES.CLEAR_ANALYTICS).toBe("vitals_clear_analytics");
+  });
+
+  it("validates AnalyticsTimeWindow, AnalyticsScope, AnalyticsMetaState, and BridgeEvent.matchedRuleIds", () => {
+    expect(isAnalyticsTimeWindow("7d")).toBe(true);
+    expect(isAnalyticsTimeWindow("30d")).toBe(true);
+    expect(isAnalyticsTimeWindow("all")).toBe(true);
+    expect(isAnalyticsTimeWindow("90d")).toBe(false);
+
+    expect(isAnalyticsScope("current")).toBe(true);
+    expect(isAnalyticsScope("all")).toBe(true);
+    expect(isAnalyticsScope("global")).toBe(false);
+
+    const meta: AnalyticsMetaState = {
+      schemaVersion: 1,
+      clearedAt: "2026-12-03T00:00:00.000Z",
+      updatedAt: "2026-12-03T00:00:00.000Z",
+    };
+    expect(isAnalyticsMetaState(meta)).toBe(true);
+    expect(isAnalyticsMetaState({ schemaVersion: 1 })).toBe(true);
+    expect(isAnalyticsMetaState({ schemaVersion: 2 })).toBe(false);
+    expect(isAnalyticsMetaState({ schemaVersion: 1, clearedAt: 123 })).toBe(false);
+
+    const eventWithRules: BridgeEvent = {
+      schemaVersion: 1,
+      ts: "2026-12-03T01:00:00.000Z",
+      hookEventName: "PreToolUse",
+      decision: "deny",
+      matchedRuleIds: ["start_process_detached"],
+    };
+    expect(isBridgeEvent(eventWithRules)).toBe(true);
+    expect(isBridgeEvent({ ...eventWithRules, matchedRuleIds: [123] })).toBe(false);
+  });
+
+  it("validates TaskHistoryRecord, GovernanceBlockHistoryRecord, and HistoryLedgerEntry guards", () => {
+    const taskRecord: TaskHistoryRecord = {
+      schemaVersion: 1,
+      kind: "task",
+      id: "conv-1::conv-1/task-1",
+      conversationId: "conv-1",
+      taskKey: "conv-1/task-1",
+      firstSeenAt: "2026-12-03T01:00:00.000Z",
+      lastSeenAt: "2026-12-03T01:01:00.000Z",
+      finishedAt: "2026-12-03T01:01:00.000Z",
+      finalStatus: "completed",
+      finalHealthState: "DONE",
+      peakHealthState: "SUSPECTED_DEADLOCK",
+      hadDeadlock: true,
+      hadZombie: false,
+      rootCause: "GRANDCHILD_HANDLE_LEAK",
+      maxQuietDurationMs: 42_000,
+      rescued: true,
+      rescueStatus: "killed",
+      rescuedAt: "2026-12-03T01:00:50.000Z",
+      fingerprint: "python <PATH>",
+      executable: "python",
+      sampleCommandRedacted: "python C:\\Users\\<USER>\\app.py",
+    };
+    const blockRecord: GovernanceBlockHistoryRecord = {
+      schemaVersion: 1,
+      kind: "governance_block",
+      id: "conv-1::5::tc-1::PreToolUse::2026-12-03T01:00:00.000Z",
+      ts: "2026-12-03T01:00:00.000Z",
+      conversationId: "conv-1",
+      action: "deny",
+      decision: "deny",
+      matchedRuleIds: ["start_process_detached"],
+      fingerprint: "Start-Process <ARG>",
+      executable: "Start-Process",
+      sampleCommandRedacted: "Start-Process node.exe",
+    };
+
+    const entries: HistoryLedgerEntry[] = [taskRecord, blockRecord];
+    expect(isTaskHistoryRecord(entries[0])).toBe(true);
+    expect(isGovernanceBlockHistoryRecord(entries[1])).toBe(true);
+    expect(isHistoryLedgerEntry(entries[0])).toBe(true);
+    expect(isHistoryLedgerEntry(entries[1])).toBe(true);
+
+    expect(isTaskHistoryRecord({ ...taskRecord, maxQuietDurationMs: -1 })).toBe(false);
+    expect(isTaskHistoryRecord({ ...taskRecord, peakHealthState: "BOGUS" })).toBe(false);
+    expect(isGovernanceBlockHistoryRecord({ ...blockRecord, action: "allow" })).toBe(false);
+    expect(isHistoryLedgerEntry({ schemaVersion: 1, kind: "unknown" })).toBe(false);
   });
 });

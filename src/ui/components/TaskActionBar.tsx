@@ -1,14 +1,20 @@
-import { Check, ClipboardList, Copy, ExternalLink, OctagonX, Send } from "lucide-react";
+import { Check, ClipboardList, Copy, ExternalLink, OctagonX, Paperclip, Send } from "lucide-react";
 import { isTaskKillEligible, type SurfaceType, type TelemetryTask } from "../../shared";
 import type { SurfaceCapabilities } from "../bridge/capabilities";
+import { useI18n } from "../i18n/I18nProvider";
 
 export type WakeupActionFeedback = "sent" | "copied" | null;
+export type AttachActionFeedback = "attached" | "copied" | null;
 
 export interface TaskActionBarProps {
   task: TelemetryTask;
   surface: SurfaceType;
   surfaceCaps: SurfaceCapabilities;
   canDirectWakeup?: boolean;
+  canDirectAttachContext?: boolean;
+  attachedContext?: boolean;
+  attachBusy?: boolean;
+  attachFeedback?: AttachActionFeedback;
   confirmingKill: boolean;
   copiedMarkdown?: boolean;
   copyingMarkdown?: boolean;
@@ -19,6 +25,7 @@ export interface TaskActionBarProps {
   onOpenRawLog?: (task: TelemetryTask) => void;
   onWakeup?: (task: TelemetryTask) => void;
   onToggleKillConfirm?: (task: TelemetryTask) => void;
+  onAttachContext?: (task: TelemetryTask) => void;
   onCopyMarkdownReport: (task: TelemetryTask) => void;
 }
 
@@ -31,6 +38,10 @@ export function TaskActionBar({
   surface,
   surfaceCaps,
   canDirectWakeup,
+  canDirectAttachContext,
+  attachedContext = false,
+  attachBusy = false,
+  attachFeedback = null,
   confirmingKill,
   copiedMarkdown = false,
   copyingMarkdown = false,
@@ -41,12 +52,25 @@ export function TaskActionBar({
   onOpenRawLog,
   onWakeup,
   onToggleKillConfirm,
+  onAttachContext,
   onCopyMarkdownReport,
 }: TaskActionBarProps) {
+  const { t } = useI18n();
   const showOpenRawLog = surface === "aux_pane" && task.logExists && Boolean(task.logPath);
   const showWakeup = surface !== "inline" && task.health?.wakeupNeeded === true;
   const killEligibility = isTaskKillEligible(task);
   const showKillTree = surface !== "inline" && killEligibility.eligible;
+  const showAttachContext = surface !== "global" && Boolean(onAttachContext);
+
+  const effectiveDirectAttach = canDirectAttachContext ?? surfaceCaps.canUpdateModelContext;
+  const attachLabel = !effectiveDirectAttach
+    ? t("action.copyContext")
+    : attachedContext
+      ? t("action.reattachContext")
+      : t("action.attachContext");
+  const attachTitle =
+    !effectiveDirectAttach && attachFeedback === "copied" ? t("action.copiedContext") : attachLabel;
+  const attachState = attachedContext ? "attached" : effectiveDirectAttach ? "ready" : "copy";
 
   const effectiveDirectWakeup = canDirectWakeup ?? surfaceCaps.canSendMessage;
   const isCooldownActive = effectiveDirectWakeup && wakeupCooldownSeconds > 0;
@@ -60,22 +84,22 @@ export function TaskActionBar({
         : "ready";
 
   const wakeupLabel = !effectiveDirectWakeup
-    ? "Copy Wakeup Prompt"
+    ? t("action.copyWakeupPrompt")
     : isCooldownActive
-      ? `Wakeup Sent (retry in ${wakeupCooldownSeconds}s)`
+      ? t("action.wakeupCooldownLabel", { seconds: wakeupCooldownSeconds })
       : isResendReady
-        ? "Resend Wakeup"
-        : "Wakeup Session";
+        ? t("action.resendWakeup")
+        : t("action.wakeupSession");
   const wakeupTitle = !effectiveDirectWakeup
     ? wakeupFeedback === "copied"
-      ? "Copied Wakeup Prompt"
+      ? t("action.copiedWakeupPrompt")
       : wakeupLabel
     : isCooldownActive
-      ? `Wakeup Sent (retry in ${wakeupCooldownSeconds}s) — check chat queue if paused`
+      ? t("action.wakeupCooldownTitle", { seconds: wakeupCooldownSeconds })
       : isResendReady
-        ? "Resend Wakeup (previous wakeup already sent; check chat queue if paused)"
+        ? t("action.resendWakeupTitle")
         : wakeupFeedback === "sent"
-          ? "Wakeup Sent"
+          ? t("action.wakeupSent")
           : wakeupLabel;
 
   return (
@@ -84,8 +108,8 @@ export function TaskActionBar({
         <button
           type="button"
           onClick={() => onOpenRawLog(task)}
-          aria-label="Open Raw Log"
-          title="Open Raw Log"
+          aria-label={t("action.openRawLog")}
+          title={t("action.openRawLog")}
           className="flex h-8 w-8 items-center justify-center rounded border border-line-1 bg-surface-1 text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
         >
           <ExternalLink size={16} aria-hidden="true" />
@@ -120,8 +144,8 @@ export function TaskActionBar({
         <button
           type="button"
           onClick={() => onToggleKillConfirm(task)}
-          aria-label="Terminate Process Tree"
-          title="Terminate Process Tree"
+          aria-label={t("action.terminateProcessTree")}
+          title={t("action.terminateProcessTree")}
           aria-expanded={confirmingKill}
           className={`flex h-8 w-8 items-center justify-center rounded border transition-colors ${
             confirmingKill
@@ -133,12 +157,39 @@ export function TaskActionBar({
         </button>
       ) : null}
 
+      {showAttachContext && onAttachContext ? (
+        <button
+          type="button"
+          onClick={() => onAttachContext(task)}
+          disabled={attachBusy}
+          data-attach-state={attachState}
+          data-attached-context={attachedContext ? "true" : undefined}
+          aria-label={attachLabel}
+          title={attachTitle}
+          className={`flex h-8 w-8 items-center justify-center rounded border transition-colors disabled:opacity-50 ${
+            attachedContext
+              ? "border-status-info-border bg-status-info-bg text-status-info"
+              : attachFeedback !== null
+                ? "border-status-ok-border bg-status-ok-bg text-status-ok"
+                : "border-line-1 bg-surface-1 text-fg-2 hover:bg-surface-3 hover:text-fg-1"
+          }`}
+        >
+          {attachFeedback !== null ? (
+            <Check size={16} aria-hidden="true" />
+          ) : effectiveDirectAttach ? (
+            <Paperclip size={16} aria-hidden="true" />
+          ) : (
+            <Copy size={16} aria-hidden="true" />
+          )}
+        </button>
+      ) : null}
+
       <button
         type="button"
         onClick={() => onCopyMarkdownReport(task)}
         disabled={copyingMarkdown}
-        aria-label="Copy Markdown Report"
-        title={copiedMarkdown ? "Copied Markdown" : "Copy Markdown Report"}
+        aria-label={t("action.copyMarkdownReport")}
+        title={copiedMarkdown ? t("action.copiedMarkdown") : t("action.copyMarkdownReport")}
         className={`flex h-8 w-8 items-center justify-center rounded border transition-colors disabled:opacity-50 ${
           copiedMarkdown
             ? "border-status-ok-border bg-status-ok-bg text-status-ok"

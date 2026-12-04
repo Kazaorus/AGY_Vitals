@@ -8,11 +8,14 @@ import {
   type TelemetryTask,
   type TelemetryTaskStatus,
 } from "../../shared";
+import type { I18nKey, I18nTranslator } from "../../shared/i18n";
+import { useI18n } from "../i18n/I18nProvider";
 import { DiscrepancyBadge } from "./DiscrepancyBadge";
 
 export interface TaskCapsuleRowProps {
   task: TelemetryTask;
   selected: boolean;
+  attachedContext?: boolean;
   onSelect: (task: TelemetryTask) => void;
   triggerRef?: Ref<HTMLButtonElement>;
   actionSlot?: ReactNode;
@@ -101,6 +104,32 @@ const ROOT_CAUSE_PHRASES: Record<HealthRootCause, string> = {
   PROCESS_EXITED_STALE_STATE: "OS process exited while session remained RUNNING",
 };
 
+const STATUS_LABEL_KEYS: Record<TelemetryTaskStatus, I18nKey> = {
+  running: "task.status.running",
+  silent: "task.status.silent",
+  completed: "task.status.completed",
+  failed: "task.status.failed",
+  pending: "task.status.pending",
+};
+
+const HEALTH_LABEL_KEYS: Record<HealthState, I18nKey> = {
+  ACTIVE: "health.ACTIVE",
+  SILENT_COMPUTING: "health.SILENT_COMPUTING",
+  NEEDS_APPROVAL: "health.NEEDS_APPROVAL",
+  SUSPECTED_DEADLOCK: "health.SUSPECTED_DEADLOCK",
+  ZOMBIE_STALE: "health.ZOMBIE_STALE",
+  DONE: "health.DONE",
+  FAILED: "health.FAILED",
+};
+
+const ROOT_CAUSE_KEYS: Record<HealthRootCause, I18nKey> = {
+  GRANDCHILD_HANDLE_LEAK: "rootCause.GRANDCHILD_HANDLE_LEAK",
+  STDOUT_BUFFERING: "rootCause.STDOUT_BUFFERING",
+  STDIN_BLOCKED: "rootCause.STDIN_BLOCKED",
+  APPROVAL_GATE: "rootCause.APPROVAL_GATE",
+  PROCESS_EXITED_STALE_STATE: "rootCause.PROCESS_EXITED_STALE_STATE",
+};
+
 export function getTaskStatusPresentation(status: TelemetryTaskStatus): StatusPresentation {
   return STATUS_PRESENTATIONS[status];
 }
@@ -109,12 +138,17 @@ export function getTaskStatusPresentation(status: TelemetryTaskStatus): StatusPr
  * Resolves the primary 6-state optical presentation for both TaskCapsuleRow and LiveLogDrawer.
  * Falls back smoothly to STATUS_PRESENTATIONS[task.status] when task.health is absent.
  */
-export function getEffectiveTaskStatusPresentation(task: TelemetryTask): StatusPresentation {
+export function getEffectiveTaskStatusPresentation(
+  task: TelemetryTask,
+  t?: I18nTranslator,
+): StatusPresentation {
   const healthState = task.health?.healthState;
   if (healthState) {
-    return HEALTH_PRESENTATIONS[healthState];
+    const base = HEALTH_PRESENTATIONS[healthState];
+    return t ? { ...base, label: t(HEALTH_LABEL_KEYS[healthState]) } : base;
   }
-  return STATUS_PRESENTATIONS[task.status];
+  const base = STATUS_PRESENTATIONS[task.status];
+  return t ? { ...base, label: t(STATUS_LABEL_KEYS[task.status]) } : base;
 }
 
 /**
@@ -123,9 +157,10 @@ export function getEffectiveTaskStatusPresentation(task: TelemetryTask): StatusP
 export function formatRootCausePhrase(
   rootCause: HealthRootCause | undefined,
   fallbackSummary?: string,
+  t?: I18nTranslator,
 ): string | null {
   if (rootCause) {
-    return ROOT_CAUSE_PHRASES[rootCause];
+    return t ? t(ROOT_CAUSE_KEYS[rootCause]) : ROOT_CAUSE_PHRASES[rootCause];
   }
   const trimmed = fallbackSummary?.trim();
   return trimmed ? trimmed : null;
@@ -144,22 +179,24 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function formatQuietDuration(durationMs: number): string {
+export function formatQuietDuration(durationMs: number, t?: I18nTranslator): string {
   if (!Number.isFinite(durationMs) || durationMs < 1000) {
-    return "0s";
+    return t ? t("duration.seconds", { seconds: 0 }) : "0s";
   }
   const totalSeconds = Math.floor(durationMs / 1000);
   if (totalSeconds < 60) {
-    return `${totalSeconds}s`;
+    return t ? t("duration.seconds", { seconds: totalSeconds }) : `${totalSeconds}s`;
   }
   const minutes = Math.floor(totalSeconds / 60);
   if (minutes < 60) {
     const seconds = totalSeconds % 60;
-    return `${minutes}m ${seconds}s`;
+    return t ? t("duration.minutesSeconds", { minutes, seconds }) : `${minutes}m ${seconds}s`;
   }
   const hours = Math.floor(minutes / 60);
   const remMinutes = minutes % 60;
-  return `${hours}h ${remMinutes}m`;
+  return t
+    ? t("duration.hoursMinutes", { hours, minutes: remMinutes })
+    : `${hours}h ${remMinutes}m`;
 }
 
 export function formatByteRate(bytesPerSec: number): string {
@@ -175,13 +212,13 @@ export function formatByteRate(bytesPerSec: number): string {
   return `+${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
-function buildTaskSummary(task: TelemetryTask): string {
+function buildTaskSummary(task: TelemetryTask, t: I18nTranslator): string {
   const command = task.commandLine?.trim();
   const title = task.title.trim();
   if (command && title && command !== title) {
     return `${title} — ${command}`;
   }
-  return command || title || `Task #${task.taskStepIndex}`;
+  return command || title || t("task.fallbackTitle", { stepIndex: task.taskStepIndex });
 }
 
 function resolveSubrowStripeClass(
@@ -208,14 +245,17 @@ function resolveSubrowStripeClass(
 export function TaskCapsuleRow({
   task,
   selected,
+  attachedContext = false,
   onSelect,
   triggerRef,
   actionSlot,
   footerSlot,
 }: TaskCapsuleRowProps) {
-  const presentation = getEffectiveTaskStatusPresentation(task);
+  const { t } = useI18n();
+  const presentation = getEffectiveTaskStatusPresentation(task, t);
   const effectiveHealthState = getEffectiveHealthState(task);
-  const summaryText = buildTaskSummary(task);
+  const badgeLabel = presentation.label;
+  const summaryText = buildTaskSummary(task, t);
   const discrepancy = task.dualSource.hasDiscrepancy ? task.dualSource.discrepancy : undefined;
   const listeningPorts = task.health?.listeningPorts ?? [];
   const wakeupNeeded = task.health?.wakeupNeeded === true;
@@ -229,7 +269,7 @@ export function TaskCapsuleRow({
   const showDiagnosticSubrow =
     isCriticalOrApproval || listeningPorts.length > 0 || Boolean(discrepancy) || wakeupNeeded;
 
-  const rootCausePhrase = formatRootCausePhrase(task.health?.rootCause, task.health?.summary);
+  const rootCausePhrase = formatRootCausePhrase(task.health?.rootCause, task.health?.summary, t);
   const visiblePorts = listeningPorts.slice(0, MAX_INLINE_PORTS);
   const extraPortCount = Math.max(0, listeningPorts.length - MAX_INLINE_PORTS);
   const stripeClass = resolveSubrowStripeClass(
@@ -242,15 +282,18 @@ export function TaskCapsuleRow({
 
   const outerToneClass = selected
     ? "border-accent border-l-4 bg-surface-1"
-    : effectiveHealthState === "NEEDS_APPROVAL"
-      ? "border-status-warn bg-[var(--color-optical-approval-tint)] hover:bg-surface-3"
-      : "border-line-1 bg-surface-2 hover:bg-surface-3";
+    : attachedContext
+      ? "border-status-info-border ring-1 ring-[var(--color-optical-info-ring)] bg-status-info-bg"
+      : effectiveHealthState === "NEEDS_APPROVAL"
+        ? "border-status-warn bg-[var(--color-optical-approval-tint)] hover:bg-surface-3"
+        : "border-line-1 bg-surface-2 hover:bg-surface-3";
 
   return (
     <div
       data-task-id={taskId}
       data-log-exists={String(task.logExists)}
       data-health-state={effectiveHealthState}
+      data-attached-context={attachedContext ? "true" : undefined}
       className={`flex w-full min-w-0 flex-col gap-2 rounded-lg border px-4 py-2 transition-colors ${outerToneClass}`}
     >
       <div className="flex w-full min-w-0 items-center gap-2">
@@ -265,10 +308,10 @@ export function TaskCapsuleRow({
           <div className="flex min-w-0 flex-1 basis-[200px] items-center gap-2 overflow-hidden">
             <span className={`shrink-0 ${presentation.dotClass}`} aria-hidden="true" />
             <span
-              title={task.health?.healthState ?? presentation.label}
+              title={task.health?.healthState ?? badgeLabel}
               className={`shrink-0 whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none ${presentation.badgeClass}`}
             >
-              {presentation.label}
+              {badgeLabel}
             </span>
             <span className="shrink-0 whitespace-nowrap rounded border border-line-1 bg-surface-1 px-2 py-1 font-mono text-xs font-semibold leading-none text-fg-2">
               task-{task.taskStepIndex}
@@ -283,7 +326,9 @@ export function TaskCapsuleRow({
 
           <div className="ml-auto flex shrink-0 items-center gap-2">
             <div className="flex items-center gap-2 whitespace-nowrap font-mono text-xs font-semibold text-fg-2">
-              <span>Quiet {formatQuietDuration(task.quietDurationMs)}</span>
+              <span>
+                {t("task.quiet", { duration: formatQuietDuration(task.quietDurationMs, t) })}
+              </span>
               <span aria-hidden="true">·</span>
               <span>{formatBytes(task.logBytes)}</span>
               <span aria-hidden="true">·</span>
@@ -297,7 +342,7 @@ export function TaskCapsuleRow({
             >
               {!task.logExists ? (
                 <span className="whitespace-nowrap text-xs font-semibold text-fg-3">
-                  No log yet
+                  {t("task.noLogYet")}
                 </span>
               ) : null}
               <Terminal size={16} aria-hidden="true" />
@@ -335,7 +380,11 @@ export function TaskCapsuleRow({
           {visiblePorts.map((port) => (
             <span
               key={`${port.owningProcess}:${port.localAddress}:${port.localPort}`}
-              title={`${port.localAddress}:${port.localPort} (PID ${port.owningProcess})`}
+              title={t("task.portTooltip", {
+                address: port.localAddress,
+                port: port.localPort,
+                pid: port.owningProcess,
+              })}
               className="whitespace-nowrap rounded border border-status-info-border bg-status-info-bg px-2 py-1 font-mono text-xs font-semibold leading-none text-status-info"
             >
               :{port.localPort}
@@ -344,20 +393,20 @@ export function TaskCapsuleRow({
 
           {extraPortCount > 0 ? (
             <span className="whitespace-nowrap rounded border border-line-1 bg-surface-2 px-2 py-1 font-mono text-xs font-semibold leading-none text-fg-2">
-              +{extraPortCount} ports
+              {t("task.extraPorts", { count: extraPortCount })}
             </span>
           ) : null}
 
           {wakeupNeeded ? (
             <span
-              title={task.health?.wakeupReason ?? "Wakeup Needed"}
+              title={task.health?.wakeupReason ?? t("task.wakeupNeeded")}
               className={`whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none ${
                 isCriticalWakeup
                   ? "border-status-err-border bg-status-err-bg text-status-err"
                   : "border-status-warn-border bg-status-warn-bg text-status-warn"
               }`}
             >
-              Wakeup Needed
+              {t("task.wakeupNeeded")}
             </span>
           ) : null}
 

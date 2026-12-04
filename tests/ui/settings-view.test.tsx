@@ -1,10 +1,13 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_UI_PREFS, type UiPrefs } from "../../src/shared";
-import { SettingsView } from "../../src/ui/components/SettingsView";
+import { resetLocaleRegistryForTests } from "../../src/shared/i18n";
+import { formatValidationErrorCode, SettingsView } from "../../src/ui/components/SettingsView";
+import { I18nProvider } from "../../src/ui/i18n/I18nProvider";
 
 afterEach(() => {
   cleanup();
+  resetLocaleRegistryForTests();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -399,5 +402,185 @@ describe("SettingsView", () => {
       fireEvent.click(screen.getByRole("button", { name: "Confirm Reset Defaults" }));
     });
     expect(onResetPrefs).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders segmented aria-pressed language switcher preserving 5 switches and triggers onUpdatePrefs({ locale })", async () => {
+    const onUpdatePrefs = vi.fn(async () => true);
+
+    render(
+      <SettingsView
+        surface="aux_pane"
+        prefs={makePrefs({ locale: "auto" })}
+        hostLocale="en-US"
+        loading={false}
+        saving={false}
+        loadError={null}
+        saveError={null}
+        onBackToTasks={vi.fn()}
+        onReloadPrefs={vi.fn()}
+        onUpdatePrefs={onUpdatePrefs}
+        onResetPrefs={vi.fn(async () => true)}
+      />,
+    );
+
+    // Language selector must use aria-pressed pills, keeping role="switch" count strictly 5.
+    expect(screen.getAllByRole("switch")).toHaveLength(5);
+
+    const langGroup = screen.getByRole("group", { name: "Display Language" });
+    const autoBtn = within(langGroup).getByRole("button", { name: "Auto (Host)" });
+    const enBtn = within(langGroup).getByRole("button", { name: "English" });
+    const zhBtn = within(langGroup).getByRole("button", { name: "简体中文" });
+
+    expect(autoBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(enBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(zhBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByText("Following host locale (en-US -> English (en))")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(zhBtn);
+    });
+    expect(onUpdatePrefs).toHaveBeenCalledWith({ locale: "zh-CN" });
+  });
+
+  it("renders Chinese labels, host locale hints, and code-mapped validation errors (including INVALID_LOCALE_PREF) under zh-CN", () => {
+    render(
+      <I18nProvider locale="zh-CN">
+        <SettingsView
+          surface="aux_pane"
+          prefs={makePrefs({
+            locale: "invalid_locale!" as UiPrefs["locale"],
+            silenceThresholdMs: 10_000,
+            deadlockConfirmMs: 30_000,
+          })}
+          hostLocale="zh-CN"
+          loading={false}
+          saving={false}
+          loadError={null}
+          saveError={null}
+          onBackToTasks={vi.fn()}
+          onReloadPrefs={vi.fn()}
+          onUpdatePrefs={vi.fn(async () => true)}
+          onResetPrefs={vi.fn(async () => true)}
+        />
+      </I18nProvider>,
+    );
+
+    expect(screen.getAllByRole("switch")).toHaveLength(5);
+    expect(screen.getByRole("heading", { name: "偏好设置" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "界面语言" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "诊断阈值" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "视图与日志默认项" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "源头治理护栏" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "自动升级唤醒模型" })).toBeTruthy();
+    expect(screen.getByText("当前跟随宿主语言（zh-CN -> 简体中文 (zh-CN)）")).toBeTruthy();
+    expect(screen.getByText("语言偏好必须为 'auto' 或受支持的语言代码。")).toBeTruthy();
+
+    const silenceInput = screen.getByLabelText("静默阈值（秒）") as HTMLInputElement;
+    fireEvent.change(silenceInput, { target: { value: "3" } });
+    expect(screen.getByText("静默阈值必须在 5 到 120 秒之间。")).toBeTruthy();
+
+    const taskCooldownInput = screen.getByLabelText("单任务冷却时间（分钟）") as HTMLInputElement;
+    fireEvent.change(taskCooldownInput, { target: { value: "2000" } });
+    expect(screen.getByText("单任务冷却时间必须为 0 到 1440 分钟之间的整数。")).toBeTruthy();
+
+    expect(
+      formatValidationErrorCode("INVALID_LOCALE_PREF", (key) =>
+        key === "settings.validation.INVALID_LOCALE_PREF"
+          ? "语言偏好必须为 'auto' 或受支持的语言代码。"
+          : key,
+      ),
+    ).toBe("语言偏好必须为 'auto' 或受支持的语言代码。");
+  });
+
+  it("renders segmented Model Context Granularity selector preserving 5 switches, persists selection, and displays validation error", async () => {
+    const onUpdatePrefs = vi.fn(async () => true);
+
+    const { rerender } = render(
+      <SettingsView
+        surface="aux_pane"
+        prefs={makePrefs({ contextAttachGranularity: "compact" })}
+        loading={false}
+        saving={false}
+        loadError={null}
+        saveError={null}
+        onBackToTasks={vi.fn()}
+        onReloadPrefs={vi.fn()}
+        onUpdatePrefs={onUpdatePrefs}
+        onResetPrefs={vi.fn(async () => true)}
+      />,
+    );
+
+    expect(screen.getAllByRole("switch")).toHaveLength(5);
+    expect(screen.getByRole("heading", { name: "Model Context Granularity" })).toBeTruthy();
+
+    const granularityGroup = screen.getByRole("group", {
+      name: "Default Model Context Granularity",
+    });
+    const compactBtn = within(granularityGroup).getByRole("button", {
+      name: "Compact (<= 2 KB)",
+    });
+    const withLogTailBtn = within(granularityGroup).getByRole("button", {
+      name: "With Log Tail (<= 6 KB)",
+    });
+
+    expect(compactBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(withLogTailBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Clicking the already active option must not fire a redundant update.
+    await act(async () => {
+      fireEvent.click(compactBtn);
+    });
+    expect(onUpdatePrefs).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.click(withLogTailBtn);
+    });
+    expect(onUpdatePrefs).toHaveBeenCalledWith({ contextAttachGranularity: "with_log_tail" });
+
+    // Invalid persisted granularity surfaces INVALID_CONTEXT_GRANULARITY via formatValidationErrorCode.
+    rerender(
+      <SettingsView
+        surface="aux_pane"
+        prefs={makePrefs({
+          contextAttachGranularity: "invalid_mode" as UiPrefs["contextAttachGranularity"],
+        })}
+        loading={false}
+        saving={false}
+        loadError={null}
+        saveError={null}
+        onBackToTasks={vi.fn()}
+        onReloadPrefs={vi.fn()}
+        onUpdatePrefs={onUpdatePrefs}
+        onResetPrefs={vi.fn(async () => true)}
+      />,
+    );
+    expect(
+      screen.getByText("Context attachment granularity must be 'compact' or 'with_log_tail'."),
+    ).toBeTruthy();
+
+    // zh-CN localization keeps 5 switches and renders translated labels and validation message.
+    rerender(
+      <I18nProvider locale="zh-CN">
+        <SettingsView
+          surface="aux_pane"
+          prefs={makePrefs({
+            contextAttachGranularity: "invalid_mode" as UiPrefs["contextAttachGranularity"],
+          })}
+          loading={false}
+          saving={false}
+          loadError={null}
+          saveError={null}
+          onBackToTasks={vi.fn()}
+          onReloadPrefs={vi.fn()}
+          onUpdatePrefs={onUpdatePrefs}
+          onResetPrefs={vi.fn(async () => true)}
+        />
+      </I18nProvider>,
+    );
+    expect(screen.getAllByRole("switch")).toHaveLength(5);
+    expect(screen.getByRole("heading", { name: "模型上下文附着粒度" })).toBeTruthy();
+    expect(
+      screen.getByText("模型上下文附着粒度必须为 'compact' 或 'with_log_tail'。"),
+    ).toBeTruthy();
   });
 });

@@ -1,5 +1,8 @@
 import path from "node:path";
 import {
+  type AnalyticsClearResult,
+  type AnalyticsQueryRequest,
+  type AnalyticsQueryResult,
   type ConversationRecord,
   DEFAULT_UI_PREFS,
   type FsSessionTelemetry,
@@ -23,6 +26,7 @@ import {
   type UiPrefs,
   type UiPrefsPatch,
 } from "../../shared/index";
+import { HistoryLedger } from "../analytics/index";
 import { StateBridge } from "../bridge/state-bridge";
 import { ConversationClient } from "../conversation/conversation-client";
 import {
@@ -32,6 +36,20 @@ import {
 import { OsProbeCoordinator } from "../diagnostics/probe-coordinator";
 import { createOsProcessProbe, type IOsProcessProbe } from "../probe/index";
 import { createProcessKiller, EscalationManager, type IProcessKiller } from "../rescue/index";
+import {
+  type DeleteRuleInput,
+  type DeleteRuleResult,
+  RulePackStore,
+  type RulesListSnapshot,
+  type SaveLocalRuleInput,
+  type SaveLocalRuleResult,
+  type SaveRulePackInput,
+  type SaveRulePackResult,
+  type TestRulesInput,
+  type TestRulesResult,
+  type ToggleRuleInput,
+  type ToggleRuleResult,
+} from "../rules/index";
 import { resolveDefaultBrainRoot, scanSessionCatalog } from "./brain-scanner";
 import { readLogTailWindow } from "./log-tailer";
 import { fuseTelemetryState } from "./state-fusion";
@@ -55,6 +73,8 @@ export interface TelemetryServiceOptions {
   osProbe?: IOsProcessProbe;
   processKiller?: IProcessKiller;
   escalationManager?: EscalationManager;
+  historyLedger?: HistoryLedger;
+  rulePackStore?: RulePackStore;
   platform?: NodeJS.Platform;
   selfPid?: number;
   nowFn?: () => number;
@@ -205,6 +225,8 @@ export class TelemetryService {
   private readonly probeCoordinator: OsProbeCoordinator;
   private readonly processKiller: IProcessKiller;
   private readonly escalationManager: EscalationManager;
+  private readonly historyLedger: HistoryLedger;
+  private readonly rulePackStore: RulePackStore;
   private readonly explicitSilentThresholdMs?: number;
   private readonly nowFn?: () => number;
 
@@ -213,6 +235,7 @@ export class TelemetryService {
   private cachedSessionCatalogAtMs = 0;
   private startPromise: Promise<void> | null = null;
   private closePromise: Promise<void> | null = null;
+  private bridgePollChain: Promise<void> = Promise.resolve();
   private closed = false;
 
   constructor(options: TelemetryServiceOptions) {
@@ -257,6 +280,18 @@ export class TelemetryService {
     this.escalationManager =
       options.escalationManager ??
       new EscalationManager({
+        dataDir: options.dataDir,
+        nowFn: options.nowFn,
+      });
+    this.historyLedger =
+      options.historyLedger ??
+      new HistoryLedger({
+        dataDir: options.dataDir,
+        nowFn: options.nowFn,
+      });
+    this.rulePackStore =
+      options.rulePackStore ??
+      new RulePackStore({
         dataDir: options.dataDir,
         nowFn: options.nowFn,
       });
@@ -352,6 +387,37 @@ export class TelemetryService {
   }
 
   /**
+   * Serializes `StateBridge.pollEvents()` calls across `getSnapshot()` and `getAnalytics()` so
+   * concurrent callers never race `eventsByteOffset`, partial-line remainder bytes, or log rotation.
+   */
+  private pollAndIngestBridgeEvents(awaitIngest: boolean): Promise<void> {
+    const run = this.bridgePollChain.then(async () => {
+      if (this.closed) {
+        return;
+      }
+      try {
+        const pollResult = await this.stateBridge.pollEvents();
+        if (pollResult.newEvents.length > 0) {
+          const ingestPromise = this.historyLedger
+            .ingestBridgeEvents(pollResult.newEvents)
+            .catch((error: unknown) => {
+              process.stderr.write(
+                `[agy-vitals] HistoryLedger bridge ingest warning: ${String(error)}\n`,
+              );
+            });
+          if (awaitIngest) {
+            await ingestPromise;
+          }
+        }
+      } catch (error: unknown) {
+        process.stderr.write(`[agy-vitals] StateBridge poll warning: ${String(error)}\n`);
+      }
+    });
+    this.bridgePollChain = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
    * Consumes Hook bridge events, probes ConversationService, reconciles local FS telemetry,
    * fuses dual-source state, and atomically persists `< 32 KB` `health-snap.json`.
    */
@@ -360,11 +426,7 @@ export class TelemetryService {
       await this.ensureStarted();
     }
 
-    try {
-      await this.stateBridge.pollEvents();
-    } catch (error: unknown) {
-      process.stderr.write(`[agy-vitals] StateBridge poll warning: ${String(error)}\n`);
-    }
+    await this.pollAndIngestBridgeEvents(false);
 
     let uiPrefs: UiPrefs;
     try {
@@ -377,6 +439,7 @@ export class TelemetryService {
         ? { ...uiPrefs, silenceThresholdMs: this.explicitSilentThresholdMs }
         : uiPrefs;
 
+    const snapshotCapturedAtMs = this.nowFn ? this.nowFn() : Date.now();
     const lsConversations = await this.conversationClient.listConversations({
       pageSize: MAX_ACTIVE_SESSIONS,
       forceProbe: options.forceProbeLs,
@@ -468,7 +531,13 @@ export class TelemetryService {
       process.stderr.write(`[agy-vitals] Escalation evaluation warning: ${String(error)}\n`);
     }
 
+    diagnosed.snapshot.uiPrefs = uiPrefs;
     this.latestSnapshot = diagnosed.snapshot;
+    void this.historyLedger
+      .ingestSnapshotTasks(diagnosed.snapshot.tasks, snapshotCapturedAtMs)
+      .catch((error: unknown) => {
+        process.stderr.write(`[agy-vitals] HistoryLedger task ingest warning: ${String(error)}\n`);
+      });
 
     try {
       const compactHealth = buildCompactHealthSnapshot(diagnosed.snapshot, diagnosed.unreadAlerts);
@@ -528,9 +597,168 @@ export class TelemetryService {
         candidate.conversationId === request.conversationId &&
         candidate.taskKey === request.taskKey,
     );
-    return this.processKiller.killTree({
+    const result = await this.processKiller.killTree({
       request,
       task,
+    });
+    try {
+      await this.historyLedger.recordRescueOutcome(request, task, result);
+    } catch (error: unknown) {
+      process.stderr.write(`[agy-vitals] HistoryLedger rescue outcome warning: ${String(error)}\n`);
+    }
+    return result;
+  }
+
+  /**
+   * Queries aggregated cross-session or current-session reliability analytics from HistoryLedger.
+   * Resolves subagent lineage for `scope === "current"` without scanning historical `steps/`.
+   */
+  async getAnalytics(
+    request: AnalyticsQueryRequest = {},
+    metaConversationId?: string,
+  ): Promise<AnalyticsQueryResult> {
+    // Poll incremental PreToolUse bridge events so manual refresh in InsightsView reflects
+    // newly emitted hook events even while background `vitals_list_tasks` polling is paused.
+    if (!this.closed) {
+      await this.pollAndIngestBridgeEvents(true);
+    }
+
+    const timeWindow = request.timeWindow ?? "7d";
+    const scope = request.scope ?? "current";
+    const explicitIds = (request.conversationIds ?? [])
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+    const requestedId = request.conversationId?.trim() || undefined;
+    const boundId = requestedId ?? (metaConversationId?.trim() || undefined);
+
+    if (scope === "current") {
+      if (explicitIds.length > 0) {
+        return this.historyLedger.query({
+          timeWindow,
+          scope: "current",
+          conversationId: boundId ?? explicitIds[0],
+          conversationIds: explicitIds,
+          topLimit: request.topLimit,
+        });
+      }
+
+      if (!boundId) {
+        return this.historyLedger.query({
+          timeWindow,
+          scope: "current",
+          conversationId: undefined,
+          conversationIds: [],
+          topLimit: request.topLimit,
+        });
+      }
+
+      const resolvedIds = new Set<string>([boundId]);
+      const sessions = this.latestSnapshot?.sessions;
+      if (sessions && sessions.length > 0) {
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (const session of sessions) {
+            const belongs =
+              resolvedIds.has(session.conversationId) ||
+              session.rootConversationId === boundId ||
+              (session.parentConversationId !== undefined &&
+                resolvedIds.has(session.parentConversationId));
+            if (!belongs) {
+              continue;
+            }
+            if (!resolvedIds.has(session.conversationId)) {
+              resolvedIds.add(session.conversationId);
+              changed = true;
+            }
+            for (const subagent of session.subagents) {
+              if (subagent.conversationId && !resolvedIds.has(subagent.conversationId)) {
+                resolvedIds.add(subagent.conversationId);
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+
+      return this.historyLedger.query({
+        timeWindow,
+        scope: "current",
+        conversationId: boundId,
+        conversationIds: [...resolvedIds],
+        topLimit: request.topLimit,
+      });
+    }
+
+    return this.historyLedger.query({
+      timeWindow,
+      scope: "all",
+      topLimit: request.topLimit,
+    });
+  }
+
+  /**
+   * Clears `task-history.jsonl` and persists the `clearedAt` watermark while keeping
+   * `${PLUGIN_DATA}/rescue-audit.jsonl` untouched.
+   */
+  clearAnalytics(): Promise<AnalyticsClearResult> {
+    return this.historyLedger.clear();
+  }
+
+  private async readGovernanceStrictMode(): Promise<boolean> {
+    let uiPrefs: UiPrefs;
+    try {
+      uiPrefs = await this.stateBridge.readUiPrefs();
+    } catch {
+      uiPrefs = buildFallbackUiPrefs();
+    }
+    return uiPrefs.governanceStrictPreToolUse ?? true;
+  }
+
+  /**
+   * Lists built-in read-only rules, persisted custom rule packs, conflicts, and strict governance state.
+   */
+  async listRules(): Promise<RulesListSnapshot> {
+    const strictMode = await this.readGovernanceStrictMode();
+    return this.rulePackStore.listRulesSnapshot(strictMode);
+  }
+
+  /**
+   * Validates and atomically persists a declarative rule pack, returning overwrite preview when needed.
+   */
+  saveRulePack(input: SaveRulePackInput): Promise<SaveRulePackResult> {
+    return this.rulePackStore.saveRulePack(input);
+  }
+
+  /**
+   * Inserts or updates a single rule inside the personal `local-custom` rule pack.
+   */
+  saveLocalRule(input: SaveLocalRuleInput): Promise<SaveLocalRuleResult> {
+    return this.rulePackStore.saveLocalRule(input);
+  }
+
+  /**
+   * Enables or disables a custom rule pack or single rule and recompiles `active-rules.json`.
+   */
+  toggleRule(input: ToggleRuleInput): Promise<ToggleRuleResult> {
+    return this.rulePackStore.toggleRule(input);
+  }
+
+  /**
+   * Deletes a custom rule pack or single rule and recompiles `active-rules.json`.
+   */
+  deleteRule(input: DeleteRuleInput): Promise<DeleteRuleResult> {
+    return this.rulePackStore.deleteRule(input);
+  }
+
+  /**
+   * Runs a zero-side-effect Dry-Run evaluation of a sample command against persisted packs and optional draft rule.
+   */
+  async testRules(input: TestRulesInput): Promise<TestRulesResult> {
+    const strictMode = input.strictMode ?? (await this.readGovernanceStrictMode());
+    return this.rulePackStore.testRules({
+      ...input,
+      strictMode,
     });
   }
 
@@ -603,6 +831,9 @@ export class TelemetryService {
         }
       }
       await this.telemetryWatcher.close();
+      await this.bridgePollChain;
+      await this.historyLedger.close();
+      await this.rulePackStore.close();
     })();
 
     return this.closePromise;

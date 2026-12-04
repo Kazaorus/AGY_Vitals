@@ -1,11 +1,11 @@
 {
   "name": "agy-vitals",
-  "version": "1.0.2",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
   "author": "Kazaorus",
-  "description": "Native Antigravity 2.0 background task diagnostics, subagent lineage monitor, and safe one-click rescue plugin",
+  "description": "Native Antigravity 2.0 background task diagnostics, bilingual UI, context pills, reliability analytics, custom hygiene rule packs, and safe one-click rescue plugin",
   "homepage": "https://github.com/Kazaorus/AGY_Vitals#readme",
   "repository": {
     "type": "git",
@@ -22,7 +22,10 @@
     "windows",
     "process-monitor",
     "subagent",
-    "telemetry"
+    "telemetry",
+    "i18n",
+    "analytics",
+    "rule-packs"
   ],
   "engines": {
     "node": ">=22.22.0"

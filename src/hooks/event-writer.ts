@@ -1,9 +1,7 @@
-import fs from "node:fs";
-import path from "node:path";
 import { BRIDGE_EVENT_MAX_LINE_BYTES, EVENTS_LOG_FILENAME } from "../shared/constants";
 import { redactLogForCopy } from "../shared/redaction";
 import type { BridgeEvent, BridgeEventDecision } from "../shared/types";
-import { readNestedRecord, readNonEmptyString } from "./hook-utils";
+import { fs, path, readNum, readObj, readStr, trimNonEmpty } from "./hook-utils";
 
 const MAX_COMMAND_PREVIEW_CHARS = 512;
 const MAX_ERROR_PREVIEW_CHARS = 256;
@@ -22,25 +20,6 @@ function isObservedHookEventName(value: string): value is ObservedHookEventName 
   );
 }
 
-function readNumberField(
-  obj: Record<string, unknown> | null,
-  keys: readonly string[],
-  integerOnly: boolean,
-): number | undefined {
-  if (obj === null) {
-    return undefined;
-  }
-  for (const key of keys) {
-    const val = obj[key];
-    if (typeof val === "number" && Number.isFinite(val)) {
-      if (integerOnly ? Number.isInteger(val) : val >= 0) {
-        return val;
-      }
-    }
-  }
-  return undefined;
-}
-
 function sanitizeAndTruncate(raw: string, maxChars: number): string {
   const bounded =
     raw.length > MAX_RAW_SLICE_BEFORE_REDACT ? raw.slice(0, MAX_RAW_SLICE_BEFORE_REDACT) : raw;
@@ -56,39 +35,33 @@ export function buildMinimalBridgeEvent(
   parsedStdin: Record<string, unknown> | null,
   hookEventName: string,
   decisionOverride?: BridgeEventDecision,
+  matchedRuleId?: string,
 ): BridgeEvent | null {
   if (!isObservedHookEventName(hookEventName)) {
     return null;
   }
 
-  const toolCall = readNestedRecord(parsedStdin, ["toolCall", "tool_call"]);
-  const toolInput =
-    readNestedRecord(parsedStdin, ["toolInput", "tool_input", "args", "input"]) ??
-    readNestedRecord(toolCall, ["toolInput", "tool_input", "args", "input"]);
-  const toolResult = readNestedRecord(parsedStdin, ["toolResult", "tool_result"]);
-  const errObj = readNestedRecord(parsedStdin, ["error"]) ?? toolResult;
+  const toolCall = readObj([parsedStdin], ["toolCall", "tool_call"]);
+  const toolInput = readObj([parsedStdin, toolCall], ["toolInput", "tool_input", "args", "input"]);
+  const toolResult = readObj([parsedStdin], ["toolResult", "tool_result"]);
+  const errObj = readObj([parsedStdin], ["error"]) ?? toolResult;
 
-  const conversationId = readNonEmptyString(parsedStdin, ["conversationId", "conversation_id"]);
-  const stepIdx = readNumberField(parsedStdin, ["stepIdx", "step_index", "stepIndex"], false);
+  const conversationId = readStr([parsedStdin], ["conversationId", "conversation_id"]);
+  const stepIdx = readNum([parsedStdin], ["stepIdx", "step_index", "stepIndex"]);
   const toolCallId =
-    readNonEmptyString(parsedStdin, ["toolCallId", "tool_call_id"]) ??
-    readNonEmptyString(toolCall, ["id", "toolCallId", "tool_call_id"]);
+    readStr([parsedStdin], ["toolCallId", "tool_call_id"]) ??
+    readStr([toolCall], ["id", "toolCallId", "tool_call_id"]);
   const toolName =
-    readNonEmptyString(parsedStdin, ["toolName", "tool_name"]) ??
-    readNonEmptyString(toolCall, ["name", "toolName", "tool_name"]);
+    readStr([parsedStdin], ["toolName", "tool_name"]) ??
+    readStr([toolCall], ["name", "toolName", "tool_name"]);
   const rawCommand =
-    readNonEmptyString(toolInput, ["CommandLine", "commandLine", "command", "cmd"]) ??
-    readNonEmptyString(parsedStdin, ["commandPreview", "CommandLine", "commandLine", "command"]);
-  const rawCwd =
-    readNonEmptyString(parsedStdin, ["cwd", "Cwd"]) ??
-    readNonEmptyString(toolInput, ["Cwd", "cwd"]);
+    readStr([toolInput], ["CommandLine", "commandLine", "command", "cmd"]) ??
+    readStr([parsedStdin], ["commandPreview", "CommandLine", "commandLine", "command"]);
+  const rawCwd = readStr([parsedStdin, toolInput], ["cwd", "Cwd"]);
   const rawError =
-    readNonEmptyString(parsedStdin, ["error", "errorMessage"]) ??
-    readNonEmptyString(errObj, ["message", "error"]);
+    readStr([parsedStdin], ["error", "errorMessage"]) ?? readStr([errObj], ["message", "error"]);
 
-  let exitCode =
-    readNumberField(parsedStdin, ["exitCode", "exit_code"], true) ??
-    readNumberField(toolResult, ["exitCode", "exit_code"], true);
+  let exitCode = readNum([parsedStdin, toolResult], ["exitCode", "exit_code"], true);
   if (exitCode === undefined && rawError !== undefined) {
     const match = EXIT_CODE_IN_ERROR_RE.exec(rawError);
     if (match) {
@@ -99,9 +72,7 @@ export function buildMinimalBridgeEvent(
     }
   }
 
-  const durationMs =
-    readNumberField(parsedStdin, ["durationMs", "duration_ms"], false) ??
-    readNumberField(toolResult, ["durationMs", "duration_ms"], false);
+  const durationMs = readNum([parsedStdin, toolResult], ["durationMs", "duration_ms"]);
 
   const event: BridgeEvent = {
     schemaVersion: 1,
@@ -109,23 +80,8 @@ export function buildMinimalBridgeEvent(
     hookEventName,
   };
 
-  if (conversationId !== undefined) {
-    event.conversationId = sanitizeAndTruncate(conversationId, 128);
-  }
   if (stepIdx !== undefined) {
     event.stepIdx = stepIdx;
-  }
-  if (toolCallId !== undefined) {
-    event.toolCallId = sanitizeAndTruncate(toolCallId, 128);
-  }
-  if (toolName !== undefined) {
-    event.toolName = sanitizeAndTruncate(toolName, 128);
-  }
-  if (rawCommand !== undefined) {
-    event.commandPreview = sanitizeAndTruncate(rawCommand, MAX_COMMAND_PREVIEW_CHARS);
-  }
-  if (rawCwd !== undefined) {
-    event.cwd = sanitizeAndTruncate(rawCwd, 256);
   }
   if (hookEventName === "PreToolUse") {
     event.decision = decisionOverride ?? "allow";
@@ -136,17 +92,33 @@ export function buildMinimalBridgeEvent(
   if (durationMs !== undefined) {
     event.durationMs = durationMs;
   }
-  if (rawError !== undefined) {
-    event.error = sanitizeAndTruncate(rawError, MAX_ERROR_PREVIEW_CHARS);
+
+  const strFields: Array<[keyof BridgeEvent, string | undefined, number]> = [
+    ["conversationId", conversationId, 128],
+    ["toolCallId", toolCallId, 128],
+    ["toolName", toolName, 128],
+    [
+      "matchedRuleId",
+      hookEventName === "PreToolUse" ? trimNonEmpty(matchedRuleId) : undefined,
+      128,
+    ],
+    ["commandPreview", rawCommand, MAX_COMMAND_PREVIEW_CHARS],
+    ["cwd", rawCwd, 256],
+    ["error", rawError, MAX_ERROR_PREVIEW_CHARS],
+  ];
+  for (const [key, val, limit] of strFields) {
+    if (val !== undefined) {
+      (event as unknown as Record<string, unknown>)[key] = sanitizeAndTruncate(val, limit);
+    }
   }
 
   return event;
 }
 
 function serializeWithinBudget(event: BridgeEvent): string {
-  const fullLine = JSON.stringify(event);
-  if (Buffer.byteLength(fullLine, "utf8") <= MAX_LINE_JSON_BYTES) {
-    return fullLine;
+  let line = JSON.stringify(event);
+  if (Buffer.byteLength(line, "utf8") <= MAX_LINE_JSON_BYTES) {
+    return line;
   }
 
   const trimmed: BridgeEvent = { ...event };
@@ -156,38 +128,41 @@ function serializeWithinBudget(event: BridgeEvent): string {
       trimmed[key] = val.slice(0, 128);
     }
   }
-  const trimmedLine = JSON.stringify(trimmed);
-  if (Buffer.byteLength(trimmedLine, "utf8") <= MAX_LINE_JSON_BYTES) {
-    return trimmedLine;
+  line = JSON.stringify(trimmed);
+  if (Buffer.byteLength(line, "utf8") <= MAX_LINE_JSON_BYTES) {
+    return line;
   }
 
-  const compact: BridgeEvent = {
+  const minimal: BridgeEvent = {
     schemaVersion: 1,
     ts: event.ts,
     hookEventName: event.hookEventName,
-    ...(event.stepIdx !== undefined ? { stepIdx: event.stepIdx } : {}),
-    ...(event.decision !== undefined ? { decision: event.decision } : {}),
-    ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
-    ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
   };
+  if (event.decision !== undefined) {
+    minimal.decision = event.decision;
+  }
+  if (event.matchedRuleId !== undefined) {
+    minimal.matchedRuleId = event.matchedRuleId.slice(0, 128);
+  }
+  if (event.exitCode !== undefined) {
+    minimal.exitCode = event.exitCode;
+  }
+
+  const compact: BridgeEvent = { ...minimal };
+  if (event.stepIdx !== undefined) {
+    compact.stepIdx = event.stepIdx;
+  }
+  if (event.durationMs !== undefined) {
+    compact.durationMs = event.durationMs;
+  }
   for (const key of ["conversationId", "toolCallId", "toolName"] as const) {
     const val = event[key];
     if (val !== undefined) {
       compact[key] = val.slice(0, 64);
     }
   }
-  const compactLine = JSON.stringify(compact);
-  if (Buffer.byteLength(compactLine, "utf8") <= MAX_LINE_JSON_BYTES) {
-    return compactLine;
-  }
-
-  return JSON.stringify({
-    schemaVersion: 1,
-    ts: event.ts,
-    hookEventName: event.hookEventName,
-    ...(event.decision !== undefined ? { decision: event.decision } : {}),
-    ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
-  } satisfies BridgeEvent);
+  line = JSON.stringify(compact);
+  return Buffer.byteLength(line, "utf8") <= MAX_LINE_JSON_BYTES ? line : JSON.stringify(minimal);
 }
 
 /**

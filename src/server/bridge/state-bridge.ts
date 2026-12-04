@@ -12,6 +12,7 @@ import {
   isBridgeEvent,
   isHealthSnapshot,
   isUiPrefs,
+  isWellFormedLocaleCode,
   normalizeUiPrefs,
   UI_PREFS_FILENAME,
   type UiPrefs,
@@ -355,10 +356,27 @@ export class StateBridge {
     try {
       const raw = await fs.readFile(this.uiPrefsPath, "utf8");
       const parsed: unknown = JSON.parse(raw);
-      if (!isUiPrefs(parsed)) {
-        return buildDefaultUiPrefs();
+      if (isUiPrefs(parsed)) {
+        return normalizeUiPrefs(parsed);
       }
-      return normalizeUiPrefs(parsed);
+      // Gracefully sanitize an unregistered well-formed persisted locale (e.g., from a
+      // previously loaded 3rd-party pack) back to "auto" without discarding other settings.
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        !Array.isArray(parsed) &&
+        "locale" in parsed &&
+        isWellFormedLocaleCode((parsed as { locale?: unknown }).locale)
+      ) {
+        const sanitized: Record<string, unknown> = {
+          ...(parsed as Record<string, unknown>),
+          locale: "auto",
+        };
+        if (isUiPrefs(sanitized)) {
+          return normalizeUiPrefs(sanitized);
+        }
+      }
+      return buildDefaultUiPrefs();
     } catch {
       return buildDefaultUiPrefs();
     }

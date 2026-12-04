@@ -36,6 +36,36 @@ export function canDirectWakeupTask({
   return hostBoundSessionIds.has(taskConversationId);
 }
 
+export interface DirectAttachContextParams {
+  surfaceCaps: Pick<SurfaceCapabilities, "canUpdateModelContext">;
+  focusSource?: SessionFocusSource;
+  hostBoundSessionIds: ReadonlySet<string> | null | undefined;
+  targetConversationIds: readonly string[];
+}
+
+/**
+ * Returns true ONLY when the surface supports `updateModelContext`, the host explicitly
+ * confirmed session binding (`focusSource === "host"`), and all target conversation IDs
+ * belong to that host-bound session tree.
+ */
+export function canDirectAttachContext({
+  surfaceCaps,
+  focusSource,
+  hostBoundSessionIds,
+  targetConversationIds,
+}: DirectAttachContextParams): boolean {
+  if (!surfaceCaps.canUpdateModelContext || focusSource !== "host") {
+    return false;
+  }
+  if (!hostBoundSessionIds || hostBoundSessionIds.size === 0) {
+    return false;
+  }
+  if (targetConversationIds.length === 0) {
+    return false;
+  }
+  return targetConversationIds.every((id) => hostBoundSessionIds.has(id));
+}
+
 /**
  * Centralized capability gate resolving surface-safe interactive permissions.
  * The global surface strictly disables all conversation-bound actions (D-08),

@@ -1,5 +1,7 @@
 import { Bot, ChevronDown, ChevronRight } from "lucide-react";
 import type { LineageNode } from "../../shared";
+import type { I18nTranslator } from "../../shared/i18n";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface SubagentNodeRowProps {
   node: LineageNode;
@@ -18,14 +20,17 @@ function getNodeStatusDotClass(node: LineageNode): string {
   return "inline-block h-2 w-2 shrink-0 rounded-full bg-fg-3";
 }
 
-function formatSummaryLabel(node: LineageNode): string {
+function formatSummaryLabel(node: LineageNode, t: I18nTranslator): string {
   if (node.isAliveEmptySubagent) {
-    return "Active · no shell tasks";
+    return t("subagent.activeNoShell");
   }
   if (node.subtreeTotalTaskCount === 0) {
-    return "Past subagent";
+    return t("subagent.pastSubagent");
   }
-  return `${node.subtreeActiveTaskCount} active · ${node.subtreeTerminalTaskCount} done`;
+  return t("subagent.summaryCounts", {
+    active: node.subtreeActiveTaskCount,
+    done: node.subtreeTerminalTaskCount,
+  });
 }
 
 /**
@@ -38,10 +43,11 @@ export function SubagentNodeRow({
   onToggle,
   collapsible = true,
 }: SubagentNodeRowProps) {
+  const { t } = useI18n();
   const roleLabel = node.subagent?.role?.trim() || node.title || node.conversationId;
   const typeName = node.subagent?.typeName?.trim();
   const dotClass = getNodeStatusDotClass(node);
-  const summaryLabel = formatSummaryLabel(node);
+  const summaryLabel = formatSummaryLabel(node, t);
 
   const containerTone = node.hasPendingApprovalInSubtree
     ? "border-status-warn bg-[var(--color-optical-approval-tint,var(--color-status-warn-bg))]"
@@ -83,7 +89,7 @@ export function SubagentNodeRow({
         {node.subtreePendingApprovalCount > 0 ? (
           <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-status-warn-border bg-status-warn-bg px-2 py-1 text-xs font-semibold leading-none text-status-warn">
             <span className="vitals-dot-approval" aria-hidden="true" />
-            <span>Approval Needed ({node.subtreePendingApprovalCount})</span>
+            <span>{t("lineage.approvalNeeded", { count: node.subtreePendingApprovalCount })}</span>
           </span>
         ) : null}
 

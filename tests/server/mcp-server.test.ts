@@ -20,6 +20,7 @@ import {
   isResetEscalationResult,
   isTelemetrySnapshot,
   MAX_MODEL_DIAGNOSTICS_BYTES,
+  MAX_RULES_PAYLOAD_BYTES,
   MCP_TOOL_NAMES,
   PLUGIN_DISPLAY_NAME,
 } from "../../src/shared/index";
@@ -140,11 +141,11 @@ describe("AGY Vitals MCP server end-to-end", () => {
     expect("text" in readV2.contents[0] ? readV2.contents[0].text : "").toContain("Override v2");
   });
 
-  it("registers all 14 tools (4 model-visible + 10 app-only) with strict visibility and entrypoint isolation", async () => {
+  it("registers all 22 tools (4 model-visible + 18 app-only) with strict visibility and entrypoint isolation", async () => {
     const { client } = await createConnectedFixture();
     const { tools } = await client.listTools();
 
-    expect(tools).toHaveLength(14);
+    expect(tools).toHaveLength(22);
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
 
     const openSession = byName.get(MCP_TOOL_NAMES.OPEN_SESSION);
@@ -193,6 +194,14 @@ describe("AGY Vitals MCP server end-to-end", () => {
       MCP_TOOL_NAMES.RESCUE_KILL_TREE,
       MCP_TOOL_NAMES.RECORD_ESCALATION,
       MCP_TOOL_NAMES.RESET_ESCALATION,
+      MCP_TOOL_NAMES.GET_ANALYTICS,
+      MCP_TOOL_NAMES.CLEAR_ANALYTICS,
+      MCP_TOOL_NAMES.LIST_RULES,
+      MCP_TOOL_NAMES.SAVE_RULE_PACK,
+      MCP_TOOL_NAMES.SAVE_LOCAL_RULE,
+      MCP_TOOL_NAMES.TOGGLE_RULE,
+      MCP_TOOL_NAMES.DELETE_RULE,
+      MCP_TOOL_NAMES.TEST_RULES,
     ] as const;
 
     for (const toolName of appOnlyNames) {
@@ -467,5 +476,325 @@ describe("AGY Vitals MCP server end-to-end", () => {
       expect(overrideAttemptResult.structuredContent.focusSource).toBe("pinned");
       expect(overrideAttemptResult.structuredContent.focusedConversationId).toBe(convB);
     }
+  });
+
+  it("manages rule packs end-to-end via 6 app-only Phase 10 MCP tools and enforces Zod v4 bounds", async () => {
+    const { client, config } = await createConnectedFixture();
+
+    const samplePackV1 = {
+      schemaVersion: 1 as const,
+      id: "cli-safety",
+      name: "CLI Safety Pack",
+      version: "1.0.0",
+      enabled: true,
+      rules: [
+        {
+          id: "pip-prompt",
+          enabled: true,
+          matcher: "commandPrefix" as const,
+          pattern: "pip install",
+          severity: "warn" as const,
+          message: "Use --no-input with pip install.",
+        },
+        {
+          id: "npm-hint",
+          enabled: true,
+          matcher: "commandPrefix" as const,
+          pattern: "npm init",
+          severity: "hint" as const,
+          message: "Use npm init -y.",
+        },
+      ],
+    };
+
+    const saveV1 = await client.callTool({
+      name: MCP_TOOL_NAMES.SAVE_RULE_PACK,
+      arguments: { packJson: JSON.stringify(samplePackV1) },
+    });
+    expect(saveV1.isError).not.toBe(true);
+    expect(saveV1.structuredContent).toMatchObject({
+      ok: true,
+      activeRuleCount: 1,
+    });
+
+    // Duplicate packId without confirmOverwrite returns preview and preserves v1 on disk.
+    const samplePackV2 = {
+      ...samplePackV1,
+      version: "2.0.0",
+      rules: [
+        ...samplePackV1.rules,
+        {
+          id: "block-rm",
+          enabled: true,
+          matcher: "substring" as const,
+          pattern: "rm -rf /",
+          severity: "deny" as const,
+          message: "Refuse root deletion.",
+        },
+      ],
+    };
+    const previewRes = await client.callTool({
+      name: MCP_TOOL_NAMES.SAVE_RULE_PACK,
+      arguments: { pack: samplePackV2 },
+    });
+    expect(previewRes.isError).not.toBe(true);
+    expect(previewRes.structuredContent).toMatchObject({
+      ok: false,
+      requiresOverwriteConfirm: true,
+      overwritePreview: {
+        packId: "cli-safety",
+        existingVersion: "1.0.0",
+        incomingVersion: "2.0.0",
+        existingRuleCount: 2,
+        incomingRuleCount: 3,
+      },
+    });
+
+    const saveV2 = await client.callTool({
+      name: MCP_TOOL_NAMES.SAVE_RULE_PACK,
+      arguments: { pack: samplePackV2, confirmOverwrite: true },
+    });
+    expect(saveV2.isError).not.toBe(true);
+    expect(saveV2.structuredContent).toMatchObject({
+      ok: true,
+      activeRuleCount: 2,
+    });
+
+    // ReDoS regex must be rejected with structured validation issue.
+    const redosRes = await client.callTool({
+      name: MCP_TOOL_NAMES.SAVE_RULE_PACK,
+      arguments: {
+        pack: {
+          ...samplePackV1,
+          id: "redos-pack",
+          rules: [
+            {
+              id: "catastrophic",
+              enabled: true,
+              matcher: "regex",
+              pattern: "(a+)+",
+              severity: "deny",
+              message: "Bad regex.",
+            },
+          ],
+        },
+      },
+    });
+    expect(redosRes.isError).not.toBe(true);
+    expect(redosRes.structuredContent).toMatchObject({
+      ok: false,
+      issues: [expect.objectContaining({ errorCode: "REGEX_NESTED_QUANTIFIER" })],
+    });
+
+    // Save a local rule via vitals_save_local_rule.
+    const saveLocal = await client.callTool({
+      name: MCP_TOOL_NAMES.SAVE_LOCAL_RULE,
+      arguments: {
+        rule: {
+          id: "warn-yarn-init",
+          enabled: true,
+          matcher: "commandPrefix",
+          pattern: "yarn init",
+          severity: "warn",
+          message: "Pass -y to yarn init.",
+        },
+      },
+    });
+    expect(saveLocal.isError).not.toBe(true);
+    expect(saveLocal.structuredContent).toMatchObject({
+      ok: true,
+      activeRuleCount: 3,
+    });
+
+    // List rules snapshot.
+    const listRes = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_RULES,
+      arguments: {},
+    });
+    expect(listRes.isError).not.toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(listRes), "utf8")).toBeLessThan(
+      MAX_RULES_PAYLOAD_BYTES,
+    );
+    expect(listRes.structuredContent).toMatchObject({
+      activeRuleCount: 3,
+      totalCustomRuleCount: 4,
+      governanceStrictPreToolUse: true,
+    });
+    const listStructured = listRes.structuredContent as {
+      builtinRules: unknown[];
+      packs: Array<{ id: string }>;
+    };
+    expect(listStructured.builtinRules).toHaveLength(5);
+    expect(listStructured.packs.map((p) => p.id)).toEqual(["cli-safety", "local-custom"]);
+
+    // Toggle rule off and confirm active-rules.json updates.
+    const toggleRes = await client.callTool({
+      name: MCP_TOOL_NAMES.TOGGLE_RULE,
+      arguments: { packId: "cli-safety", ruleId: "block-rm", enabled: false },
+    });
+    expect(toggleRes.isError).not.toBe(true);
+    expect(toggleRes.structuredContent).toMatchObject({
+      ok: true,
+      activeRuleCount: 2,
+    });
+    const activeJson = JSON.parse(
+      await fs.readFile(path.join(config.dataDir, "active-rules.json"), "utf8"),
+    ) as { d: unknown[]; w: unknown[] };
+    expect(activeJson.d).toHaveLength(0);
+    expect(activeJson.w).toHaveLength(2);
+
+    // Dry-run testRules with hint + unsaved draftRule.
+    const testRes = await client.callTool({
+      name: MCP_TOOL_NAMES.TEST_RULES,
+      arguments: {
+        command: "npm init",
+        draftRule: {
+          id: "draft-npm-warn",
+          enabled: true,
+          matcher: "commandPrefix",
+          pattern: "npm init",
+          severity: "warn",
+          message: "Draft warn on npm init.",
+        },
+      },
+    });
+    expect(testRes.isError).not.toBe(true);
+    expect(testRes.structuredContent).toMatchObject({
+      ok: true,
+      decision: "warn",
+      matchedRuleId: "local-custom/draft-npm-warn",
+      hintMatches: [expect.objectContaining({ fullId: "cli-safety/npm-hint" })],
+    });
+
+    // Delete single rule and entire pack.
+    const delRule = await client.callTool({
+      name: MCP_TOOL_NAMES.DELETE_RULE,
+      arguments: { packId: "cli-safety", ruleId: "pip-prompt" },
+    });
+    expect(delRule.isError).not.toBe(true);
+    expect(delRule.structuredContent).toMatchObject({
+      ok: true,
+      deletedPack: false,
+      activeRuleCount: 1,
+    });
+
+    const delPack = await client.callTool({
+      name: MCP_TOOL_NAMES.DELETE_RULE,
+      arguments: { packId: "cli-safety" },
+    });
+    expect(delPack.isError).not.toBe(true);
+    expect(delPack.structuredContent).toMatchObject({
+      ok: true,
+      deletedPack: true,
+      activeRuleCount: 1,
+    });
+
+    // Zod v4 boundary rejections (oversized command, oversized packJson, invalid packId).
+    const longCmdRes = await client.callTool({
+      name: MCP_TOOL_NAMES.TEST_RULES,
+      arguments: { command: "x".repeat(4_097) },
+    });
+    expect(longCmdRes.isError).toBe(true);
+
+    const longJsonRes = await client.callTool({
+      name: MCP_TOOL_NAMES.SAVE_RULE_PACK,
+      arguments: { packJson: " ".repeat(131_073) },
+    });
+    expect(longJsonRes.isError).toBe(true);
+
+    const badTraversalIdRes = await client.callTool({
+      name: MCP_TOOL_NAMES.TOGGLE_RULE,
+      arguments: { packId: "../evil", enabled: false },
+    });
+    expect(badTraversalIdRes.isError).toBe(true);
+
+    const reservedWinIdRes = await client.callTool({
+      name: MCP_TOOL_NAMES.DELETE_RULE,
+      arguments: { packId: "con" },
+    });
+    expect(reservedWinIdRes.isError).not.toBe(true);
+    expect(reservedWinIdRes.structuredContent).toMatchObject({
+      ok: false,
+      errorCode: "INVALID_SLUG",
+    });
+  });
+
+  it("keeps LIST_RULES, TOGGLE_RULE, and DELETE_RULE under MAX_RULES_PAYLOAD_BYTES across 200 chained commandPrefix rules (CR-02)", async () => {
+    const { client } = await createConnectedFixture();
+
+    // 4 valid packs x 50 chained commandPrefix rules = 200 total rules (19,900 O(N^2) prefix_shadow pairs).
+    for (let pIdx = 0; pIdx < 4; pIdx += 1) {
+      const pack = {
+        schemaVersion: 1,
+        id: `chain-pack-${pIdx}`,
+        name: `Chained Pack ${pIdx}`,
+        version: "1.0.0",
+        enabled: true,
+        rules: Array.from({ length: 50 }, (_, rIdx) => {
+          const depth = pIdx * 50 + rIdx + 1;
+          const pattern = Array.from({ length: depth }, (__, t) => `k${t}`).join(" ");
+          return {
+            id: `chain-rule-${rIdx}`,
+            enabled: true,
+            matcher: "commandPrefix",
+            pattern: pattern.slice(0, 256),
+            severity: rIdx % 2 === 0 ? "deny" : "warn",
+            message: `Chained rule ${depth} guard message.`,
+          };
+        }),
+      };
+      const saveRes = await client.callTool({
+        name: MCP_TOOL_NAMES.SAVE_RULE_PACK,
+        arguments: { pack },
+      });
+      expect(saveRes.isError).not.toBe(true);
+      expect(saveRes.structuredContent).toMatchObject({ ok: true });
+      expect(Buffer.byteLength(JSON.stringify(saveRes), "utf8")).toBeLessThan(
+        MAX_RULES_PAYLOAD_BYTES,
+      );
+    }
+
+    const listRes = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_RULES,
+      arguments: {},
+    });
+    expect(listRes.isError).not.toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(listRes), "utf8")).toBeLessThan(
+      MAX_RULES_PAYLOAD_BYTES,
+    );
+    expect(listRes.structuredContent).toMatchObject({
+      totalCustomRuleCount: 200,
+      conflictsTruncated: true,
+    });
+    const listSc = listRes.structuredContent as {
+      conflicts: unknown[];
+      totalConflictCount: number;
+    };
+    expect(listSc.conflicts.length).toBeLessThanOrEqual(100);
+    expect(listSc.totalConflictCount).toBeGreaterThan(100);
+
+    const toggleRes = await client.callTool({
+      name: MCP_TOOL_NAMES.TOGGLE_RULE,
+      arguments: { packId: "chain-pack-3", ruleId: "chain-rule-0", enabled: false },
+    });
+    expect(toggleRes.isError).not.toBe(true);
+    expect(toggleRes.structuredContent).toMatchObject({ ok: true });
+    expect(Buffer.byteLength(JSON.stringify(toggleRes), "utf8")).toBeLessThan(
+      MAX_RULES_PAYLOAD_BYTES,
+    );
+
+    const deleteRes = await client.callTool({
+      name: MCP_TOOL_NAMES.DELETE_RULE,
+      arguments: { packId: "chain-pack-3" },
+    });
+    expect(deleteRes.isError).not.toBe(true);
+    expect(deleteRes.structuredContent).toMatchObject({
+      ok: true,
+      deletedPackId: "chain-pack-3",
+      deletedPack: true,
+    });
+    expect(Buffer.byteLength(JSON.stringify(deleteRes), "utf8")).toBeLessThan(
+      MAX_RULES_PAYLOAD_BYTES,
+    );
   });
 });

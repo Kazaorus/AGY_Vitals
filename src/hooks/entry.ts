@@ -1,6 +1,3 @@
-import type * as NodeCrypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import { HOOK_PROBE_FILENAME, PROBED_ENV_KEYS } from "../shared/constants";
 import { redactUserPaths } from "../shared/redaction";
 import type {
@@ -11,6 +8,7 @@ import type {
 } from "../shared/types";
 import { renderInvocationZeroTokenAlerts } from "./alert-renderer";
 import { appendBridgeEventSync, buildMinimalBridgeEvent } from "./event-writer";
+import { fs, isPlainRecord, path, trimNonEmpty } from "./hook-utils";
 import { evaluatePreToolGovernance } from "./pre-tool-governance";
 import { writeHookProbeAtomicSync } from "./probe-writer";
 import { evaluateStopGuard } from "./stop-guard";
@@ -22,66 +20,37 @@ export interface HookEntryResult {
   eventAppended?: boolean;
 }
 
-interface ParsedHookStdin {
+function parseStdinPayload(stdinRaw: string): {
   hookEventName: string;
   payload: Record<string, unknown> | null;
-}
-
-function parseStdinPayload(stdinRaw: string): ParsedHookStdin {
-  const trimmed = stdinRaw.trim();
-  if (trimmed.length === 0) {
-    return { hookEventName: "Unknown", payload: null };
-  }
-
+} {
   try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      const record = parsed as Record<string, unknown>;
-      const rawName = record.hookEventName;
-      const hookEventName =
-        typeof rawName === "string" && rawName.trim().length > 0 ? rawName.trim() : "Unknown";
-      return { hookEventName, payload: record };
+    const trimmed = stdinRaw.trim();
+    const parsed: unknown = trimmed ? JSON.parse(trimmed) : null;
+    if (isPlainRecord(parsed)) {
+      return {
+        hookEventName: trimNonEmpty(parsed.hookEventName) ?? "Unknown",
+        payload: parsed,
+      };
     }
   } catch {
     // Fail-open on malformed JSON stdin.
   }
-
   return { hookEventName: "Unknown", payload: null };
 }
 
 function computeElapsedMs(startNs: bigint): number {
   const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
-  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) {
-    return 0;
-  }
-  return Number(elapsedMs.toFixed(3));
-}
-
-function makeEnvEntry(
-  key: ProbedEnvKey,
-  status: "present" | "missing",
-  length: number,
-  preview: string,
-  redacted: boolean,
-): RedactedEnvEntry {
-  return { key, status, length, preview, redacted };
+  return Number.isFinite(elapsedMs) && elapsedMs >= 0 ? Number(elapsedMs.toFixed(3)) : 0;
 }
 
 function hashTokenPrefix(token: string): string {
   try {
-    const cryptoMod = (
-      typeof require === "function"
-        ? require("node:crypto")
-        : process.getBuiltinModule("node:crypto")
-    ) as typeof NodeCrypto | undefined;
-    if (cryptoMod && typeof cryptoMod.createHash === "function") {
-      const digest = cryptoMod.createHash("sha256").update(token).digest("hex").slice(0, 8);
-      return `sha256:${digest}`;
-    }
+    const cryptoMod = process.getBuiltinModule("node:crypto") as typeof import("node:crypto");
+    return `sha256:${cryptoMod.createHash("sha256").update(token).digest("hex").slice(0, 8)}`;
   } catch {
-    // Fail-open if node:crypto is unavailable in a restricted runtime.
+    return "sha256:00000000";
   }
-  return "sha256:00000000";
 }
 
 function buildHookRedactedEnvRecord(
@@ -90,30 +59,25 @@ function buildHookRedactedEnvRecord(
   const record = {} as Record<ProbedEnvKey, RedactedEnvEntry>;
   for (const key of PROBED_ENV_KEYS) {
     const trimmed = envSource[key]?.trim() ?? "";
-    if (trimmed.length === 0) {
-      record[key] = makeEnvEntry(key, "missing", 0, "missing", key !== "ANTIGRAVITY_LS_ADDRESS");
-      continue;
+    let status: "present" | "missing" = "present";
+    let preview = "";
+    let redacted = true;
+
+    if (!trimmed) {
+      status = "missing";
+      preview = "missing";
+      redacted = key !== "ANTIGRAVITY_LS_ADDRESS";
+    } else if (key === "ANTIGRAVITY_CSRF_TOKEN") {
+      preview = hashTokenPrefix(trimmed);
+    } else if (key !== "ANTIGRAVITY_LS_ADDRESS") {
+      preview = redactUserPaths(trimmed);
+    } else {
+      const m = /^([A-Za-z][A-Za-z0-9+.-]*:\/\/)?([^/@\s]+@)(.+)$/.exec(trimmed);
+      preview = redactUserPaths(m ? `${m[1] ?? ""}${m[3]}` : trimmed);
+      redacted = m !== null;
     }
 
-    if (key === "ANTIGRAVITY_CSRF_TOKEN") {
-      record[key] = makeEnvEntry(key, "present", trimmed.length, hashTokenPrefix(trimmed), true);
-      continue;
-    }
-
-    if (key !== "ANTIGRAVITY_LS_ADDRESS") {
-      record[key] = makeEnvEntry(key, "present", trimmed.length, redactUserPaths(trimmed), true);
-      continue;
-    }
-
-    const strippedMatch = /^([A-Za-z][A-Za-z0-9+.-]*:\/\/)?([^/@\s]+@)(.+)$/.exec(trimmed);
-    const sanitized = strippedMatch ? `${strippedMatch[1] ?? ""}${strippedMatch[3]}` : trimmed;
-    record[key] = makeEnvEntry(
-      key,
-      "present",
-      trimmed.length,
-      redactUserPaths(sanitized),
-      strippedMatch !== null,
-    );
+    record[key] = { key, status, length: trimmed.length, preview, redacted };
   }
   return record;
 }
@@ -129,6 +93,7 @@ function executeHookEntry(
 
   let stdout = "{}";
   let preDecision: BridgeEventDecision | undefined;
+  let preMatchedRuleId: string | undefined;
 
   if (hookEventName === "PreToolUse") {
     stdout = '{"decision":"allow"}';
@@ -136,6 +101,7 @@ function executeHookEntry(
       const outcome = evaluatePreToolGovernance(payload, pluginDataDir);
       stdout = JSON.stringify(outcome.stdoutObj);
       preDecision = outcome.decision;
+      preMatchedRuleId = outcome.matchedRule;
     } catch {
       stdout = '{"decision":"allow"}';
       preDecision = "allow";
@@ -191,15 +157,14 @@ function executeHookEntry(
   }
 
   let eventAppended = false;
-  if (
-    pluginDataDir.length > 0 &&
-    (hookEventName === "SessionStart" ||
-      hookEventName === "PreInvocation" ||
-      hookEventName === "PreToolUse" ||
-      hookEventName === "PostToolUse")
-  ) {
+  if (pluginDataDir.length > 0) {
     try {
-      const bridgeEvent = buildMinimalBridgeEvent(payload, hookEventName, preDecision);
+      const bridgeEvent = buildMinimalBridgeEvent(
+        payload,
+        hookEventName,
+        preDecision,
+        preMatchedRuleId,
+      );
       if (bridgeEvent !== null) {
         eventAppended = appendBridgeEventSync(pluginDataDir, bridgeEvent);
       }
@@ -220,20 +185,10 @@ export function runHookEntry(
   stdinRaw: string,
   env: NodeJS.ProcessEnv = process.env,
 ): HookEntryResult {
-  const result = executeHookEntry(stdinRaw, env, false);
-  return {
-    stdout: result.stdout,
-    snapshot: result.snapshot as HookProbeSnapshot,
-    written: result.written,
-    eventAppended: result.eventAppended,
-  };
+  return executeHookEntry(stdinRaw, env, false) as HookEntryResult;
 }
 
-function isDirectCjsExecution(): boolean {
-  return typeof require !== "undefined" && typeof module !== "undefined" && require.main === module;
-}
-
-if (isDirectCjsExecution()) {
+if (typeof require !== "undefined" && typeof module !== "undefined" && require.main === module) {
   try {
     let stdinRaw = "";
     try {

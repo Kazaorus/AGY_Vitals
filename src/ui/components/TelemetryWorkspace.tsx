@@ -1,10 +1,18 @@
-import { Activity, AlertTriangle, Filter, RefreshCw, X } from "lucide-react";
+import { Activity, AlertTriangle, Copy, Filter, Paperclip, RefreshCw, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   buildLineageForest,
+  buildSessionAlertsContextAttachment,
+  buildTaskContextAttachment,
   buildWakeupPrompt,
+  CONTEXT_ATTACH_LOG_TAIL_CONCURRENCY,
+  CONTEXT_ATTACH_SESSION_MAX_ALERTS,
+  type ContextAttachmentGranularity,
   collectForestTasks,
   computeHealthFilterCounts,
+  computeSessionAlertsContextFingerprint,
+  computeTaskContextFingerprint,
+  DEFAULT_UI_PREFS,
   type EscalationCandidate,
   type EscalationSnapshotState,
   filterLineageForest,
@@ -28,22 +36,35 @@ import {
   type RescueKillTreeResult,
   type ResetEscalationResult,
   type SurfaceType,
+  selectAndSortSessionAlertTasks,
   type TelemetrySnapshot,
   type TelemetryTask,
 } from "../../shared";
 import {
+  canDirectAttachContext,
   canDirectWakeupTask,
   resolveSurfaceCapabilities,
   type SurfaceCapabilities,
 } from "../bridge/capabilities";
 import { copyTextWithFallback } from "../bridge/clipboard";
-import type { OpenRawLogResult, SendWakeupResult } from "../bridge/use-mcp-app";
+import type {
+  OpenRawLogResult,
+  SendWakeupResult,
+  UpdateModelContextResult,
+} from "../bridge/use-mcp-app";
 import { useSpinningIcon } from "../hooks/use-spinning-icon";
+import { useI18n } from "../i18n/I18nProvider";
+import { AttachedContextPillBar, type AttachedContextPillState } from "./AttachedContextPillBar";
 import { AutoEscalateBanner } from "./AutoEscalateBanner";
 import { GlobalFilterBar, type GlobalSessionOption } from "./GlobalFilterBar";
 import { KillConfirmBar } from "./KillConfirmBar";
 import { formatSessionHeaderLabel, LineageTree } from "./LineageTree";
-import { TaskActionBar, type WakeupActionFeedback } from "./TaskActionBar";
+import type { ClipboardFallbackKind, DrawerClipboardFallback } from "./LiveLogDrawer";
+import {
+  type AttachActionFeedback,
+  TaskActionBar,
+  type WakeupActionFeedback,
+} from "./TaskActionBar";
 import { TaskCapsuleRow } from "./TaskCapsuleRow";
 import { TelemetrySummaryBar } from "./TelemetrySummaryBar";
 
@@ -57,7 +78,7 @@ export interface TelemetryDrawerRenderOptions {
   copiedJsonFeedback: boolean;
   canOpenRawLog: boolean;
   onOpenRawLog: () => void;
-  clipboardFallback: { label: string; text: string } | null;
+  clipboardFallback: DrawerClipboardFallback | null;
   onDismissClipboardFallback: () => void;
 }
 
@@ -88,6 +109,11 @@ export interface TelemetryWorkspaceProps {
   onPinSessionChange?: (sessionId: string) => void;
   drawerContentTaskId?: string | null;
   drawerContentText?: string;
+  defaultContextGranularity?: ContextAttachmentGranularity;
+  attachedContext?: AttachedContextPillState | null;
+  onAttachedContextChange?: (next: AttachedContextPillState | null) => void;
+  onUpdateModelContext?: (text: string) => Promise<UpdateModelContextResult>;
+  onClearModelContext?: () => Promise<UpdateModelContextResult>;
 }
 
 const WIDE_GLOBAL_BREAKPOINT_PX = 800;
@@ -102,6 +128,7 @@ interface WorkspaceNotice {
 }
 
 interface ClipboardFallbackState {
+  kind: ClipboardFallbackKind;
   label: string;
   text: string;
   taskId?: string;
@@ -223,7 +250,13 @@ export function TelemetryWorkspace({
   onPinSessionChange,
   drawerContentTaskId = null,
   drawerContentText = "",
+  defaultContextGranularity = DEFAULT_UI_PREFS.contextAttachGranularity,
+  attachedContext: attachedContextProp,
+  onAttachedContextChange,
+  onUpdateModelContext,
+  onClearModelContext,
 }: TelemetryWorkspaceProps) {
+  const { t } = useI18n();
   const [showAllInline, setShowAllInline] = useState(false);
   const [scopeMode, setScopeMode] = useState<"focused" | "all">("focused");
   const [localPinnedSessionId, setLocalPinnedSessionId] = useState<string>("");
@@ -263,11 +296,40 @@ export function TelemetryWorkspace({
   const [workspaceNotice, setWorkspaceNotice] = useState<WorkspaceNotice | null>(null);
   const [clipboardFallback, setClipboardFallback] = useState<ClipboardFallbackState | null>(null);
 
+  // Phase 8 model context pill state & anti-race sequence token
+  const [localAttachedContext, setLocalAttachedContext] = useState<AttachedContextPillState | null>(
+    null,
+  );
+  const isControlledAttachedContext = attachedContextProp !== undefined;
+  const attachedContext = isControlledAttachedContext ? attachedContextProp : localAttachedContext;
+  const [attachingTargetKey, setAttachingTargetKey] = useState<string | null>(null);
+  const [attachFeedback, setAttachFeedback] = useState<{
+    taskId: string;
+    kind: AttachActionFeedback;
+  } | null>(null);
+
   const triggerRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const markdownCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jsonCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wakeupFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const attachFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const attachRequestSeqRef = useRef(0);
+  const attachedContextRef = useRef<AttachedContextPillState | null>(attachedContext);
+  attachedContextRef.current = attachedContext;
+
+  const setAttachedContext = useCallback(
+    (next: AttachedContextPillState | null) => {
+      attachedContextRef.current = next;
+      if (onAttachedContextChange) {
+        onAttachedContextChange(next);
+      }
+      if (!isControlledAttachedContext) {
+        setLocalAttachedContext(next);
+      }
+    },
+    [isControlledAttachedContext, onAttachedContextChange],
+  );
 
   const { spinning: refreshSpinning, onAnimationIteration: handleRefreshAnimationIteration } =
     useSpinningIcon(refreshing);
@@ -277,6 +339,7 @@ export function TelemetryWorkspace({
       if (markdownCopyTimerRef.current !== null) clearTimeout(markdownCopyTimerRef.current);
       if (jsonCopyTimerRef.current !== null) clearTimeout(jsonCopyTimerRef.current);
       if (wakeupFeedbackTimerRef.current !== null) clearTimeout(wakeupFeedbackTimerRef.current);
+      if (attachFeedbackTimerRef.current !== null) clearTimeout(attachFeedbackTimerRef.current);
       if (noticeTimerRef.current !== null) clearTimeout(noticeTimerRef.current);
     };
   }, []);
@@ -394,6 +457,33 @@ export function TelemetryWorkspace({
     return null;
   }, [snapshot]);
 
+  const liveContextGuardRef = useRef({
+    surface,
+    surfaceCaps,
+    focusSource: snapshot?.focusSource,
+    focusedConversationId: snapshot?.focusedConversationId,
+    hostBoundSessionIds,
+    canUpdateModelContext: surfaceCaps.canUpdateModelContext,
+  });
+  liveContextGuardRef.current = {
+    surface,
+    surfaceCaps,
+    focusSource: snapshot?.focusSource,
+    focusedConversationId: snapshot?.focusedConversationId,
+    hostBoundSessionIds,
+    canUpdateModelContext: surfaceCaps.canUpdateModelContext,
+  };
+
+  const prevHostBindingRef = useRef<{
+    surface: SurfaceType;
+    focusSource: TelemetrySnapshot["focusSource"];
+    focusedConversationId: string | undefined;
+  }>({
+    surface,
+    focusSource: snapshot?.focusSource,
+    focusedConversationId: snapshot?.focusedConversationId,
+  });
+
   const focusedSessionSet = useMemo(() => {
     if (!snapshot) {
       return null;
@@ -440,6 +530,24 @@ export function TelemetryWorkspace({
   const scopedTasks = useMemo(
     () => (scopedForest ? collectForestTasks(scopedForest.roots) : []),
     [scopedForest],
+  );
+
+  const scopedAlertTasks = useMemo(
+    () => selectAndSortSessionAlertTasks(scopedTasks),
+    [scopedTasks],
+  );
+
+  const canDirectAttachSessionAlerts = useMemo(
+    () =>
+      canDirectAttachContext({
+        surfaceCaps,
+        focusSource: snapshot?.focusSource,
+        hostBoundSessionIds,
+        targetConversationIds: Array.from(
+          new Set(scopedAlertTasks.map((task) => task.conversationId)),
+        ),
+      }),
+    [surfaceCaps, snapshot?.focusSource, hostBoundSessionIds, scopedAlertTasks],
   );
 
   const filteredForest = useMemo(() => {
@@ -609,16 +717,13 @@ export function TelemetryWorkspace({
         const res = await onOpenRawLogInAuxPane(task.logFileUri);
         if (res.fallbackToDrawer) {
           onSelectTask(task);
-          showNotice(
-            "Side pane file view unavailable — opened embedded log drawer instead.",
-            "info",
-          );
+          showNotice(t("workspace.notice.sidePaneUnavailable"), "info");
         }
         return;
       }
       onSelectTask(task);
     },
-    [surfaceCaps.canToggleAuxPane, onOpenRawLogInAuxPane, onSelectTask, showNotice],
+    [surfaceCaps.canToggleAuxPane, onOpenRawLogInAuxPane, onSelectTask, showNotice, t],
   );
 
   const handleCopyReport = useCallback(
@@ -666,7 +771,7 @@ export function TelemetryWorkspace({
               setCopiedJsonTaskId(null);
               jsonCopyTimerRef.current = null;
             }, FEEDBACK_RESET_MS);
-            showNotice("Copied JSON", "ok");
+            showNotice(t("workspace.notice.copiedJson"), "ok");
           } else {
             setCopiedMarkdownTaskId(compositeId);
             if (markdownCopyTimerRef.current !== null) clearTimeout(markdownCopyTimerRef.current);
@@ -674,15 +779,16 @@ export function TelemetryWorkspace({
               setCopiedMarkdownTaskId(null);
               markdownCopyTimerRef.current = null;
             }, FEEDBACK_RESET_MS);
-            showNotice("Copied Markdown", "ok");
+            showNotice(t("workspace.notice.copiedMarkdown"), "ok");
           }
         } else {
           setClipboardFallback({
+            kind: format,
             taskId: compositeId,
             label:
               format === "json"
-                ? "Redacted JSON report fallback preview"
-                : "Redacted Markdown report fallback preview",
+                ? t("workspace.clipboardFallback.jsonLabel")
+                : t("workspace.clipboardFallback.markdownLabel"),
             text: copyResult.fallbackText ?? formatted,
           });
         }
@@ -692,7 +798,7 @@ export function TelemetryWorkspace({
         }
       }
     },
-    [findSessionForTask, drawerContentTaskId, drawerContentText, onReadLogTail, showNotice],
+    [findSessionForTask, drawerContentTaskId, drawerContentText, onReadLogTail, showNotice, t],
   );
 
   const setTransientWakeupFeedback = useCallback((taskId: string, kind: WakeupActionFeedback) => {
@@ -731,7 +837,7 @@ export function TelemetryWorkspace({
             setCooldownNowMs(now);
             setWakeupSentAtByTaskId((prev) => ({ ...prev, [compositeId]: now }));
             setTransientWakeupFeedback(compositeId, "sent");
-            showNotice("Wakeup Sent", "ok");
+            showNotice(t("workspace.notice.wakeupSent"), "ok");
             return;
           }
           const copyRes = await copyTextWithFallback(prompt);
@@ -739,14 +845,17 @@ export function TelemetryWorkspace({
             setClipboardFallback(null);
           } else {
             setClipboardFallback({
+              kind: "wakeup",
               taskId: compositeId,
-              label: "Wakeup prompt fallback preview",
+              label: t("workspace.clipboardFallback.wakeupLabel"),
               text: copyRes.fallbackText ?? prompt,
             });
           }
           setTransientWakeupFeedback(compositeId, "copied");
           showNotice(
-            `Unable to send wakeup (${res.errorCode ?? "HOST_REJECTED"}) — copied wakeup prompt instead.`,
+            t("workspace.notice.wakeupRejected", {
+              errorCode: res.errorCode ?? "HOST_REJECTED",
+            }),
             "warn",
           );
           return;
@@ -759,11 +868,12 @@ export function TelemetryWorkspace({
       if (copyRes.ok) {
         setClipboardFallback(null);
         setTransientWakeupFeedback(compositeId, "copied");
-        showNotice("Copied Wakeup Prompt", "ok");
+        showNotice(t("workspace.notice.copiedWakeupPrompt"), "ok");
       } else {
         setClipboardFallback({
+          kind: "wakeup",
           taskId: compositeId,
-          label: "Wakeup prompt fallback preview",
+          label: t("workspace.clipboardFallback.wakeupLabel"),
           text: copyRes.fallbackText ?? prompt,
         });
       }
@@ -777,6 +887,7 @@ export function TelemetryWorkspace({
       onSendWakeupMessage,
       setTransientWakeupFeedback,
       showNotice,
+      t,
     ],
   );
 
@@ -846,15 +957,16 @@ export function TelemetryWorkspace({
       const copyRes = await copyTextWithFallback(candidate.suggestedPrompt);
       if (copyRes.ok) {
         setClipboardFallback(null);
-        showNotice("Copied Wakeup Prompt", "ok");
+        showNotice(t("workspace.notice.copiedWakeupPrompt"), "ok");
       } else {
         setClipboardFallback({
-          label: "Wakeup prompt fallback preview",
+          kind: "wakeup",
+          label: t("workspace.clipboardFallback.wakeupLabel"),
           text: copyRes.fallbackText ?? candidate.suggestedPrompt,
         });
       }
     },
-    [showNotice],
+    [showNotice, t],
   );
 
   const handleSendEscalation = useCallback(
@@ -888,7 +1000,7 @@ export function TelemetryWorkspace({
               outcome: "sent",
             });
           }
-          showNotice("Wakeup Sent", "ok");
+          showNotice(t("workspace.notice.wakeupSent"), "ok");
           return;
         }
 
@@ -898,12 +1010,15 @@ export function TelemetryWorkspace({
         const copyRes = await copyTextWithFallback(candidate.suggestedPrompt);
         if (!copyRes.ok) {
           setClipboardFallback({
-            label: "Wakeup prompt fallback preview",
+            kind: "wakeup",
+            label: t("workspace.clipboardFallback.wakeupLabel"),
             text: copyRes.fallbackText ?? candidate.suggestedPrompt,
           });
         }
         showNotice(
-          `Unable to send wakeup (${sendRes.errorCode ?? "HOST_REJECTED"}) — copied wakeup prompt instead.`,
+          t("workspace.notice.wakeupRejected", {
+            errorCode: sendRes.errorCode ?? "HOST_REJECTED",
+          }),
           "warn",
         );
       } finally {
@@ -917,6 +1032,7 @@ export function TelemetryWorkspace({
       onSendWakeupMessage,
       onRecordEscalation,
       showNotice,
+      t,
     ],
   );
 
@@ -986,12 +1102,485 @@ export function TelemetryWorkspace({
     setClipboardFallback(null);
   }, []);
 
+  const setTransientAttachFeedback = useCallback((taskId: string, kind: AttachActionFeedback) => {
+    setAttachFeedback({ taskId, kind });
+    if (attachFeedbackTimerRef.current !== null) {
+      clearTimeout(attachFeedbackTimerRef.current);
+    }
+    attachFeedbackTimerRef.current = setTimeout(() => {
+      setAttachFeedback(null);
+      attachFeedbackTimerRef.current = null;
+    }, FEEDBACK_RESET_MS);
+  }, []);
+
+  const resolveDegradedAttachReason = useCallback(
+    (targetConversationIds: readonly string[]): string => {
+      if (!surfaceCaps.canUpdateModelContext) {
+        return t("workspace.notice.contextReasonUnsupported");
+      }
+      const isHostBound = snapshot?.focusSource === "host";
+      if (snapshot?.focusSource === "pinned" || (!isHostBound && Boolean(pinnedSessionId))) {
+        return t("workspace.notice.contextReasonPinned");
+      }
+      if (!isHostBound || !hostBoundSessionIds || hostBoundSessionIds.size === 0) {
+        return t("workspace.notice.contextReasonNotHostBound");
+      }
+      if (targetConversationIds.some((id) => !hostBoundSessionIds.has(id))) {
+        return t("workspace.notice.contextReasonForeignSession");
+      }
+      return t("workspace.notice.contextReasonNotHostBound");
+    },
+    [
+      surfaceCaps.canUpdateModelContext,
+      snapshot?.focusSource,
+      pinnedSessionId,
+      hostBoundSessionIds,
+      t,
+    ],
+  );
+
+  const fetchMissingLogTailsBounded = useCallback(
+    async (
+      tasksNeedingFetch: readonly TelemetryTask[],
+      requestSeq: number,
+      concurrency = CONTEXT_ATTACH_LOG_TAIL_CONCURRENCY,
+    ): Promise<Map<string, string>> => {
+      const logMap = new Map<string, string>();
+      const queue: TelemetryTask[] = [];
+      for (const task of tasksNeedingFetch) {
+        const compositeId = getTaskCompositeId(task);
+        if (drawerContentTaskId === compositeId && drawerContentText.length > 0) {
+          logMap.set(compositeId, drawerContentText);
+        } else if (task.logExists && task.logPath && onReadLogTail) {
+          queue.push(task);
+        }
+      }
+
+      if (queue.length === 0 || !onReadLogTail) {
+        return logMap;
+      }
+
+      const workerCount = Math.min(Math.max(1, concurrency), queue.length);
+      let nextIndex = 0;
+
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (nextIndex < queue.length) {
+          if (attachRequestSeqRef.current !== requestSeq) {
+            return;
+          }
+          const idx = nextIndex;
+          nextIndex += 1;
+          const task = queue[idx];
+          if (!task?.logPath) {
+            continue;
+          }
+          const compositeId = getTaskCompositeId(task);
+          try {
+            const tailRes = await onReadLogTail(
+              {
+                logPath: task.logPath,
+                mode: "tail",
+                chunkBytes: REPORT_TAIL_FETCH_CHUNK_BYTES,
+              },
+              compositeId,
+            );
+            if (attachRequestSeqRef.current !== requestSeq) {
+              return;
+            }
+            if (tailRes.ok && tailRes.content.length > 0) {
+              logMap.set(compositeId, tailRes.content);
+            }
+          } catch {
+            // Fall back to metadata-only summary for this task if tail read fails.
+          }
+        }
+      });
+
+      await Promise.all(workers);
+      return logMap;
+    },
+    [drawerContentTaskId, drawerContentText, onReadLogTail],
+  );
+
+  const executeAttachTarget = useCallback(
+    async (
+      target: { kind: "task"; task: TelemetryTask } | { kind: "session_alerts" },
+      granularityOverride?: ContextAttachmentGranularity,
+    ) => {
+      if (surface === "global") {
+        return;
+      }
+
+      const effectiveGranularity =
+        granularityOverride ??
+        defaultContextGranularity ??
+        DEFAULT_UI_PREFS.contextAttachGranularity;
+
+      if (target.kind === "session_alerts" && scopedAlertTasks.length === 0) {
+        return;
+      }
+
+      attachRequestSeqRef.current += 1;
+      const requestSeq = attachRequestSeqRef.current;
+      const startFocusedConversationId = snapshot?.focusedConversationId;
+
+      const targetConversationIds =
+        target.kind === "task"
+          ? [target.task.conversationId]
+          : Array.from(new Set(scopedAlertTasks.map((task) => task.conversationId)));
+
+      const allowDirect =
+        canDirectAttachContext({
+          surfaceCaps,
+          focusSource: snapshot?.focusSource,
+          hostBoundSessionIds,
+          targetConversationIds,
+        }) && Boolean(onUpdateModelContext);
+
+      const targetBusyKey =
+        target.kind === "task" ? getTaskCompositeId(target.task) : "__session_alerts__";
+      setAttachingTargetKey(targetBusyKey);
+      try {
+        let builtText: string;
+        let builtBytes: number;
+        let fingerprint: string;
+        let label: string;
+        let compositeId: string | undefined;
+        let alertCount: number | undefined;
+
+        if (target.kind === "task") {
+          compositeId = getTaskCompositeId(target.task);
+          let rawLogText: string | undefined;
+          if (effectiveGranularity === "with_log_tail") {
+            const logMap = await fetchMissingLogTailsBounded([target.task], requestSeq);
+            if (attachRequestSeqRef.current !== requestSeq) {
+              return;
+            }
+            rawLogText = logMap.get(compositeId);
+          }
+
+          const built = buildTaskContextAttachment({
+            task: target.task,
+            session: findSessionForTask(target.task),
+            granularity: effectiveGranularity,
+            rawLogText,
+          });
+          builtText = built.text;
+          builtBytes = built.bytes;
+          fingerprint = computeTaskContextFingerprint(target.task);
+          label = target.task.title.trim() || target.task.taskKey;
+        } else {
+          const alertTasks = scopedAlertTasks;
+          let logTextByTaskId: Map<string, string> | undefined;
+          if (effectiveGranularity === "with_log_tail") {
+            logTextByTaskId = await fetchMissingLogTailsBounded(
+              alertTasks.slice(0, CONTEXT_ATTACH_SESSION_MAX_ALERTS),
+              requestSeq,
+            );
+            if (attachRequestSeqRef.current !== requestSeq) {
+              return;
+            }
+          }
+
+          const targetDistinctConvCount = new Set(
+            alertTasks.map((task) => task.conversationId).filter((id) => id.length > 0),
+          ).size;
+          const isAllSessionsScope = scopeMode === "all" || targetDistinctConvCount > 1;
+          const scopeSession =
+            !isAllSessionsScope && focusedSessionMeta
+              ? snapshot?.sessions.find(
+                  (session) => session.conversationId === focusedSessionMeta.conversationId,
+                )
+              : undefined;
+          const built = buildSessionAlertsContextAttachment({
+            session: scopeSession,
+            scope: isAllSessionsScope ? "all" : "focused",
+            tasks: alertTasks,
+            granularity: effectiveGranularity,
+            logTextByTaskId,
+          });
+          builtText = built.text;
+          builtBytes = built.bytes;
+          fingerprint = computeSessionAlertsContextFingerprint(alertTasks);
+          alertCount = alertTasks.length;
+          label = t("contextPill.sessionAlertsLabel", { count: alertTasks.length });
+        }
+
+        if (allowDirect) {
+          const guard = liveContextGuardRef.current;
+          const stillAllowedDirect =
+            attachRequestSeqRef.current === requestSeq &&
+            guard.surface !== "global" &&
+            guard.canUpdateModelContext &&
+            guard.focusedConversationId === startFocusedConversationId &&
+            canDirectAttachContext({
+              surfaceCaps: guard.surfaceCaps,
+              focusSource: guard.focusSource,
+              hostBoundSessionIds: guard.hostBoundSessionIds,
+              targetConversationIds,
+            }) &&
+            Boolean(onUpdateModelContext);
+          if (!stillAllowedDirect || !onUpdateModelContext) {
+            return;
+          }
+
+          const res = await onUpdateModelContext(builtText);
+          if (attachRequestSeqRef.current !== requestSeq) {
+            return;
+          }
+
+          if (res.ok) {
+            const prev = attachedContextRef.current;
+            const isSameTarget =
+              prev !== null &&
+              prev.targetKind === target.kind &&
+              (target.kind === "session_alerts" || prev.taskId === compositeId);
+
+            setAttachedContext({
+              targetKind: target.kind,
+              taskId: compositeId,
+              label,
+              alertCount,
+              granularity: effectiveGranularity,
+              text: builtText,
+              bytes: builtBytes,
+              fingerprint,
+              hostConversationId: guard.focusedConversationId,
+            });
+
+            setClipboardFallback((prevFb) => (prevFb?.kind === "context" ? null : prevFb));
+
+            if (!prev) {
+              showNotice(t("workspace.notice.contextAttached"), "ok");
+            } else if (isSameTarget) {
+              showNotice(t("workspace.notice.contextRefreshed"), "ok");
+            } else {
+              showNotice(t("workspace.notice.contextReplaced"), "ok");
+            }
+            return;
+          }
+
+          // Host rejected or errored: preserve prior attachedContext and auto-copy fallback (D-08).
+          const copyRes = await copyTextWithFallback(builtText);
+          if (attachRequestSeqRef.current !== requestSeq) {
+            return;
+          }
+          if (copyRes.ok) {
+            setClipboardFallback(null);
+          } else {
+            setClipboardFallback({
+              kind: "context",
+              taskId: compositeId,
+              label: t("workspace.clipboardFallback.contextLabel"),
+              text: copyRes.fallbackText ?? builtText,
+            });
+          }
+          showNotice(
+            t("workspace.notice.contextAttachFailed", {
+              errorCode: res.errorCode ?? "HOST_REJECTED",
+            }),
+            "warn",
+          );
+          return;
+        }
+
+        // Degraded copy-safe path when non-host-bound or surface lacks updateModelContext (D-03).
+        const copyRes = await copyTextWithFallback(builtText);
+        if (attachRequestSeqRef.current !== requestSeq) {
+          return;
+        }
+        const reason = resolveDegradedAttachReason(targetConversationIds);
+        if (copyRes.ok) {
+          setClipboardFallback(null);
+          if (compositeId) {
+            setTransientAttachFeedback(compositeId, "copied");
+          }
+          showNotice(t("workspace.notice.contextCopiedDegraded", { reason }), "info");
+        } else {
+          setClipboardFallback({
+            kind: "context",
+            taskId: compositeId,
+            label: t("workspace.clipboardFallback.contextLabel"),
+            text: copyRes.fallbackText ?? builtText,
+          });
+          showNotice(t("workspace.notice.contextCopiedDegraded", { reason }), "warn");
+        }
+      } finally {
+        if (attachRequestSeqRef.current === requestSeq) {
+          setAttachingTargetKey(null);
+        }
+      }
+    },
+    [
+      surface,
+      scopeMode,
+      defaultContextGranularity,
+      scopedAlertTasks,
+      surfaceCaps,
+      snapshot?.focusSource,
+      snapshot?.focusedConversationId,
+      snapshot?.sessions,
+      hostBoundSessionIds,
+      onUpdateModelContext,
+      fetchMissingLogTailsBounded,
+      findSessionForTask,
+      focusedSessionMeta,
+      setAttachedContext,
+      t,
+      showNotice,
+      resolveDegradedAttachReason,
+      setTransientAttachFeedback,
+    ],
+  );
+
+  const handleChangePillGranularity = useCallback(
+    (nextGranularity: ContextAttachmentGranularity) => {
+      const current = attachedContextRef.current;
+      if (!current) {
+        return;
+      }
+      if (current.targetKind === "session_alerts") {
+        if (scopedAlertTasks.length === 0) {
+          showNotice(t("workspace.notice.contextTargetAlertsEmpty"), "warn");
+          return;
+        }
+        void executeAttachTarget({ kind: "session_alerts" }, nextGranularity);
+        return;
+      }
+      const targetTask = allTasksSorted.find((task) => getTaskCompositeId(task) === current.taskId);
+      if (!targetTask) {
+        showNotice(t("workspace.notice.contextTargetMissing"), "warn");
+        return;
+      }
+      void executeAttachTarget({ kind: "task", task: targetTask }, nextGranularity);
+    },
+    [allTasksSorted, scopedAlertTasks.length, executeAttachTarget, showNotice, t],
+  );
+
+  const handleRefreshAttachedContext = useCallback(() => {
+    const current = attachedContextRef.current;
+    if (!current) {
+      return;
+    }
+    if (current.targetKind === "session_alerts") {
+      if (scopedAlertTasks.length === 0) {
+        showNotice(t("workspace.notice.contextTargetAlertsEmpty"), "warn");
+        return;
+      }
+      void executeAttachTarget({ kind: "session_alerts" }, current.granularity);
+      return;
+    }
+    const targetTask = allTasksSorted.find((task) => getTaskCompositeId(task) === current.taskId);
+    if (!targetTask) {
+      showNotice(t("workspace.notice.contextTargetMissing"), "warn");
+      return;
+    }
+    void executeAttachTarget({ kind: "task", task: targetTask }, current.granularity);
+  }, [allTasksSorted, scopedAlertTasks.length, executeAttachTarget, showNotice, t]);
+
+  const handleClearAttachedContext = useCallback(async () => {
+    const requestSeq = attachRequestSeqRef.current + 1;
+    attachRequestSeqRef.current = requestSeq;
+    if (!onClearModelContext) {
+      setAttachingTargetKey(null);
+      setAttachedContext(null);
+      showNotice(t("workspace.notice.contextCleared"), "ok");
+      return;
+    }
+    setAttachingTargetKey("__clear__");
+    try {
+      const res = await onClearModelContext();
+      if (attachRequestSeqRef.current !== requestSeq) {
+        return;
+      }
+      if (res.ok) {
+        setAttachedContext(null);
+        showNotice(t("workspace.notice.contextCleared"), "ok");
+      } else {
+        showNotice(
+          t("workspace.notice.contextClearFailed", {
+            errorCode: res.errorCode ?? "HOST_REJECTED",
+          }),
+          "warn",
+        );
+      }
+    } finally {
+      if (attachRequestSeqRef.current === requestSeq) {
+        setAttachingTargetKey((prev) => (prev === "__clear__" ? null : prev));
+      }
+    }
+  }, [onClearModelContext, setAttachedContext, showNotice, t]);
+
+  // Invalidate in-flight attach fetches and reset local pill state ONLY (never emit cross-session clear calls)
+  // when host changes session, switches to global, or leaves host binding (D-07).
+  useEffect(() => {
+    const prev = prevHostBindingRef.current;
+    const nextFocusSource = snapshot?.focusSource;
+    const nextConvId = snapshot?.focusedConversationId;
+    const hostBindingChanged =
+      prev.surface !== surface ||
+      prev.focusSource !== nextFocusSource ||
+      prev.focusedConversationId !== nextConvId;
+    prevHostBindingRef.current = {
+      surface,
+      focusSource: nextFocusSource,
+      focusedConversationId: nextConvId,
+    };
+
+    if (hostBindingChanged) {
+      attachRequestSeqRef.current += 1;
+      setAttachingTargetKey(null);
+    }
+
+    if (!attachedContext) {
+      return;
+    }
+    if (
+      surface === "global" ||
+      nextFocusSource !== "host" ||
+      (attachedContext.hostConversationId !== undefined &&
+        nextConvId !== attachedContext.hostConversationId)
+    ) {
+      if (!hostBindingChanged) {
+        attachRequestSeqRef.current += 1;
+        setAttachingTargetKey(null);
+      }
+      setAttachedContext(null);
+    }
+  }, [
+    attachedContext,
+    surface,
+    snapshot?.focusSource,
+    snapshot?.focusedConversationId,
+    setAttachedContext,
+  ]);
+
+  const isAttachedContextStale = useMemo(() => {
+    if (!attachedContext) {
+      return false;
+    }
+    if (attachedContext.targetKind === "task") {
+      const liveTask = allTasksSorted.find(
+        (task) => getTaskCompositeId(task) === attachedContext.taskId,
+      );
+      if (!liveTask) {
+        return true;
+      }
+      return computeTaskContextFingerprint(liveTask) !== attachedContext.fingerprint;
+    }
+    return computeSessionAlertsContextFingerprint(scopedAlertTasks) !== attachedContext.fingerprint;
+  }, [attachedContext, allTasksSorted, scopedAlertTasks]);
+
   const renderDrawerNode = (task: TelemetryTask): ReactNode => {
     const compositeId = getTaskCompositeId(task);
     if (renderDrawer) {
       const taskFallback =
         clipboardFallback?.taskId === compositeId
-          ? { label: clipboardFallback.label, text: clipboardFallback.text }
+          ? {
+              kind: clipboardFallback.kind,
+              label: clipboardFallback.label,
+              text: clipboardFallback.text,
+            }
           : null;
       return renderDrawer(task, {
         mode: drawerMode,
@@ -1017,15 +1606,14 @@ export function TelemetryWorkspace({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="min-w-0 flex-1 text-sm font-normal text-status-err">
-          Clipboard write blocked by iframe sandbox. Select the redacted text below and press Ctrl+C
-          to copy manually.
+          {t("workspace.clipboardFallback.message")}
         </p>
         <button
           type="button"
           onClick={handleDismissClipboardFallback}
           className="inline-flex h-8 shrink-0 items-center rounded border border-line-1 bg-surface-1 px-2 text-xs font-semibold text-fg-1 transition-colors hover:bg-surface-3"
         >
-          Dismiss Notice
+          {t("workspace.notice.dismiss")}
         </button>
       </div>
       <textarea
@@ -1050,6 +1638,14 @@ export function TelemetryWorkspace({
       hostBoundSessionIds,
       taskConversationId: task.conversationId,
     });
+    const canDirectAttachTask = canDirectAttachContext({
+      surfaceCaps,
+      focusSource: snapshot?.focusSource,
+      hostBoundSessionIds,
+      targetConversationIds: [task.conversationId],
+    });
+    const isTaskAttached =
+      attachedContext?.targetKind === "task" && attachedContext.taskId === compositeId;
     const wakeupSentAt = wakeupSentAtByTaskId[compositeId];
     const wakeupCooldownRemainingMs =
       wakeupSentAt !== undefined
@@ -1067,6 +1663,10 @@ export function TelemetryWorkspace({
         surface={surface}
         surfaceCaps={surfaceCaps}
         canDirectWakeup={canDirectWakeup}
+        canDirectAttachContext={canDirectAttachTask}
+        attachedContext={isTaskAttached}
+        attachBusy={attachingTargetKey === compositeId}
+        attachFeedback={attachFeedback?.taskId === compositeId ? attachFeedback.kind : null}
         confirmingKill={isConfirmingKill}
         copiedMarkdown={copiedMarkdownTaskId === compositeId}
         copyingMarkdown={copyingMarkdownTaskId === compositeId}
@@ -1081,6 +1681,9 @@ export function TelemetryWorkspace({
           void handleWakeupTask(target);
         }}
         onToggleKillConfirm={handleToggleKillConfirm}
+        onAttachContext={(target) => {
+          void executeAttachTarget({ kind: "task", task: target });
+        }}
         onCopyMarkdownReport={(target) => {
           void handleCopyReport(target, "markdown");
         }}
@@ -1124,6 +1727,7 @@ export function TelemetryWorkspace({
         <TaskCapsuleRow
           task={task}
           selected={isSelected}
+          attachedContext={isTaskAttached}
           onSelect={handleToggleTask}
           triggerRef={(node) => {
             if (node) {
@@ -1139,6 +1743,8 @@ export function TelemetryWorkspace({
       </div>
     );
   };
+
+  const dismissNoticeLabel = t("workspace.notice.dismiss");
 
   const renderWorkspaceFeedback = () => (
     <>
@@ -1159,8 +1765,8 @@ export function TelemetryWorkspace({
           <button
             type="button"
             onClick={() => setWorkspaceNotice(null)}
-            aria-label="Dismiss Notice"
-            title="Dismiss Notice"
+            aria-label={dismissNoticeLabel}
+            title={dismissNoticeLabel}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-line-1 bg-surface-1 text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
           >
             <X size={16} aria-hidden="true" />
@@ -1175,15 +1781,14 @@ export function TelemetryWorkspace({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="min-w-0 flex-1 text-sm font-normal text-status-err">
-              Clipboard write blocked by iframe sandbox. Select the redacted text below and press
-              Ctrl+C to copy manually.
+              {t("workspace.clipboardFallback.message")}
             </p>
             <button
               type="button"
               onClick={handleDismissClipboardFallback}
               className="inline-flex h-8 shrink-0 items-center rounded border border-line-1 bg-surface-1 px-2 text-xs font-semibold text-fg-1 transition-colors hover:bg-surface-3"
             >
-              Dismiss Notice
+              {dismissNoticeLabel}
             </button>
           </div>
           <textarea
@@ -1221,10 +1826,29 @@ export function TelemetryWorkspace({
       />
     ) : null;
 
+  const renderAttachedContextPillBar = () =>
+    surface !== "global" && attachedContext ? (
+      <AttachedContextPillBar
+        pill={attachedContext}
+        isStale={isAttachedContextStale}
+        busy={attachingTargetKey !== null}
+        onChangeGranularity={handleChangePillGranularity}
+        onRefresh={handleRefreshAttachedContext}
+        onClear={() => {
+          void handleClearAttachedContext();
+        }}
+      />
+    ) : null;
+
   const renderScopeBar = () => {
-    if (!isScopedSurface && !(surface === "aux_pane" && olderSessionOptions.length > 0)) {
+    const showSessionAlertsButton = surface !== "global" && scopedAlertTasks.length > 0;
+    const showScopeControls =
+      isScopedSurface || (surface === "aux_pane" && olderSessionOptions.length > 0);
+    if (!showScopeControls && !showSessionAlertsButton) {
       return null;
     }
+    const currentSessionFallback = t("workspace.currentSession");
+    const allActiveSessionsLabel = t("workspace.allActiveSessions");
     const autoFocusedMeta = snapshot?.focusedConversationId
       ? (snapshot.sessions.find((s) => s.conversationId === snapshot.focusedConversationId) ?? {
           conversationId: snapshot.focusedConversationId,
@@ -1232,10 +1856,10 @@ export function TelemetryWorkspace({
       : null;
     const autoFocusedLabel = autoFocusedMeta
       ? formatSessionHeaderLabel(autoFocusedMeta)
-      : "Current Session";
+      : currentSessionFallback;
     const focusedLabel = focusedSessionMeta
       ? formatSessionHeaderLabel(focusedSessionMeta)
-      : "Current Session";
+      : currentSessionFallback;
     const totalSelectableSessions = globalSessionOptions.length + olderSessionOptions.length;
     const isHostBound = snapshot?.focusSource === "host";
     const isPinned = !isHostBound && Boolean(pinnedSessionId);
@@ -1257,14 +1881,15 @@ export function TelemetryWorkspace({
     const activeSelectableOptions = globalSessionOptions.filter(
       (opt) => pinnedSessionId !== "" || opt.conversationId !== snapshot?.focusedConversationId,
     );
-    const autoOptionLabel = pinnedSessionId ? "Auto (Latest Active)" : autoFocusedLabel;
+    const autoOptionLabel = pinnedSessionId ? t("workspace.autoLatestActive") : autoFocusedLabel;
+    const followLatestLabel = t("workspace.focus.followLatest");
 
     return (
       <div className="flex flex-col gap-2 px-1">
         <div className="flex flex-wrap items-center justify-between gap-2">
           {showSessionPicker ? (
             <select
-              aria-label="Switch focused session"
+              aria-label={t("workspace.switchFocusedSessionLabel")}
               value={
                 pinnedSessionId &&
                 (activePinnedRoot ||
@@ -1280,7 +1905,7 @@ export function TelemetryWorkspace({
               {olderSessionOptions.length > 0 ? (
                 <>
                   {activeSelectableOptions.length > 0 ? (
-                    <optgroup label="Active Sessions (24h)">
+                    <optgroup label={t("workspace.activeSessionsGroup")}>
                       {activeSelectableOptions.map((opt) => (
                         <option key={opt.conversationId} value={opt.conversationId}>
                           {opt.label}
@@ -1288,7 +1913,7 @@ export function TelemetryWorkspace({
                       ))}
                     </optgroup>
                   ) : null}
-                  <optgroup label="Older Sessions">
+                  <optgroup label={t("workspace.olderSessionsGroup")}>
                     {olderSessionOptions.map((opt) => (
                       <option key={opt.conversationId} value={opt.conversationId}>
                         {opt.label}
@@ -1307,9 +1932,9 @@ export function TelemetryWorkspace({
           ) : (
             <span
               className="min-w-0 flex-1 truncate text-xs font-semibold text-fg-2"
-              title={scopeMode === "focused" ? focusedLabel : "All Active Sessions"}
+              title={scopeMode === "focused" ? focusedLabel : allActiveSessionsLabel}
             >
-              {scopeMode === "focused" ? focusedLabel : "All Active Sessions"}
+              {scopeMode === "focused" ? focusedLabel : allActiveSessionsLabel}
             </span>
           )}
 
@@ -1325,7 +1950,11 @@ export function TelemetryWorkspace({
                       : "border-line-1 bg-surface-2 text-fg-2"
                 }`}
               >
-                {isHostBound ? "Host Bound" : isPinned ? "Pinned" : "Follow Latest"}
+                {isHostBound
+                  ? t("workspace.focus.hostBound")
+                  : isPinned
+                    ? t("workspace.focus.pinned")
+                    : followLatestLabel}
               </span>
               {isPinned ? (
                 <button
@@ -1333,48 +1962,80 @@ export function TelemetryWorkspace({
                   onClick={() => handlePinSessionChange("")}
                   className="whitespace-nowrap rounded border border-line-1 bg-surface-1 px-2 py-1 text-xs font-semibold leading-none text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
                 >
-                  Follow Latest
+                  {followLatestLabel}
                 </button>
               ) : null}
             </div>
           ) : null}
 
-          <fieldset
-            aria-label="Task Scope"
-            className="m-0 flex shrink-0 items-center gap-1 border-0 p-0"
-          >
+          {showScopeControls ? (
+            <fieldset
+              aria-label={t("workspace.scopeLabel")}
+              className="m-0 flex shrink-0 items-center gap-1 border-0 p-0"
+            >
+              <button
+                type="button"
+                onClick={() => setScopeMode("focused")}
+                aria-pressed={scopeMode === "focused"}
+                className={`whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none transition-colors ${
+                  scopeMode === "focused"
+                    ? "border-accent bg-surface-1 text-accent"
+                    : "border-line-1 bg-surface-2 text-fg-2 hover:bg-surface-3"
+                }`}
+              >
+                {t("workspace.scope.currentSession", { count: scopedTasks.length })}
+              </button>
+              <button
+                type="button"
+                onClick={() => setScopeMode("all")}
+                aria-pressed={scopeMode === "all"}
+                className={`whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none transition-colors ${
+                  scopeMode === "all"
+                    ? "border-accent bg-surface-1 text-accent"
+                    : "border-line-1 bg-surface-2 text-fg-2 hover:bg-surface-3"
+                }`}
+              >
+                {t("workspace.scope.allSessions", { count: allTasksSorted.length })}
+              </button>
+            </fieldset>
+          ) : null}
+
+          {showSessionAlertsButton ? (
             <button
               type="button"
-              onClick={() => setScopeMode("focused")}
-              aria-pressed={scopeMode === "focused"}
-              className={`whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none transition-colors ${
-                scopeMode === "focused"
-                  ? "border-accent bg-surface-1 text-accent"
-                  : "border-line-1 bg-surface-2 text-fg-2 hover:bg-surface-3"
+              disabled={attachingTargetKey === "__session_alerts__"}
+              data-testid="attach-session-alerts-button"
+              data-attached-context={
+                attachedContext?.targetKind === "session_alerts" ? "true" : undefined
+              }
+              onClick={() => {
+                void executeAttachTarget({ kind: "session_alerts" });
+              }}
+              className={`inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded border px-2 text-xs font-semibold leading-none transition-colors disabled:opacity-50 ${
+                attachedContext?.targetKind === "session_alerts"
+                  ? "border-status-info-border bg-status-info-bg text-status-info"
+                  : "border-line-1 bg-surface-1 text-fg-1 hover:bg-surface-3"
               }`}
             >
-              Current Session ({scopedTasks.length})
+              {canDirectAttachSessionAlerts ? (
+                <Paperclip size={12} aria-hidden="true" />
+              ) : (
+                <Copy size={12} aria-hidden="true" />
+              )}
+              <span>
+                {canDirectAttachSessionAlerts
+                  ? t("action.attachSessionAlerts", { count: scopedAlertTasks.length })
+                  : t("action.copySessionAlerts", { count: scopedAlertTasks.length })}
+              </span>
             </button>
-            <button
-              type="button"
-              onClick={() => setScopeMode("all")}
-              aria-pressed={scopeMode === "all"}
-              className={`whitespace-nowrap rounded border px-2 py-1 text-xs font-semibold leading-none transition-colors ${
-                scopeMode === "all"
-                  ? "border-accent bg-surface-1 text-accent"
-                  : "border-line-1 bg-surface-2 text-fg-2 hover:bg-surface-3"
-              }`}
-            >
-              All Sessions ({allTasksSorted.length})
-            </button>
-          </fieldset>
+          ) : null}
         </div>
 
         {quickPillRoots.length >= 2 ? (
           <fieldset
             data-testid="session-quick-pills"
             className="m-0 flex flex-wrap items-center gap-1 border-0 p-0"
-            aria-label="Quick Session Switcher"
+            aria-label={t("workspace.quickSwitcherLabel")}
           >
             {quickPillRoots.map((root) => {
               const rootTasks = collectForestTasks([root]);
@@ -1419,6 +2080,9 @@ export function TelemetryWorkspace({
     );
   };
 
+  const activeTasksLabel = t("workspace.activeBackgroundTasksLabel");
+  const refreshTelemetryLabel = t("workspace.refreshTelemetry");
+
   const renderErrorBanner = () =>
     errorCode ? (
       <div
@@ -1427,10 +2091,7 @@ export function TelemetryWorkspace({
       >
         <div className="flex min-w-0 flex-1 items-start gap-2">
           <AlertTriangle className="mt-1 h-4 w-4 shrink-0 text-status-err" aria-hidden="true" />
-          <span className="min-w-0">
-            Telemetry fetch failed ({errorCode}). Verify &quot;agy-vitals_core&quot; is running in
-            Antigravity MCP Servers, then click &quot;Refresh Telemetry&quot; to retry.
-          </span>
+          <span className="min-w-0">{t("workspace.error.fetchFailed", { errorCode })}</span>
         </div>
         <button
           type="button"
@@ -1444,22 +2105,21 @@ export function TelemetryWorkspace({
             onAnimationIteration={handleRefreshAnimationIteration}
             aria-hidden="true"
           />
-          <span>Refresh Telemetry</span>
+          <span>{refreshTelemetryLabel}</span>
         </button>
       </div>
     ) : null;
 
   const renderFocusedEmptyState = () => (
     <section
-      aria-label="Active Background Tasks"
+      aria-label={activeTasksLabel}
       className="flex min-w-0 flex-col items-center justify-center gap-4 rounded-lg border border-line-1 bg-surface-2 px-4 py-8 text-center"
     >
       <Activity size={24} className="text-fg-3" aria-hidden="true" />
       <div className="flex max-w-[480px] flex-col gap-2">
-        <h2 className="text-lg font-semibold text-fg-1">No Current Session Tasks</h2>
+        <h2 className="text-lg font-semibold text-fg-1">{t("workspace.emptyFocused.title")}</h2>
         <p className="text-sm font-normal text-fg-2">
-          This session has no background commands or subagent tasks yet, while{" "}
-          {allTasksSorted.length} task(s) are active in other sessions.
+          {t("workspace.emptyFocused.body", { count: allTasksSorted.length })}
         </p>
       </div>
       <button
@@ -1467,22 +2127,21 @@ export function TelemetryWorkspace({
         onClick={() => setScopeMode("all")}
         className="inline-flex items-center gap-2 rounded bg-accent px-4 py-2 text-sm font-normal text-fg-inverse transition-opacity hover:opacity-90"
       >
-        <span>Show All Sessions ({allTasksSorted.length})</span>
+        <span>{t("workspace.emptyFocused.showAll", { count: allTasksSorted.length })}</span>
       </button>
     </section>
   );
 
   const renderNoMatchingState = (totalScopeTaskCount: number) => (
     <section
-      aria-label="Active Background Tasks"
+      aria-label={activeTasksLabel}
       className="flex min-w-0 flex-col items-center justify-center gap-4 rounded-lg border border-line-1 bg-surface-2 px-4 py-8 text-center"
     >
       <Filter size={24} className="text-fg-3" aria-hidden="true" />
       <div className="flex max-w-[480px] flex-col gap-2">
-        <h2 className="text-lg font-semibold text-fg-1">No Matching Tasks</h2>
+        <h2 className="text-lg font-semibold text-fg-1">{t("workspace.emptyMatching.title")}</h2>
         <p className="text-sm font-normal text-fg-2">
-          No tasks match the active health filter, session selection, or search query. Click
-          &quot;Reset Filters&quot; to view all {totalScopeTaskCount} tasks.
+          {t("workspace.emptyMatching.body", { count: totalScopeTaskCount })}
         </p>
       </div>
       <button
@@ -1490,7 +2149,7 @@ export function TelemetryWorkspace({
         onClick={handleResetAllFilters}
         className="inline-flex items-center gap-2 rounded bg-accent px-4 py-2 text-sm font-normal text-fg-inverse transition-opacity hover:opacity-90"
       >
-        <span>Reset Filters</span>
+        <span>{t("filter.resetFilters")}</span>
       </button>
     </section>
   );
@@ -1501,7 +2160,7 @@ export function TelemetryWorkspace({
         {renderErrorBanner()}
         <TelemetrySummaryBar snapshot={null} loading={true} />
         <section
-          aria-label="Active Background Tasks"
+          aria-label={activeTasksLabel}
           aria-busy="true"
           className="flex min-w-0 flex-col gap-2"
         >
@@ -1548,17 +2207,13 @@ export function TelemetryWorkspace({
         />
         {surface === "aux_pane" && olderSessionOptions.length > 0 ? renderScopeBar() : null}
         <section
-          aria-label="Active Background Tasks"
+          aria-label={activeTasksLabel}
           className="flex min-w-0 flex-col items-center justify-center gap-4 rounded-lg border border-line-1 bg-surface-2 px-4 py-12 text-center"
         >
           <Activity size={24} className="text-fg-3" aria-hidden="true" />
           <div className="flex max-w-[480px] flex-col gap-2">
-            <h2 className="text-lg font-semibold text-fg-1">No Active Background Tasks</h2>
-            <p className="text-sm font-normal text-fg-2">
-              No background commands or subagent tasks detected within the active 24-hour window
-              (max 20 sessions). Start a background task in Antigravity or click &quot;Refresh
-              Telemetry&quot; to rescan .system_generated/.
-            </p>
+            <h2 className="text-lg font-semibold text-fg-1">{t("workspace.emptyAll.title")}</h2>
+            <p className="text-sm font-normal text-fg-2">{t("workspace.emptyAll.body")}</p>
           </div>
           <button
             type="button"
@@ -1572,7 +2227,7 @@ export function TelemetryWorkspace({
               onAnimationIteration={handleRefreshAnimationIteration}
               aria-hidden="true"
             />
-            <span>Refresh Telemetry</span>
+            <span>{refreshTelemetryLabel}</span>
           </button>
         </section>
       </div>
@@ -1610,10 +2265,7 @@ export function TelemetryWorkspace({
           {filteredForest.roots.length === 0 ? (
             <div className="min-w-0 flex-1">{renderNoMatchingState(allTasksSorted.length)}</div>
           ) : (
-            <section
-              aria-label="Active Background Tasks"
-              className="flex min-w-0 flex-1 flex-col gap-6"
-            >
+            <section aria-label={activeTasksLabel} className="flex min-w-0 flex-1 flex-col gap-6">
               <LineageTree
                 roots={filteredForest.roots}
                 activeHealthFilter={activeHealthFilter}
@@ -1660,6 +2312,7 @@ export function TelemetryWorkspace({
           countsOverride={summaryCountsOverride}
         />
         {renderWorkspaceFeedback()}
+        {renderAttachedContextPillBar()}
         {renderScopeBar()}
         {isScopedSurface && scopeMode === "focused" && !scopeHasContent ? (
           renderFocusedEmptyState()
@@ -1668,7 +2321,7 @@ export function TelemetryWorkspace({
             activeHealthFilter === "alerts" ||
             activeHealthFilter === "NEEDS_APPROVAL") &&
           filteredForest.roots.length > 0 ? (
-            <section aria-label="Active Background Tasks" className="flex min-w-0 flex-col gap-2">
+            <section aria-label={activeTasksLabel} className="flex min-w-0 flex-col gap-2">
               <LineageTree
                 roots={filteredForest.roots}
                 activeHealthFilter={activeHealthFilter}
@@ -1684,7 +2337,7 @@ export function TelemetryWorkspace({
           )
         ) : (
           <>
-            <section aria-label="Active Background Tasks" className="flex min-w-0 flex-col gap-2">
+            <section aria-label={activeTasksLabel} className="flex min-w-0 flex-col gap-2">
               {visibleTasks.map(renderTaskRow)}
             </section>
             {hasHiddenTasks ? (
@@ -1694,7 +2347,9 @@ export function TelemetryWorkspace({
                   onClick={() => setShowAllInline((prev) => !prev)}
                   className="rounded border border-line-1 bg-surface-2 px-4 py-2 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3"
                 >
-                  {showAllInline ? "Show Fewer Tasks" : `Show ${hiddenCount} More Tasks`}
+                  {showAllInline
+                    ? t("workspace.inline.showFewer")
+                    : t("workspace.inline.showMore", { count: hiddenCount })}
                 </button>
               </div>
             ) : null}
@@ -1725,13 +2380,14 @@ export function TelemetryWorkspace({
       />
       {renderAutoEscalateBanner()}
       {renderWorkspaceFeedback()}
+      {renderAttachedContextPillBar()}
       {renderScopeBar()}
       {isScopedSurface && scopeMode === "focused" && !scopeHasContent ? (
         renderFocusedEmptyState()
       ) : filteredForest.roots.length === 0 ? (
         renderNoMatchingState(scopeTaskCount)
       ) : (
-        <section aria-label="Active Background Tasks" className="flex min-w-0 flex-col gap-2">
+        <section aria-label={activeTasksLabel} className="flex min-w-0 flex-col gap-2">
           <LineageTree
             roots={filteredForest.roots}
             activeHealthFilter={activeHealthFilter}

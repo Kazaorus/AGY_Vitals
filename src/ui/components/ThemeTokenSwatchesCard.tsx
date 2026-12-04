@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { THEME_SWATCH_TOKENS, type ThemeSwatchReading } from "../../shared";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface ThemeTokenSwatchesCardProps {
   theme: "light" | "dark" | "unknown";
@@ -42,6 +43,7 @@ export function ThemeTokenSwatchesCard({
   onReadingsChange,
   compact = false,
 }: ThemeTokenSwatchesCardProps) {
+  const { t } = useI18n();
   const readings = useMemo(() => {
     void theme;
     void themeRevision;
@@ -54,13 +56,13 @@ export function ThemeTokenSwatchesCard({
 
   return (
     <section
-      aria-label="Live Theme Token Swatches"
+      aria-label={t("diagnostics.theme.title")}
       className={`min-w-0 rounded-lg border border-line-1 bg-surface-2 ${compact ? "p-4" : "p-4"}`}
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-lg font-semibold text-fg-1">Live Theme Token Swatches</h2>
+        <h2 className="text-lg font-semibold text-fg-1">{t("diagnostics.theme.title")}</h2>
         <span className="rounded border border-line-1 bg-surface-1 px-2 py-1 text-xs font-semibold text-fg-2">
-          Theme: {theme}
+          {t("diagnostics.theme.badge", { theme })}
         </span>
       </div>
 
@@ -84,7 +86,7 @@ export function ThemeTokenSwatchesCard({
                 </span>
                 {swatch.fallbackActive ? (
                   <span className="shrink-0 rounded border border-status-warn-border bg-status-warn-bg px-1 py-1 text-xs font-semibold text-status-warn">
-                    fallback active
+                    {t("diagnostics.theme.fallbackActive")}
                   </span>
                 ) : null}
               </div>

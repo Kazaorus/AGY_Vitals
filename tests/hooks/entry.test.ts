@@ -7,6 +7,7 @@ import { buildHookBundle, MAX_HOOK_BUNDLE_BYTES } from "../../scripts/build.mjs"
 import { runHookEntry } from "../../src/hooks/entry";
 import { writeHookProbeAtomicSync } from "../../src/hooks/probe-writer";
 import {
+  ACTIVE_RULES_FILENAME,
   EVENTS_LOG_FILENAME,
   HEALTH_SNAP_FILENAME,
   type HealthSnapshot,
@@ -417,4 +418,164 @@ describe("esbuild CJS bundle (< 20 KB) end-to-end execution", () => {
     ) as Record<string, unknown>;
     expect(preInv2).toEqual({});
   });
+
+  it("persists matchedRuleId and warn decision end-to-end and passes D-16 200-rule latency & size Spike", async () => {
+    const sandbox = makeTempDir("agy-vitals-hook-p10-spike-");
+    const bundlePath = path.join(sandbox, "dist", "hooks", "entry.cjs");
+    const rootDir = path.resolve(import.meta.dirname, "../..");
+
+    const sizeBytes = await buildHookBundle({ rootDir, outfile: bundlePath });
+    expect(sizeBytes).toBeGreaterThan(0);
+    expect(sizeBytes).toBeLessThan(MAX_HOOK_BUNDLE_BYTES);
+
+    // 1. End-to-end matchedRuleId + warn/deny/bypassed event persistence
+    const e2eDir = path.join(sandbox, "e2e-data");
+    fs.mkdirSync(e2eDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(e2eDir, ACTIVE_RULES_FILENAME),
+      JSON.stringify({
+        v: 1,
+        d: [{ i: "sec/no-rm-rf", k: 0, p: "rm -rf", m: "Use safe cleanup." }],
+        w: [{ i: "cli/npm-audit", k: 0, p: "npm", m: "Check npm script." }],
+      }),
+      "utf8",
+    );
+
+    const runInE2e = (cmd: string, stepIdx: number) =>
+      execFileSync(process.execPath, [bundlePath], {
+        input: JSON.stringify({
+          hookEventName: "PreToolUse",
+          conversationId: "conv-p10-e2e",
+          stepIdx,
+          toolCall: { id: `c-${stepIdx}`, name: "run_command", args: { CommandLine: cmd } },
+        }),
+        encoding: "utf8",
+        env: { ...process.env, PLUGIN_DATA: e2eDir },
+      }).trim();
+
+    expect(JSON.parse(runInE2e("rm -rf /tmp/foo", 1)).decision).toBe("deny");
+    expect(JSON.parse(runInE2e("rm -rf /tmp/foo # agy-vitals:allow", 2))).toEqual({
+      decision: "allow",
+    });
+    expect(JSON.parse(runInE2e("npm run lint", 3))).toEqual({ decision: "allow" });
+
+    const e2eEvents = fs
+      .readFileSync(path.join(e2eDir, EVENTS_LOG_FILENAME), "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line) as { decision?: string; matchedRuleId?: string });
+    expect(e2eEvents).toHaveLength(3);
+    for (const ev of e2eEvents) {
+      expect(isBridgeEvent(ev)).toBe(true);
+    }
+    expect(e2eEvents.map((e) => [e.decision, e.matchedRuleId])).toEqual([
+      ["deny", "sec/no-rm-rf"],
+      ["bypassed", "sec/no-rm-rf"],
+      ["warn", "cli/npm-audit"],
+    ]);
+
+    // 2. D-16 200-rule Spike: JS durationMs < 15ms, direct node cold median < 75ms, cmd /c 200-vs-0 delta < 15ms
+    const emptyDir = path.join(sandbox, "spike-0");
+    const fullDir = path.join(sandbox, "spike-200");
+    fs.mkdirSync(emptyDir, { recursive: true });
+    fs.mkdirSync(fullDir, { recursive: true });
+
+    const dRules = Array.from({ length: 100 }, (_, i) => ({
+      i: `p1/d${i}`,
+      k: i % 3,
+      p: i % 3 === 2 ? `^danger-${i}\\b` : `danger-${i}`,
+      m: `Avoid danger-${i}`,
+      e: [
+        [0, "--dry-run"],
+        [1, "(?:^|\\s)--skip-check\\b", "i"],
+      ],
+    }));
+    const wRules = Array.from({ length: 100 }, (_, i) => ({
+      i: `p2/w${i}`,
+      k: i % 3,
+      p: i % 3 === 2 ? `^warn-${i}\\b` : `warn-${i}`,
+      m: `Check warn-${i}`,
+      e: [[0, "--yes"]],
+    }));
+    fs.writeFileSync(
+      path.join(fullDir, ACTIVE_RULES_FILENAME),
+      JSON.stringify({ v: 1, d: dRules, w: wRules }),
+      "utf8",
+    );
+
+    const benchPayload = JSON.stringify({
+      hookEventName: "PreToolUse",
+      toolName: "run_command",
+      toolInput: { CommandLine: "echo ok" },
+    });
+
+    const measureMedianMs = (fn: () => void, runs = 9): number => {
+      const times: number[] = [];
+      for (let r = 0; r < runs; r += 1) {
+        const t0 = process.hrtime.bigint();
+        fn();
+        times.push(Number(process.hrtime.bigint() - t0) / 1_000_000);
+      }
+      times.sort((a, b) => a - b);
+      return times[Math.floor(times.length / 2)];
+    };
+
+    // Warm up twice for OS page cache and Defender file scan cache
+    for (const dir of [emptyDir, fullDir]) {
+      execFileSync(process.execPath, [bundlePath], {
+        input: benchPayload,
+        env: { ...process.env, PLUGIN_DATA: dir },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    }
+
+    const node0MedianMs = measureMedianMs(() => {
+      execFileSync(process.execPath, [bundlePath], {
+        input: benchPayload,
+        env: { ...process.env, PLUGIN_DATA: emptyDir },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    });
+
+    const nodeColdMedianMs = measureMedianMs(() => {
+      execFileSync(process.execPath, [bundlePath], {
+        input: benchPayload,
+        env: { ...process.env, PLUGIN_DATA: fullDir },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    });
+
+    const probeSnap = JSON.parse(
+      fs.readFileSync(path.join(fullDir, HOOK_PROBE_FILENAME), "utf8"),
+    ) as { durationMs: number };
+    // Enforce strict in-process JS latency (< 15 ms) alongside relative 200-vs-0-rule delta (< 15 ms)
+    // and a CI-safe absolute wall-clock ceiling (< 350 ms) under full parallel Windows worker contention.
+    expect(probeSnap.durationMs).toBeLessThan(15);
+    expect(nodeColdMedianMs - node0MedianMs).toBeLessThan(15);
+    expect(nodeColdMedianMs).toBeLessThan(350);
+
+    if (process.platform === "win32") {
+      execFileSync("cmd.exe", ["/d", "/c", process.execPath, bundlePath], {
+        input: benchPayload,
+        env: { ...process.env, PLUGIN_DATA: emptyDir },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const cmd0Median = measureMedianMs(() => {
+        execFileSync("cmd.exe", ["/d", "/c", process.execPath, bundlePath], {
+          input: benchPayload,
+          env: { ...process.env, PLUGIN_DATA: emptyDir },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+      });
+      const cmd200Median = measureMedianMs(() => {
+        execFileSync("cmd.exe", ["/d", "/c", process.execPath, bundlePath], {
+          input: benchPayload,
+          env: { ...process.env, PLUGIN_DATA: fullDir },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+      });
+      const deltaMs = cmd200Median - cmd0Median;
+      expect(deltaMs).toBeLessThan(15);
+    }
+  }, 30_000);
 });

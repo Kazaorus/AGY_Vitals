@@ -1,6 +1,8 @@
 import { Check, RefreshCw, WifiOff, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
-import type { ConversationDegradedReason, ConversationServiceStatus } from "../../shared";
+import type { ConversationServiceStatus } from "../../shared";
+import type { I18nTranslator } from "../../shared/i18n";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface FsOnlyStatusBadgeProps {
   status: ConversationServiceStatus;
@@ -8,27 +10,18 @@ export interface FsOnlyStatusBadgeProps {
   onRetry?: () => void;
 }
 
-const DEGRADED_REASON_COPY: Record<ConversationDegradedReason, string> = {
-  missing_env:
-    "Optional ConversationService enrichment is inactive because Antigravity does not inject ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN into plugin MCP server subprocesses by default.",
-  timeout: "ConversationService RPC timed out after 2s; using local filesystem telemetry.",
-  auth_error: "ConversationService rejected the CSRF token or session credentials.",
-  unreachable: "Unable to connect to local Antigravity ConversationService endpoint.",
-  invalid_response: "ConversationService returned an unexpected response payload.",
-};
-
-function getReasonDescription(status: ConversationServiceStatus): string {
+function getReasonDescription(status: ConversationServiceStatus, t: I18nTranslator): string {
   if (status.degradedReason) {
-    return DEGRADED_REASON_COPY[status.degradedReason];
+    return t(`fsOnly.reason.${status.degradedReason}`);
   }
-  return "Optional ConversationService enrichment is unavailable; local filesystem telemetry remains active.";
+  return t("fsOnly.reason.default");
 }
 
-function formatBridgeDetail(detail: string, isMissingEnv: boolean): string {
+function formatBridgeDetail(detail: string, isMissingEnv: boolean, t: I18nTranslator): string {
   const missingPrefix = "Missing required environment variable(s):";
   if (isMissingEnv && detail.startsWith(missingPrefix)) {
     const vars = detail.slice(missingPrefix.length).trim();
-    return vars ? `Not injected: ${vars}` : "Not injected";
+    return vars ? t("fsOnly.notInjectedVars", { vars }) : t("fsOnly.notInjected");
   }
   return detail;
 }
@@ -38,6 +31,7 @@ function formatBridgeDetail(detail: string, isMissingEnv: boolean): string {
  * Expands an accessible popover with degradation reason, probe timestamps, and Retry Connection.
  */
 export function FsOnlyStatusBadge({ status, retrying = false, onRetry }: FsOnlyStatusBadgeProps) {
+  const { t, effectiveLocale } = useI18n();
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -76,8 +70,13 @@ export function FsOnlyStatusBadge({ status, retrying = false, onRetry }: FsOnlyS
     return null;
   }
 
-  const reasonDescription = getReasonDescription(status);
+  const reasonDescription = getReasonDescription(status, t);
   const isMissingEnv = status.degradedReason === "missing_env";
+  const badgeLabel = t("fsOnly.badge");
+  const badgeAriaLabel =
+    effectiveLocale === "en" || badgeLabel.includes("FS-Only")
+      ? badgeLabel
+      : `${badgeLabel} (FS-Only)`;
   const retryButtonClassName = isMissingEnv
     ? "inline-flex items-center gap-2 rounded border border-line-1 bg-surface-2 px-4 py-2 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3 disabled:opacity-50"
     : "inline-flex items-center gap-2 rounded bg-accent px-4 py-2 text-sm font-normal text-fg-inverse transition-opacity hover:opacity-90 disabled:opacity-50";
@@ -91,24 +90,27 @@ export function FsOnlyStatusBadge({ status, retrying = false, onRetry }: FsOnlyS
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-controls={open ? dialogId : undefined}
-        title={`FS-Only Mode Active: ${reasonDescription}`}
-        className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-status-warn-border bg-status-warn-bg px-2 py-1 text-xs font-semibold leading-none text-status-warn transition-colors hover:bg-surface-3"
+        aria-label={badgeAriaLabel}
+        title={t("fsOnly.badgeTitle", { reason: reasonDescription })}
+        className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded border border-status-warn-border bg-status-warn-bg px-0 text-xs font-semibold leading-none text-status-warn transition-colors hover:bg-surface-3 min-[580px]:h-auto min-[580px]:w-auto min-[580px]:px-2 min-[580px]:py-1"
       >
         <WifiOff size={12} className="shrink-0" aria-hidden="true" />
-        <span>FS-Only</span>
+        <span className="hidden min-[580px]:inline">{badgeLabel}</span>
       </button>
 
       {open ? (
         <div
           id={dialogId}
           role="dialog"
-          aria-label="FS-Only Degradation Details"
+          aria-label={t("fsOnly.dialogLabel")}
           className="absolute right-0 top-full z-20 mt-2 w-[320px] max-w-[calc(100vw-32px)] rounded-lg border border-line-1 bg-surface-2 p-4 text-left shadow-sm"
         >
           <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <WifiOff size={16} className="shrink-0 text-status-warn" aria-hidden="true" />
-              <span className="truncate text-sm font-semibold text-fg-1">FS-Only Mode Active</span>
+              <span className="truncate text-sm font-semibold text-fg-1">
+                {t("fsOnly.dialogTitle")}
+              </span>
             </div>
             <button
               type="button"
@@ -116,8 +118,8 @@ export function FsOnlyStatusBadge({ status, retrying = false, onRetry }: FsOnlyS
                 setOpen(false);
                 triggerRef.current?.focus();
               }}
-              aria-label="Close Degradation Details"
-              title="Close Degradation Details"
+              aria-label={t("fsOnly.closeDetails")}
+              title={t("fsOnly.closeDetails")}
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-line-1 bg-surface-1 text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
             >
               <X size={16} aria-hidden="true" />
@@ -126,7 +128,7 @@ export function FsOnlyStatusBadge({ status, retrying = false, onRetry }: FsOnlyS
 
           <div className="mt-2 flex items-center gap-2 rounded border border-status-ok-border bg-status-ok-bg px-2 py-2 text-xs font-normal text-status-ok">
             <Check size={16} className="shrink-0" aria-hidden="true" />
-            <span>Local .system_generated/ telemetry is running normally.</span>
+            <span>{t("fsOnly.localTelemetryOk")}</span>
           </div>
 
           <p className="mt-2 text-sm font-normal text-fg-2">{reasonDescription}</p>
@@ -134,17 +136,17 @@ export function FsOnlyStatusBadge({ status, retrying = false, onRetry }: FsOnlyS
           {status.degradedDetail ? (
             <div className="mt-2 rounded border border-line-1 bg-surface-1 px-2 py-2">
               <div className="text-xs font-semibold text-fg-2">
-                {isMissingEnv ? "Optional LS Bridge" : "Bridge Detail"}
+                {isMissingEnv ? t("fsOnly.optionalBridge") : t("fsOnly.bridgeDetail")}
               </div>
               <p className="mt-1 break-words font-mono text-xs font-normal text-fg-2">
-                {formatBridgeDetail(status.degradedDetail, isMissingEnv)}
+                {formatBridgeDetail(status.degradedDetail, isMissingEnv, t)}
               </p>
             </div>
           ) : null}
 
           <dl className="mt-4 flex flex-col gap-1 text-xs">
             <div className="flex items-center justify-between gap-2">
-              <dt className="font-semibold text-fg-2">Last Probe</dt>
+              <dt className="font-semibold text-fg-2">{t("fsOnly.lastProbe")}</dt>
               <dd
                 className="min-w-0 truncate font-mono font-normal text-fg-1"
                 title={status.lastAttemptAt}
@@ -154,7 +156,7 @@ export function FsOnlyStatusBadge({ status, retrying = false, onRetry }: FsOnlyS
             </div>
             {status.lastSuccessAt ? (
               <div className="flex items-center justify-between gap-2">
-                <dt className="font-semibold text-fg-2">Last Sync</dt>
+                <dt className="font-semibold text-fg-2">{t("fsOnly.lastSync")}</dt>
                 <dd
                   className="min-w-0 truncate font-mono font-normal text-fg-1"
                   title={status.lastSuccessAt}
@@ -165,7 +167,7 @@ export function FsOnlyStatusBadge({ status, retrying = false, onRetry }: FsOnlyS
             ) : null}
             {status.endpoint ? (
               <div className="flex items-center justify-between gap-2">
-                <dt className="font-semibold text-fg-2">Endpoint</dt>
+                <dt className="font-semibold text-fg-2">{t("fsOnly.endpoint")}</dt>
                 <dd
                   className="min-w-0 truncate font-mono font-normal text-fg-1"
                   title={status.endpoint}
@@ -188,7 +190,7 @@ export function FsOnlyStatusBadge({ status, retrying = false, onRetry }: FsOnlyS
                 className={retrying ? "animate-spin" : undefined}
                 aria-hidden="true"
               />
-              <span>{retrying ? "Retrying Connection…" : "Retry Connection"}</span>
+              <span>{retrying ? t("fsOnly.retrying") : t("fsOnly.retry")}</span>
             </button>
           </div>
         </div>

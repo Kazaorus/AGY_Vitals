@@ -11,7 +11,10 @@ import {
   type TelemetrySnapshot,
   type TelemetryTask,
 } from "../../src/shared";
+import { AttachedContextPillBar } from "../../src/ui/components/AttachedContextPillBar";
 import { LiveLogDrawer } from "../../src/ui/components/LiveLogDrawer";
+import { TaskActionBar } from "../../src/ui/components/TaskActionBar";
+import { TaskCapsuleRow } from "../../src/ui/components/TaskCapsuleRow";
 import { TelemetryWorkspace } from "../../src/ui/components/TelemetryWorkspace";
 
 const originalExecCommandDescriptor = Object.getOwnPropertyDescriptor(document, "execCommand");
@@ -1065,5 +1068,202 @@ describe("Phase 6 Rescue Actions (TaskActionBar, KillConfirmBar, Open Raw Log, W
       fireEvent.click(copyBtnAfter);
     });
     expect(writeTextMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders AttachedContextPillBar single-line controls, stale badge, collapsible monospaced preview, and callbacks", () => {
+    const onChangeGranularity = vi.fn();
+    const onRefresh = vi.fn();
+    const onClear = vi.fn();
+
+    const { rerender } = render(
+      <AttachedContextPillBar
+        pill={{
+          targetKind: "task",
+          taskId: "conv-1::task-7",
+          label: "Stuck Dev Server",
+          granularity: "compact",
+          text: "[AGY Vitals Diagnostic Context] task=conv-1/task-7\nstate=SUSPECTED_DEADLOCK",
+          bytes: 82,
+          fingerprint: "fp-1",
+          hostConversationId: "conv-1",
+        }}
+        isStale={false}
+        onChangeGranularity={onChangeGranularity}
+        onRefresh={onRefresh}
+        onClear={onClear}
+      />,
+    );
+
+    const bar = screen.getByTestId("attached-context-pill-bar");
+    expect(bar.getAttribute("role")).toBeNull();
+    expect(bar.getAttribute("aria-live")).toBeNull();
+    const statusSummary = within(bar).getByRole("status");
+    expect(statusSummary.getAttribute("aria-live")).toBe("polite");
+    expect(statusSummary.textContent).toContain("Attached: Stuck Dev Server");
+    expect(screen.getByTestId("context-pill-bytes").textContent).toBe("82 B");
+    expect(screen.queryByTestId("context-pill-stale-badge")).toBeNull();
+    expect(screen.queryByTestId("context-pill-preview")).toBeNull();
+
+    const compactBtn = screen.getByRole("button", { name: "Compact" });
+    const withTailBtn = screen.getByRole("button", { name: "With Log Tail" });
+    expect(compactBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(withTailBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Clicking already active granularity does not re-fire; clicking inactive switches.
+    fireEvent.click(compactBtn);
+    expect(onChangeGranularity).not.toHaveBeenCalled();
+    fireEvent.click(withTailBtn);
+    expect(onChangeGranularity).toHaveBeenCalledWith("with_log_tail");
+
+    // Toggle collapsible preview.
+    const previewBtn = screen.getByRole("button", { name: "Preview" });
+    expect(previewBtn.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(previewBtn);
+    const previewPre = screen.getByTestId("context-pill-preview");
+    expect(previewPre.tagName).toBe("PRE");
+    expect(previewPre.textContent).toContain("[AGY Vitals Diagnostic Context]");
+    expect(screen.getByRole("button", { name: "Hide Preview" }).getAttribute("aria-expanded")).toBe(
+      "true",
+    );
+
+    // Stale snapshot highlights Refresh and displays stale badge.
+    rerender(
+      <AttachedContextPillBar
+        pill={{
+          targetKind: "session_alerts",
+          label: "Session Alerts (3)",
+          alertCount: 3,
+          granularity: "with_log_tail",
+          text: "[AGY Vitals Session Alerts Context] alerts=3",
+          bytes: 512,
+          fingerprint: "fp-2",
+        }}
+        isStale={true}
+        onChangeGranularity={onChangeGranularity}
+        onRefresh={onRefresh}
+        onClear={onClear}
+      />,
+    );
+
+    expect(bar.textContent).toContain("Attached: Session Alerts (3)");
+    expect(screen.getByTestId("context-pill-stale-badge").textContent).toBe("Snapshot Updated");
+    const refreshBtn = screen.getByRole("button", { name: "Refresh" });
+    expect(refreshBtn.getAttribute("data-stale")).toBe("true");
+    expect(refreshBtn.className).toContain("border-status-warn-border");
+
+    fireEvent.click(refreshBtn);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes TaskActionBar Attach Context for all task states on aux_pane/inline (2 buttons on inline), hides on global, and renders TaskCapsuleRow highlight", () => {
+    const onAttachContext = vi.fn();
+    const onCopyMarkdownReport = vi.fn();
+    const activeTask = makeDeadlockTask({
+      taskKey: "conv-1/active",
+      status: "running",
+      health: makeDeadlockHealth({ healthState: "ACTIVE", wakeupNeeded: false }),
+    });
+    const doneTask = makeDeadlockTask({
+      taskKey: "conv-1/done",
+      status: "completed",
+      health: makeDeadlockHealth({ healthState: "DONE", wakeupNeeded: false }),
+    });
+
+    const auxCaps = {
+      canCallServerTools: true,
+      canSendMessage: true,
+      canUpdateModelContext: true,
+      canToggleAuxPane: true,
+      canOpenLinks: true,
+      isGlobalSurface: false,
+      supportsSettings: true,
+    };
+
+    const { rerender, container } = render(
+      <TaskActionBar
+        task={activeTask}
+        surface="inline"
+        surfaceCaps={auxCaps}
+        canDirectAttachContext={true}
+        attachedContext={false}
+        confirmingKill={false}
+        onAttachContext={onAttachContext}
+        onCopyMarkdownReport={onCopyMarkdownReport}
+      />,
+    );
+
+    const inlineBar = screen.getByTestId("task-action-bar");
+    expect(within(inlineBar).getAllByRole("button")).toHaveLength(2);
+    const attachBtn = within(inlineBar).getByRole("button", { name: "Attach Context" });
+    expect(attachBtn.className).toContain("h-8 w-8");
+    fireEvent.click(attachBtn);
+    expect(onAttachContext).toHaveBeenCalledWith(activeTask);
+
+    // Completed task on aux_pane with attachedContext=true and direct attach shows Refresh Attached Context active styling.
+    rerender(
+      <TaskActionBar
+        task={doneTask}
+        surface="aux_pane"
+        surfaceCaps={auxCaps}
+        canDirectAttachContext={true}
+        attachedContext={true}
+        confirmingKill={false}
+        onAttachContext={onAttachContext}
+        onCopyMarkdownReport={onCopyMarkdownReport}
+      />,
+    );
+    const reattachBtn = screen.getByRole("button", { name: "Refresh Attached Context" });
+    expect(reattachBtn.getAttribute("data-attached-context")).toBe("true");
+    expect(reattachBtn.className).toContain("border-status-info-border");
+    expect(reattachBtn.className).toContain("bg-status-info-bg");
+
+    // Non-host-bound / unsupported capability switches to Copy Diagnostic Context icon button.
+    rerender(
+      <TaskActionBar
+        task={doneTask}
+        surface="inline"
+        surfaceCaps={auxCaps}
+        canDirectAttachContext={false}
+        attachedContext={false}
+        confirmingKill={false}
+        onAttachContext={onAttachContext}
+        onCopyMarkdownReport={onCopyMarkdownReport}
+      />,
+    );
+    expect(within(screen.getByTestId("task-action-bar")).getAllByRole("button")).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Copy Diagnostic Context" })).toBeTruthy();
+
+    // Global surface hides Attach Context entirely.
+    rerender(
+      <TaskActionBar
+        task={activeTask}
+        surface="global"
+        surfaceCaps={{ ...auxCaps, isGlobalSurface: true, canUpdateModelContext: false }}
+        canDirectAttachContext={false}
+        confirmingKill={false}
+        onAttachContext={onAttachContext}
+        onCopyMarkdownReport={onCopyMarkdownReport}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: /Attach Context|Copy Diagnostic Context/ }),
+    ).toBeNull();
+
+    // TaskCapsuleRow attachedContext active highlight (unselected vs selected).
+    rerender(
+      <TaskCapsuleRow
+        task={activeTask}
+        selected={false}
+        attachedContext={true}
+        onSelect={vi.fn()}
+      />,
+    );
+    const rowEl = container.querySelector("[data-attached-context='true']") as HTMLElement;
+    expect(rowEl).toBeTruthy();
+    expect(rowEl.className).toContain("border-status-info-border");
+    expect(rowEl.className).toContain("bg-status-info-bg");
   });
 });

@@ -40,6 +40,7 @@ import {
   sanitizeReportForExport,
   TASK_SILENT_THRESHOLD_MS,
   THEME_SWATCH_TOKENS,
+  UI_LOCALE_PREF_VALUES,
   UI_PREFS_FILENAME,
 } from "../../src/shared/index";
 
@@ -83,6 +84,7 @@ describe("shared constants contract", () => {
 
     expect(SCHEDULER_DEFAULTS.LOG_FOLLOW_ACTIVE_MS).toBe(1_500);
     expect(SCHEDULER_DEFAULTS.LOG_FOLLOW_TERMINAL_MS).toBe(5_000);
+    expect(UI_LOCALE_PREF_VALUES).toEqual(["auto", "en", "zh-CN"]);
     expect(DEFAULT_UI_PREFS).toEqual({
       silenceThresholdMs: 15_000,
       deadlockConfirmMs: 30_000,
@@ -95,6 +97,8 @@ describe("shared constants contract", () => {
       governanceStrictPreToolUse: true,
       defaultHealthFilter: "all",
       collapseTerminalDefault: true,
+      locale: "auto",
+      contextAttachGranularity: "compact",
     });
   });
 });
@@ -338,7 +342,7 @@ describe("runtime type guards", () => {
           platform: "win32",
           nodeVersion: "v24.22.1",
           serverName: "agy-vitals_core",
-          pluginVersion: "1.0.2",
+          pluginVersion: "2.0.0",
           pluginDataDir: "C:\\Users\\<USER>\\data",
           env: validEnv,
         },

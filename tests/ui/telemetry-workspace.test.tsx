@@ -1,12 +1,24 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import type { App } from "@modelcontextprotocol/ext-apps";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  within,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  BUILTIN_HYGIENE_RULES,
   type ConversationServiceStatus,
   getTaskCompositeId,
   type HostContextSnapshot,
+  MCP_TOOL_NAMES,
   type TelemetrySnapshot,
   type TelemetryTask,
 } from "../../src/shared";
+import { useMcpApp } from "../../src/ui/bridge/use-mcp-app";
 import { LiveLogDrawer } from "../../src/ui/components/LiveLogDrawer";
 import { SurfaceHeader } from "../../src/ui/components/SurfaceHeader";
 import {
@@ -16,6 +28,7 @@ import {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -1100,7 +1113,8 @@ describe("TelemetryWorkspace states, discrepancy sorting, and multi-surface layo
     expect(within(drawer).getByText("Zombie").getAttribute("title")).toBe("ZOMBIE_STALE");
   });
 
-  it("renders SurfaceHeader three-mode switching and omits Settings button on inline surface (D-13)", () => {
+  it("renders SurfaceHeader four-mode switching and shows Toggle Insights across aux_pane, global, and inline while omitting Settings on inline", () => {
+    const onToggleInsights = vi.fn();
     const onToggleSettings = vi.fn();
     const onToggleDiagnostics = vi.fn();
 
@@ -1110,17 +1124,24 @@ describe("TelemetryWorkspace states, discrepancy sorting, and multi-surface layo
         theme="dark"
         activeView="settings"
         onRefresh={vi.fn()}
+        onToggleInsights={onToggleInsights}
         onToggleSettings={onToggleSettings}
         onToggleDiagnostics={onToggleDiagnostics}
         refreshLabel="Reload Preferences"
       />,
     );
 
+    const insightsBtn = screen.getByRole("button", { name: "Toggle Insights" });
     const settingsBtn = screen.getByRole("button", { name: "Open Settings" });
     const diagBtn = screen.getByRole("button", { name: "Toggle Host Diagnostics" });
+    expect(insightsBtn.getAttribute("aria-pressed")).toBe("false");
     expect(settingsBtn.getAttribute("aria-pressed")).toBe("true");
     expect(diagBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(insightsBtn.className).toContain("h-8");
+    expect(insightsBtn.className).toContain("w-8");
 
+    fireEvent.click(insightsBtn);
+    expect(onToggleInsights).toHaveBeenCalledTimes(1);
     fireEvent.click(settingsBtn);
     expect(onToggleSettings).toHaveBeenCalledTimes(1);
     fireEvent.click(diagBtn);
@@ -1128,17 +1149,300 @@ describe("TelemetryWorkspace states, discrepancy sorting, and multi-surface layo
 
     rerender(
       <SurfaceHeader
-        surface="inline"
-        theme="light"
-        activeView="tasks"
+        surface="global"
+        theme="dark"
+        activeView="insights"
         onRefresh={vi.fn()}
+        onToggleInsights={onToggleInsights}
         onToggleSettings={onToggleSettings}
         onToggleDiagnostics={onToggleDiagnostics}
-        refreshLabel="Refresh Telemetry"
+        refreshLabel="Refresh Insights"
       />,
     );
+    expect(
+      screen.getByRole("button", { name: "Toggle Insights" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(screen.getByRole("button", { name: "Open Settings" }).getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+
+    rerender(
+      <SurfaceHeader
+        surface="inline"
+        theme="light"
+        activeView="insights"
+        onRefresh={vi.fn()}
+        onToggleInsights={onToggleInsights}
+        onToggleSettings={onToggleSettings}
+        onToggleDiagnostics={onToggleDiagnostics}
+        refreshLabel="Refresh Insights"
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: "Toggle Insights" }).getAttribute("aria-pressed"),
+    ).toBe("true");
     expect(screen.queryByRole("button", { name: "Open Settings" })).toBeNull();
     expect(screen.getByRole("button", { name: "Toggle Host Diagnostics" })).toBeTruthy();
+  });
+
+  it("renders SurfaceHeader 5-view Shield button on aux_pane and global while hiding it on inline", () => {
+    const onToggleRules = vi.fn();
+
+    const { rerender } = render(
+      <SurfaceHeader
+        surface="aux_pane"
+        theme="dark"
+        activeView="rules"
+        onRefresh={vi.fn()}
+        onToggleInsights={vi.fn()}
+        onToggleRules={onToggleRules}
+        onToggleSettings={vi.fn()}
+        onToggleDiagnostics={vi.fn()}
+      />,
+    );
+
+    const rulesBtnAux = screen.getByRole("button", { name: "Toggle Rules" });
+    expect(rulesBtnAux.getAttribute("aria-pressed")).toBe("true");
+    expect(rulesBtnAux.className).toContain("h-8");
+    expect(rulesBtnAux.className).toContain("w-8");
+    fireEvent.click(rulesBtnAux);
+    expect(onToggleRules).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <SurfaceHeader
+        surface="global"
+        theme="dark"
+        activeView="insights"
+        onRefresh={vi.fn()}
+        onToggleInsights={vi.fn()}
+        onToggleRules={onToggleRules}
+        onToggleSettings={vi.fn()}
+        onToggleDiagnostics={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Toggle Rules" }).getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+
+    rerender(
+      <SurfaceHeader
+        surface="inline"
+        theme="light"
+        activeView="insights"
+        onRefresh={vi.fn()}
+        onToggleInsights={vi.fn()}
+        onToggleRules={onToggleRules}
+        onToggleSettings={vi.fn()}
+        onToggleDiagnostics={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Toggle Rules" })).toBeNull();
+  });
+
+  it("dispatches rules RPCs via ToolScheduler Lanes C/D, serializes mutations, and pauses 2.5s LIST_TASKS polling on rules view", async () => {
+    vi.useFakeTimers();
+
+    const listRulesPayload = {
+      builtinRules: [],
+      packs: [
+        {
+          schemaVersion: 1 as const,
+          id: "local-custom",
+          name: "Local Custom",
+          version: "1.0.0",
+          enabled: true,
+          rules: [],
+        },
+      ],
+      activeRuleCount: 0,
+      totalCustomRuleCount: 0,
+      conflicts: [],
+      governanceStrictPreToolUse: true,
+      limits: {
+        maxPacks: 20,
+        maxTotalRules: 200,
+        maxRulesPerPack: 50,
+        maxPatternChars: 256,
+        maxExemptions: 8,
+        maxExemptionPatternChars: 128,
+        maxMessageChars: 240,
+      },
+    };
+
+    const callOrder: string[] = [];
+    let releaseFirstMutation: (() => void) | undefined;
+
+    const callServerToolMock = vi.fn(
+      async ({ name, arguments: args }: { name: string; arguments?: Record<string, unknown> }) => {
+        callOrder.push(name);
+        if (name === MCP_TOOL_NAMES.LIST_TASKS) {
+          return {
+            content: [],
+            structuredContent: makeSnapshot([]),
+          };
+        }
+        if (name === MCP_TOOL_NAMES.GET_PREFS) {
+          return {
+            content: [],
+            structuredContent: {
+              schemaVersion: 1,
+              updatedAt: "2026-12-03T00:00:00.000Z",
+              silenceThresholdMs: 15_000,
+              deadlockConfirmMs: 30_000,
+              autoFollowDefault: true,
+              wrapLinesDefault: true,
+              autoEscalateEnabled: false,
+              governanceStrictPreToolUse: true,
+              defaultHealthFilter: "all",
+              collapseTerminalDefault: true,
+              locale: "auto",
+            },
+          };
+        }
+        if (name === MCP_TOOL_NAMES.LIST_RULES) {
+          return { content: [], structuredContent: listRulesPayload };
+        }
+        if (name === MCP_TOOL_NAMES.TEST_RULES) {
+          return {
+            content: [],
+            structuredContent: {
+              ok: true,
+              decision: "warn",
+              matchedRuleId: "local-custom/warn-demo",
+              reason: "Warn demo",
+              hasAllowMarker: false,
+              strictMode: true,
+              winningMatch: null,
+              shadowedMatches: [],
+              exemptedMatches: [],
+              hintMatches: [],
+            },
+          };
+        }
+        if (name === MCP_TOOL_NAMES.SAVE_RULE_PACK) {
+          if (args?.confirmOverwrite !== true) {
+            await new Promise<void>((resolve) => {
+              releaseFirstMutation = resolve;
+            });
+            return {
+              content: [],
+              structuredContent: {
+                ok: false,
+                requiresOverwriteConfirm: true,
+                overwritePreview: {
+                  packId: "demo-pack",
+                  existingVersion: "1.0.0",
+                  incomingVersion: "1.1.0",
+                  existingRuleCount: 1,
+                  incomingRuleCount: 2,
+                },
+              },
+            };
+          }
+          return {
+            content: [],
+            structuredContent: {
+              ok: true,
+              pack: listRulesPayload.packs[0],
+              activeRuleCount: 1,
+              conflicts: [],
+            },
+          };
+        }
+        if (name === MCP_TOOL_NAMES.TOGGLE_RULE) {
+          return {
+            content: [],
+            structuredContent: {
+              ok: true,
+              pack: listRulesPayload.packs[0],
+              activeRuleCount: 1,
+              conflicts: [],
+            },
+          };
+        }
+        return { content: [], structuredContent: {} };
+      },
+    );
+
+    const mockApp = {
+      ontoolinput: undefined,
+      ontoolresult: undefined,
+      ontoolcancelled: undefined,
+      onhostcontextchanged: undefined,
+      onerror: undefined,
+      connect: vi.fn(async () => {}),
+      getHostCapabilities: vi.fn(() => ({
+        serverTools: { listChanged: false },
+      })),
+      getHostContext: vi.fn(() => ({
+        theme: "dark",
+        displayMode: "inline",
+        platform: "win32",
+      })),
+      callServerTool: callServerToolMock,
+    } as unknown as App;
+
+    const { result } = renderHook(() =>
+      useMcpApp({
+        appFactory: () => mockApp,
+        initialSurface: "aux_pane",
+        enablePolling: true,
+        activeView: "rules",
+      }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    // Entering rules view auto-loads rulesData via Lane D and pauses 2.5s LIST_TASKS polling.
+    expect(result.current.rulesData).toEqual(listRulesPayload);
+    const listTasksCallsAfterMount = callOrder.filter(
+      (n) => n === MCP_TOOL_NAMES.LIST_TASKS,
+    ).length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+    expect(callOrder.filter((n) => n === MCP_TOOL_NAMES.LIST_TASKS).length).toBe(
+      listTasksCallsAfterMount,
+    );
+
+    // Dry-Run runs on Lane D.
+    await act(async () => {
+      await result.current.testRules({ command: "echo hi" });
+    });
+    expect(
+      (result.current.schedulerMetrics.lanes.find((l) => l.laneId === "D")?.completedCount ?? 0) >=
+        2,
+    ).toBe(true);
+    expect(result.current.dryRunResult?.ok).toBe(true);
+    if (result.current.dryRunResult?.ok) {
+      expect(result.current.dryRunResult.decision).toBe("warn");
+    }
+
+    // Concurrent mutations serialize strictly on Lane C via rulesMutationChainRef.
+    let pSave!: Promise<unknown>;
+    let pToggle!: Promise<unknown>;
+    act(() => {
+      pSave = result.current.saveRulePack({ packJson: '{"id":"demo-pack"}' });
+      pToggle = result.current.toggleRule({ packId: "local-custom", enabled: false });
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(callOrder.filter((n) => n === MCP_TOOL_NAMES.SAVE_RULE_PACK)).toHaveLength(1);
+    expect(callOrder.filter((n) => n === MCP_TOOL_NAMES.TOGGLE_RULE)).toHaveLength(0);
+
+    releaseFirstMutation?.();
+    const [saveRes] = await act(async () => Promise.all([pSave, pToggle]));
+    expect(saveRes).toMatchObject({ ok: false, requiresOverwriteConfirm: true });
+    expect(callOrder.filter((n) => n === MCP_TOOL_NAMES.TOGGLE_RULE)).toHaveLength(1);
+    expect(
+      (result.current.schedulerMetrics.lanes.find((l) => l.laneId === "C")?.completedCount ?? 0) >=
+        2,
+    ).toBe(true);
   });
 
   it("integrates 6-state capsule filtering, multi-level lineage tree, approval propagation, and terminal folding in aux_pane", () => {
@@ -1654,5 +1958,325 @@ describe("TelemetryWorkspace states, discrepancy sorting, and multi-surface layo
     );
     expect(screen.getByTestId("focus-source-badge").textContent).toBe("Host Bound");
     expect(screen.queryByTestId("session-quick-pills")).toBeNull();
+  });
+
+  it("exposes Scope Bar session alerts button on aux_pane only when scoped Alerts > 0 (including subagents)", async () => {
+    const parentHealthy = makeTask({
+      taskKey: "conv-parent:t1",
+      conversationId: "conv-parent",
+      status: "running",
+      health: {
+        healthState: "ACTIVE",
+        wakeupNeeded: false,
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 0,
+        evaluatedAt: "2026-11-27T01:05:00.000Z",
+      },
+    });
+    const subagentAlert = makeTask({
+      taskKey: "conv-child:t2",
+      conversationId: "conv-child",
+      status: "silent",
+      health: {
+        healthState: "SUSPECTED_DEADLOCK",
+        rootCause: "GRANDCHILD_HANDLE_LEAK",
+        wakeupNeeded: true,
+        wakeupReason: "deadlock_detected",
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 2,
+        evaluatedAt: "2026-11-27T01:05:00.000Z",
+      },
+    });
+
+    const baseSnap = makeSnapshot([parentHealthy, subagentAlert]);
+    const snapshot = {
+      ...baseSnap,
+      sessions: baseSnap.sessions.map((session) =>
+        session.conversationId === "conv-child"
+          ? {
+              ...session,
+              parentConversationId: "conv-parent",
+              rootConversationId: "conv-parent",
+            }
+          : session,
+      ),
+      focusSource: "host" as const,
+      focusedConversationId: "conv-parent",
+      focusedSessionIds: ["conv-parent", "conv-child"],
+    };
+    const onUpdateModelContext = vi.fn(async (text: string) => ({
+      ok: true,
+      bytes: new TextEncoder().encode(text).byteLength,
+      durationMs: 2,
+    }));
+
+    render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={snapshot}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={{
+          serverTools: true,
+          message: true,
+          updateModelContext: true,
+          openLinks: true,
+          toggleAuxPane: "unprobed",
+        }}
+        onUpdateModelContext={onUpdateModelContext}
+      />,
+    );
+
+    const btn = screen.getByTestId("attach-session-alerts-button");
+    expect(btn.textContent).toContain("Attach Alerts (1)");
+  });
+
+  it("isolates refreshRules across mutation epochs, avoids 64-char testRules dedup truncation, syncs governanceStrictPreToolUse, and tracks rulesErrorOperation (WR-01, WR-05, IN-01)", async () => {
+    vi.useFakeTimers();
+
+    const makeSnapshot = () => ({
+      schemaVersion: 1 as const,
+      generatedAt: "2026-12-04T00:00:00.000Z",
+      windowHours: 24,
+      maxSessions: 8,
+      conversationStatus: { mode: "fs_only" as const },
+      summary: {
+        activeSessionCount: 0,
+        totalTaskCount: 0,
+        runningTaskCount: 0,
+        silentTaskCount: 0,
+        discrepancyCount: 0,
+        undeliveredCount: 0,
+      },
+      sessions: [],
+      tasks: [],
+    });
+
+    let rulesVersion = 1;
+    let releaseSlowPreMutationList: (() => void) | undefined;
+    let listCallCount = 0;
+    const testCalls: Array<{ command: string; draftRule?: unknown }> = [];
+    let failNextManualList = false;
+
+    const callServerToolMock = vi.fn(
+      async ({ name, arguments: args }: { name: string; arguments?: Record<string, unknown> }) => {
+        if (name === MCP_TOOL_NAMES.LIST_TASKS) {
+          return { content: [], structuredContent: makeSnapshot() };
+        }
+        if (name === MCP_TOOL_NAMES.GET_PREFS) {
+          return {
+            content: [],
+            structuredContent: {
+              schemaVersion: 1,
+              updatedAt: "2026-12-04T00:00:00.000Z",
+              silenceThresholdMs: 15_000,
+              deadlockConfirmMs: 30_000,
+              autoFollowDefault: true,
+              wrapLinesDefault: true,
+              autoEscalateEnabled: false,
+              governanceStrictPreToolUse: true,
+              defaultHealthFilter: "all",
+              collapseTerminalDefault: true,
+              locale: "auto",
+            },
+          };
+        }
+        if (name === MCP_TOOL_NAMES.UPDATE_PREFS) {
+          return {
+            content: [],
+            structuredContent: {
+              schemaVersion: 1,
+              updatedAt: "2026-12-04T00:01:00.000Z",
+              silenceThresholdMs: 15_000,
+              deadlockConfirmMs: 30_000,
+              autoFollowDefault: true,
+              wrapLinesDefault: true,
+              autoEscalateEnabled: false,
+              governanceStrictPreToolUse: Boolean(args?.governanceStrictPreToolUse),
+              defaultHealthFilter: "all",
+              collapseTerminalDefault: true,
+              locale: "auto",
+            },
+          };
+        }
+        if (name === MCP_TOOL_NAMES.LIST_RULES) {
+          listCallCount += 1;
+          if (failNextManualList) {
+            failNextManualList = false;
+            return {
+              isError: true,
+              content: [{ type: "text", text: "MANUAL_REFRESH_ERR" }],
+            };
+          }
+          if (listCallCount === 2) {
+            await new Promise<void>((resolve) => {
+              releaseSlowPreMutationList = resolve;
+            });
+            return {
+              content: [],
+              structuredContent: {
+                builtinRules: BUILTIN_HYGIENE_RULES,
+                packs: [],
+                activeRuleCount: 999,
+                totalCustomRuleCount: 999,
+                conflicts: [],
+                governanceStrictPreToolUse: true,
+                limits: {
+                  maxPacks: 20,
+                  maxTotalRules: 200,
+                  maxRulesPerPack: 50,
+                  maxPatternChars: 256,
+                  maxExemptions: 8,
+                  maxExemptionPatternChars: 128,
+                  maxMessageChars: 240,
+                },
+              },
+            };
+          }
+          return {
+            content: [],
+            structuredContent: {
+              builtinRules: BUILTIN_HYGIENE_RULES,
+              packs: [],
+              activeRuleCount: rulesVersion,
+              totalCustomRuleCount: rulesVersion,
+              conflicts: [],
+              governanceStrictPreToolUse: true,
+              limits: {
+                maxPacks: 20,
+                maxTotalRules: 200,
+                maxRulesPerPack: 50,
+                maxPatternChars: 256,
+                maxExemptions: 8,
+                maxExemptionPatternChars: 128,
+                maxMessageChars: 240,
+              },
+            },
+          };
+        }
+        if (name === MCP_TOOL_NAMES.TOGGLE_RULE) {
+          rulesVersion = 2;
+          return {
+            content: [],
+            structuredContent: {
+              ok: true,
+              pack: {
+                schemaVersion: 1,
+                id: "local-custom",
+                name: "Local",
+                version: "1.0.0",
+                enabled: false,
+                rules: [],
+              },
+              activeRuleCount: 2,
+              conflicts: [],
+            },
+          };
+        }
+        if (name === MCP_TOOL_NAMES.TEST_RULES) {
+          testCalls.push({
+            command: String(args?.command ?? ""),
+            draftRule: args?.draftRule,
+          });
+          return {
+            content: [],
+            structuredContent: {
+              ok: true,
+              decision: "allow",
+              hasAllowMarker: false,
+              strictMode: true,
+              winningMatch: null,
+              shadowedMatches: [],
+              exemptedMatches: [],
+              hintMatches: [],
+            },
+          };
+        }
+        return { content: [], structuredContent: {} };
+      },
+    );
+
+    const mockApp = {
+      ontoolinput: undefined,
+      ontoolresult: undefined,
+      ontoolcancelled: undefined,
+      onhostcontextchanged: undefined,
+      onerror: undefined,
+      connect: vi.fn(async () => {}),
+      getHostCapabilities: vi.fn(() => ({ serverTools: { listChanged: false } })),
+      getHostContext: vi.fn(() => ({ theme: "dark", displayMode: "inline", platform: "win32" })),
+      callServerTool: callServerToolMock,
+    } as unknown as App;
+
+    const { result } = renderHook(() =>
+      useMcpApp({
+        appFactory: () => mockApp,
+        initialSurface: "aux_pane",
+        enablePolling: false,
+        activeView: "rules",
+      }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.rulesData?.activeRuleCount).toBe(1);
+
+    // WR-01 part 1: Start slow pre-mutation refresh, then run toggleRule -> post-mutation refresh uses new epoch and ignores stale 999 response.
+    let pSlowRefresh!: Promise<unknown>;
+    let pToggle!: Promise<unknown>;
+    act(() => {
+      pSlowRefresh = result.current.refreshRules({ manual: true });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    act(() => {
+      pToggle = result.current.toggleRule({ packId: "local-custom", enabled: false });
+    });
+    await act(async () => {
+      await pToggle;
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.rulesData?.activeRuleCount).toBe(2);
+
+    releaseSlowPreMutationList?.();
+    await act(async () => {
+      await pSlowRefresh;
+    });
+    expect(result.current.rulesData?.activeRuleCount).toBe(2);
+
+    // WR-01 part 2: Commands sharing identical first 64 chars must NOT be collapsed into a single deduped testRules call.
+    const prefix64 = "echo ".padEnd(70, "a");
+    await act(async () => {
+      await Promise.all([
+        result.current.testRules({ command: `${prefix64}-first` }),
+        result.current.testRules({ command: `${prefix64}-second` }),
+      ]);
+    });
+    expect(testCalls).toHaveLength(2);
+    expect(testCalls.map((c) => c.command)).toEqual([`${prefix64}-first`, `${prefix64}-second`]);
+
+    // WR-05: Saving governanceStrictPreToolUse=false in Settings syncs rulesData.governanceStrictPreToolUse in-place.
+    await act(async () => {
+      await result.current.updatePrefs({ governanceStrictPreToolUse: false });
+    });
+    expect(result.current.rulesData?.governanceStrictPreToolUse).toBe(false);
+
+    // IN-01: Manual refresh failure sets rulesErrorOperation="fetch".
+    failNextManualList = true;
+    await act(async () => {
+      await result.current.refreshRules({ manual: true });
+    });
+    expect(result.current.rulesErrorCode).toBe("MANUAL_REFRESH_ERR");
+    expect(result.current.rulesErrorOperation).toBe("fetch");
   });
 });

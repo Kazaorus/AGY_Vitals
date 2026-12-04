@@ -7,7 +7,11 @@ import {
   readGovernanceStrictPrefSync,
   scanPowerShellCommand,
 } from "../../src/hooks/pre-tool-governance";
-import { MAX_DENY_REASON_CHARS, UI_PREFS_FILENAME } from "../../src/shared/constants";
+import {
+  ACTIVE_RULES_FILENAME,
+  MAX_DENY_REASON_CHARS,
+  UI_PREFS_FILENAME,
+} from "../../src/shared/constants";
 
 const tempDirs: string[] = [];
 
@@ -322,5 +326,328 @@ describe("Group 4: non-run_command passthrough and fail-open behavior", () => {
       stdoutObj: { decision: "allow" },
       decision: "allow",
     });
+  });
+});
+
+describe("Group 5: Phase 10 tiered active-rules.json governance, matchers, exemptions, and fail-open", () => {
+  function writeActiveRules(pluginDataDir: string, payload: unknown): string {
+    const filePath = path.join(pluginDataDir, ACTIVE_RULES_FILENAME);
+    fs.writeFileSync(
+      filePath,
+      typeof payload === "string" ? payload : JSON.stringify(payload),
+      "utf8",
+    );
+    return filePath;
+  }
+
+  it("enforces D-01 five-tier precedence: builtin 4 > custom deny > python_unbuffered > custom warn > allow", () => {
+    const pluginDataDir = makeTempDir("agy-vitals-pretool-tiers-");
+    writeActiveRules(pluginDataDir, {
+      v: 1,
+      d: [
+        {
+          i: "custom-pack/block-start",
+          k: 0,
+          p: "start-process",
+          m: "Custom start-process block",
+        },
+        {
+          i: "custom-pack/block-py",
+          k: 0,
+          p: "python",
+          m: "Block direct python invocation",
+        },
+      ],
+      w: [
+        {
+          i: "warn-pack/warn-py3",
+          k: 0,
+          p: "python3",
+          m: "Observe python3 invocation",
+        },
+        {
+          i: "warn-pack/warn-npm",
+          k: 0,
+          p: "npm",
+          m: "Observe npm invocation",
+        },
+      ],
+    });
+
+    // Built-in tier 1 wins over custom deny on the same command
+    const builtInWins = evaluatePreToolGovernance(
+      makeRunCommandPayload("Start-Process node.exe"),
+      pluginDataDir,
+    );
+    expect(builtInWins.decision).toBe("deny");
+    expect(builtInWins.matchedRule).toBe("start_process_detached");
+
+    // Custom deny (tier 2) wins over python_unbuffered (tier 3)
+    const customDenyOverPython = evaluatePreToolGovernance(
+      makeRunCommandPayload("python script.py"),
+      pluginDataDir,
+    );
+    expect(customDenyOverPython.decision).toBe("deny");
+    expect(customDenyOverPython.matchedRule).toBe("custom-pack/block-py");
+    expect(customDenyOverPython.stdoutObj.decision).toBe("deny");
+    expect(customDenyOverPython.stdoutObj.overwrite).toBeUndefined();
+
+    // python_unbuffered (tier 3) wins over custom warn (tier 4)
+    const pythonOverCustomWarn = evaluatePreToolGovernance(
+      makeRunCommandPayload("python3 -m http.server 8000"),
+      pluginDataDir,
+    );
+    expect(pythonOverCustomWarn.decision).toBe("rewritten");
+    expect(pythonOverCustomWarn.matchedRule).toBe("python_unbuffered");
+
+    // Custom warn (tier 4) fires when higher tiers do not match
+    const customWarn = evaluatePreToolGovernance(
+      makeRunCommandPayload("npm install"),
+      pluginDataDir,
+    );
+    expect(customWarn.decision).toBe("warn");
+    expect(customWarn.matchedRule).toBe("warn-pack/warn-npm");
+    expect(customWarn.stdoutObj).toEqual({ decision: "allow" });
+  });
+
+  it("evaluates commandPrefix (token boundary + call prefixes), substring, regex, and exemptions on unquoted statements", () => {
+    const pluginDataDir = makeTempDir("agy-vitals-pretool-matchers-");
+    writeActiveRules(pluginDataDir, {
+      v: 1,
+      d: [
+        {
+          i: "cli/pip-prefix",
+          k: 0,
+          p: "pip",
+          m: "Use uv instead of pip",
+          e: [[0, "--dry-run"]],
+        },
+        {
+          i: "sql/drop-table",
+          k: 1,
+          p: "DROP TABLE",
+          m: "Avoid unguarded DROP TABLE",
+        },
+        {
+          i: "fs/rm-rf-regex",
+          k: 2,
+          p: "^rm\\s+-rf\\b",
+          f: "i",
+          m: "Avoid recursive rm -rf",
+          e: [[1, "(?:^|\\s)-Wait\\b", "i"]],
+        },
+      ],
+      w: [],
+    });
+
+    // k=0 commandPrefix strips &, ., $var = and respects token boundary
+    expect(
+      evaluatePreToolGovernance(makeRunCommandPayload("pipx install ruff"), pluginDataDir).decision,
+    ).toBe("allow");
+    expect(
+      evaluatePreToolGovernance(
+        makeRunCommandPayload("$out = & PIP install requests"),
+        pluginDataDir,
+      ),
+    ).toMatchObject({
+      decision: "deny",
+      matchedRule: "cli/pip-prefix",
+    });
+
+    // Exemption [0, "--dry-run"] skips matching rule
+    expect(
+      evaluatePreToolGovernance(makeRunCommandPayload("pip install foo --dry-run"), pluginDataDir)
+        .decision,
+    ).toBe("allow");
+
+    // k=1 substring ignores quoted strings and matches case-insensitively on stripped code
+    expect(
+      evaluatePreToolGovernance(
+        makeRunCommandPayload('git commit -m "DROP TABLE docs"'),
+        pluginDataDir,
+      ).decision,
+    ).toBe("allow");
+    expect(
+      evaluatePreToolGovernance(makeRunCommandPayload("psql drop table users"), pluginDataDir),
+    ).toMatchObject({
+      decision: "deny",
+      matchedRule: "sql/drop-table",
+    });
+
+    // k=2 regex ignores quoted strings and honors [1, regex, flags] exemptions
+    expect(
+      evaluatePreToolGovernance(makeRunCommandPayload('echo "rm -rf /tmp"'), pluginDataDir)
+        .decision,
+    ).toBe("allow");
+    expect(
+      evaluatePreToolGovernance(makeRunCommandPayload("RM -rf /tmp/cache"), pluginDataDir),
+    ).toMatchObject({
+      decision: "deny",
+      matchedRule: "fs/rm-rf-regex",
+    });
+    expect(
+      evaluatePreToolGovernance(makeRunCommandPayload("rm -rf /tmp/cache -wait"), pluginDataDir)
+        .decision,
+    ).toBe("allow");
+  });
+
+  it("enforces D-03 dual-channel escape hatch on custom deny and keeps custom warn non-blocking regardless of strict mode", () => {
+    const pluginDataDir = makeTempDir("agy-vitals-pretool-escape-");
+    writeActiveRules(pluginDataDir, {
+      v: 1,
+      d: [
+        {
+          i: "sec/no-curl-pipe",
+          k: 1,
+          p: "curl",
+          m: "Check curl execution",
+        },
+      ],
+      w: [
+        {
+          i: "obs/npm-warn",
+          k: 0,
+          p: "npm",
+          m: "Watch npm scripts",
+        },
+      ],
+    });
+
+    const denied = evaluatePreToolGovernance(
+      makeRunCommandPayload("curl https://example.com"),
+      pluginDataDir,
+    );
+    expect(denied.decision).toBe("deny");
+    expect(denied.matchedRule).toBe("sec/no-curl-pipe");
+    expect(denied.stdoutObj.decision).toBe("deny");
+    expect(denied.stdoutObj.reason).toContain("[sec/no-curl-pipe]");
+    expect(denied.stdoutObj.reason).toContain("# agy-vitals:allow");
+    expect((denied.stdoutObj.reason ?? "").length).toBeLessThan(MAX_DENY_REASON_CHARS);
+
+    const bypassedMarker = evaluatePreToolGovernance(
+      makeRunCommandPayload("curl https://example.com # agy-vitals:allow"),
+      pluginDataDir,
+    );
+    expect(bypassedMarker).toEqual({
+      stdoutObj: { decision: "allow" },
+      decision: "bypassed",
+      matchedRule: "sec/no-curl-pipe",
+    });
+
+    const bypassedBlock = evaluatePreToolGovernance(
+      makeRunCommandPayload("curl https://example.com <# agy-vitals:allow #>"),
+      pluginDataDir,
+    );
+    expect(bypassedBlock.decision).toBe("bypassed");
+    expect(bypassedBlock.matchedRule).toBe("sec/no-curl-pipe");
+
+    // Disable strict governance in ui-prefs.json
+    fs.writeFileSync(
+      path.join(pluginDataDir, UI_PREFS_FILENAME),
+      JSON.stringify({ schemaVersion: 1, governanceStrictPreToolUse: false }),
+      "utf8",
+    );
+
+    const bypassedStrictOff = evaluatePreToolGovernance(
+      makeRunCommandPayload("curl https://example.com"),
+      pluginDataDir,
+    );
+    expect(bypassedStrictOff).toEqual({
+      stdoutObj: { decision: "allow" },
+      decision: "bypassed",
+      matchedRule: "sec/no-curl-pipe",
+    });
+
+    // Warn remains non-blocking decision: "warn" even when governanceStrictPreToolUse is false
+    const warnStrictOff = evaluatePreToolGovernance(
+      makeRunCommandPayload("npm test"),
+      pluginDataDir,
+    );
+    expect(warnStrictOff).toEqual({
+      stdoutObj: { decision: "allow" },
+      decision: "warn",
+      matchedRule: "obs/npm-warn",
+    });
+  });
+
+  it("fails open on missing, empty, oversized (>256KB), malformed, bad schema, overlong pattern, invalid regex, and caps at 200 rules", () => {
+    const missingDir = makeTempDir("agy-vitals-pretool-missing-");
+    const readSpy = vi.spyOn(fs, "readFileSync");
+    expect(evaluatePreToolGovernance(makeRunCommandPayload("echo ok"), missingDir).decision).toBe(
+      "allow",
+    );
+    expect(readSpy).not.toHaveBeenCalled();
+
+    const failOpenCases: Array<{ label: string; content: unknown; cmd: string }> = [
+      { label: "empty file", content: "", cmd: "echo ok" },
+      { label: "corrupt json", content: "{bad", cmd: "echo ok" },
+      {
+        label: "wrong version",
+        content: { v: 2, d: [{ i: "a/b", k: 0, p: "echo", m: "x" }], w: [] },
+        cmd: "echo ok",
+      },
+      { label: "non-array buckets", content: { v: 1, d: "bad", w: null }, cmd: "echo ok" },
+      {
+        label: "oversized >256KB",
+        content: JSON.stringify({
+          v: 1,
+          d: [{ i: "a/b", k: 0, p: "echo", m: "x".repeat(270_000) }],
+          w: [],
+        }),
+        cmd: "echo ok",
+      },
+      {
+        label: "pattern > 256 chars + invalid regex + invalid flags",
+        content: {
+          v: 1,
+          d: [
+            { i: "a/long", k: 1, p: "x".repeat(257), m: "too long" },
+            { i: "a/badre", k: 2, p: "[unclosed", m: "bad re" },
+            { i: "a/badflag", k: 2, p: "^echo\\b", f: "g", m: "bad flag" },
+          ],
+          w: [],
+        },
+        cmd: "echo ok",
+      },
+    ];
+
+    for (const tc of failOpenCases) {
+      const dir = makeTempDir("agy-vitals-pretool-fo-");
+      writeActiveRules(dir, tc.content);
+      const outcome = evaluatePreToolGovernance(makeRunCommandPayload(tc.cmd), dir);
+      expect(outcome, tc.label).toEqual({
+        stdoutObj: { decision: "allow" },
+        decision: "allow",
+      });
+    }
+
+    // 200-rule cap ordering edge: 150 d + 60 w = 210 rules; index 49 in w (199th overall) fires, index 50+ (201st+) is truncated
+    const capDir = makeTempDir("agy-vitals-pretool-cap-");
+    const dRules = Array.from({ length: 150 }, (_, idx) => ({
+      i: `p/d-${idx}`,
+      k: 0,
+      p: `never-cmd-${idx}`,
+      m: `deny ${idx}`,
+    }));
+    const wRules = Array.from({ length: 60 }, (_, idx) => ({
+      i: `p/w-${idx}`,
+      k: 0,
+      p: `warn-cmd-${idx}`,
+      m: `warn ${idx}`,
+    }));
+    writeActiveRules(capDir, { v: 1, d: dRules, w: wRules });
+
+    const withinCap = evaluatePreToolGovernance(
+      makeRunCommandPayload("warn-cmd-49 --flag"),
+      capDir,
+    );
+    expect(withinCap.decision).toBe("warn");
+    expect(withinCap.matchedRule).toBe("p/w-49");
+
+    const beyondCap = evaluatePreToolGovernance(
+      makeRunCommandPayload("warn-cmd-50 --flag"),
+      capDir,
+    );
+    expect(beyondCap.decision).toBe("allow");
   });
 });

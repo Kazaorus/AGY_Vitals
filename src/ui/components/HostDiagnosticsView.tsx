@@ -10,19 +10,23 @@ import {
   type SurfaceType,
   type ThemeSwatchReading,
 } from "../../shared";
+import type { I18nKey } from "../../shared/i18n";
+import type { UpdateModelContextResult } from "../bridge/use-mcp-app";
 import { useSpinningIcon } from "../hooks/use-spinning-icon";
+import { useI18n } from "../i18n/I18nProvider";
 import { BaselineReportBar } from "./BaselineReportBar";
 import { CapabilitiesMatrixCard } from "./CapabilitiesMatrixCard";
+import { ContextPillSelfTestCard } from "./ContextPillSelfTestCard";
 import { EnvInheritanceCard } from "./EnvInheritanceCard";
 import { SchedulerStressCard } from "./SchedulerStressCard";
 import { readLiveThemeTokenSwatches, ThemeTokenSwatchesCard } from "./ThemeTokenSwatchesCard";
 
 type InlineTabId = "env_caps" | "theme_tokens" | "four_lane";
 
-const INLINE_TABS: readonly { id: InlineTabId; label: string }[] = [
-  { id: "env_caps", label: "Env & Caps" },
-  { id: "theme_tokens", label: "Theme Tokens" },
-  { id: "four_lane", label: "4-Lane Test" },
+const INLINE_TABS: readonly { id: InlineTabId; labelKey: I18nKey }[] = [
+  { id: "env_caps", labelKey: "diagnostics.tab.envCaps" },
+  { id: "theme_tokens", labelKey: "diagnostics.tab.themeTokens" },
+  { id: "four_lane", labelKey: "diagnostics.tab.fourLane" },
 ] as const;
 
 export interface HostDiagnosticsViewProps {
@@ -40,6 +44,8 @@ export interface HostDiagnosticsViewProps {
   onRunStressTest: () => void;
   onResetMetrics: () => void;
   buildExportReport: (themeSwatches?: ThemeSwatchReading[]) => BaselineExportReport;
+  onUpdateModelContext?: (text: string) => Promise<UpdateModelContextResult>;
+  onClearModelContext?: () => Promise<UpdateModelContextResult>;
 }
 
 /**
@@ -60,7 +66,10 @@ export function HostDiagnosticsView({
   onRunStressTest,
   onResetMetrics,
   buildExportReport,
+  onUpdateModelContext,
+  onClearModelContext,
 }: HostDiagnosticsViewProps) {
+  const { t } = useI18n();
   const [activeInlineTab, setActiveInlineTab] = useState<InlineTabId>("env_caps");
   const [liveSwatches, setLiveSwatches] = useState<ThemeSwatchReading[]>(() =>
     readLiveThemeTokenSwatches(),
@@ -96,10 +105,7 @@ export function HostDiagnosticsView({
     >
       <div className="flex min-w-0 flex-1 items-start gap-2">
         <AlertTriangle className="mt-1 h-4 w-4 shrink-0 text-status-err" aria-hidden="true" />
-        <span className="min-w-0">
-          Host bridge request failed ({errorCode}). Open Antigravity MCP Servers settings to verify
-          "agy-vitals_core" is running, then click "Refresh Host Snapshot" to retry.
-        </span>
+        <span className="min-w-0">{t("diagnostics.bridgeError", { errorCode })}</span>
       </div>
       <button
         type="button"
@@ -112,7 +118,7 @@ export function HostDiagnosticsView({
           onAnimationIteration={handleRefreshAnimationIteration}
           aria-hidden="true"
         />
-        <span>Refresh Host Snapshot</span>
+        <span>{t("diagnostics.refreshSnapshot")}</span>
       </button>
     </div>
   ) : null;
@@ -143,6 +149,12 @@ export function HostDiagnosticsView({
               onRunStressTest={onRunStressTest}
               onResetMetrics={onResetMetrics}
             />
+            <ContextPillSelfTestCard
+              surface={surface}
+              capabilities={capabilities}
+              onUpdateModelContext={onUpdateModelContext}
+              onClearModelContext={onClearModelContext}
+            />
           </div>
         </div>
         <BaselineReportBar report={exportReport} />
@@ -160,7 +172,7 @@ export function HostDiagnosticsView({
 
         <div
           role="tablist"
-          aria-label="Host Diagnostics Sections"
+          aria-label={t("diagnostics.tabsAriaLabel")}
           className="grid grid-cols-3 gap-1 rounded-lg border border-line-1 bg-surface-2 p-1"
         >
           {INLINE_TABS.map((tab) => {
@@ -180,7 +192,7 @@ export function HostDiagnosticsView({
                     : "border border-transparent bg-transparent text-fg-2 hover:bg-surface-3"
                 }`}
               >
-                {tab.label}
+                {t(tab.labelKey)}
               </button>
             );
           })}
@@ -220,13 +232,22 @@ export function HostDiagnosticsView({
           ) : null}
 
           {activeInlineTab === "four_lane" ? (
-            <SchedulerStressCard
-              metrics={schedulerMetrics}
-              running={stressRunning}
-              onRunStressTest={onRunStressTest}
-              onResetMetrics={onResetMetrics}
-              compact
-            />
+            <div className="flex flex-col gap-2">
+              <SchedulerStressCard
+                metrics={schedulerMetrics}
+                running={stressRunning}
+                onRunStressTest={onRunStressTest}
+                onResetMetrics={onResetMetrics}
+                compact
+              />
+              <ContextPillSelfTestCard
+                surface={surface}
+                capabilities={capabilities}
+                compact
+                onUpdateModelContext={onUpdateModelContext}
+                onClearModelContext={onClearModelContext}
+              />
+            </div>
           ) : null}
         </div>
 
@@ -255,6 +276,12 @@ export function HostDiagnosticsView({
         running={stressRunning}
         onRunStressTest={onRunStressTest}
         onResetMetrics={onResetMetrics}
+      />
+      <ContextPillSelfTestCard
+        surface={surface}
+        capabilities={capabilities}
+        onUpdateModelContext={onUpdateModelContext}
+        onClearModelContext={onClearModelContext}
       />
       <div className="sticky bottom-0 z-10 bg-surface-1 pt-2">
         <BaselineReportBar report={exportReport} />

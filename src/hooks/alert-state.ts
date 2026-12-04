@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import {
   ALERT_COOLDOWN_MS,
   ALERT_STATE_FILENAME,
@@ -9,10 +7,13 @@ import {
 import { redactLogForCopy } from "../shared/redaction";
 import type { AlertReadState, AlertReadStateEntry, HealthUnreadAlert } from "../shared/types";
 import {
+  isNonNegNum,
   isPlainRecord,
-  pruneBoundedEntries,
+  path,
+  readJsonSync,
   readVersionedStateDoc,
   writeJsonAtomicSync,
+  writeVersionedStateDoc,
 } from "./hook-utils";
 
 export { writeJsonAtomicSync };
@@ -39,13 +40,10 @@ function isValidAlertEntries(entries: Record<string, unknown>): boolean {
   return Object.values(entries).every(
     (entry) =>
       isPlainRecord(entry) &&
-      typeof entry.lastShownAtMs === "number" &&
-      Number.isFinite(entry.lastShownAtMs) &&
-      entry.lastShownAtMs >= 0 &&
+      isNonNegNum(entry.lastShownAtMs) &&
       typeof entry.healthState === "string" &&
-      typeof entry.showCount === "number" &&
       Number.isInteger(entry.showCount) &&
-      entry.showCount >= 0,
+      (entry.showCount as number) >= 0,
   );
 }
 
@@ -65,43 +63,22 @@ export function readHealthSnapUnreadAlertsSync(pluginDataDir: string): HealthUnr
     return [];
   }
 
-  try {
-    const raw = fs.readFileSync(path.join(trimmedDir, HEALTH_SNAP_FILENAME), "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      !isPlainRecord(parsed) ||
-      parsed.schemaVersion !== 1 ||
-      !Array.isArray(parsed.unreadAlerts)
-    ) {
-      return [];
-    }
-    return parsed.unreadAlerts.filter(isValidUnreadAlertItem);
-  } catch {
+  const parsed = readJsonSync(path.join(trimmedDir, HEALTH_SNAP_FILENAME));
+  if (!isPlainRecord(parsed) || parsed.schemaVersion !== 1 || !Array.isArray(parsed.unreadAlerts)) {
     return [];
   }
-}
-
-function createEmptyAlertState(): AlertReadState {
-  return {
-    schemaVersion: 1,
-    updatedAt: new Date(0).toISOString(),
-    entries: {},
-  };
+  return parsed.unreadAlerts.filter(isValidUnreadAlertItem);
 }
 
 /**
  * Reads persisted alert cooldown state from `${pluginDataDir}/alert-state.json`, failing open.
  */
 export function readAlertStateSync(pluginDataDir: string): AlertReadState {
-  const trimmedDir = pluginDataDir.trim();
-  if (trimmedDir.length === 0) {
-    return createEmptyAlertState();
-  }
-  const doc = readVersionedStateDoc(
-    path.join(trimmedDir, ALERT_STATE_FILENAME),
+  return readVersionedStateDoc(
+    pluginDataDir,
+    ALERT_STATE_FILENAME,
     isValidAlertEntries,
-  );
-  return doc === null ? createEmptyAlertState() : (doc as unknown as AlertReadState);
+  ) as unknown as AlertReadState;
 }
 
 /**
@@ -112,25 +89,15 @@ export function writeAlertStateSync(
   state: AlertReadState,
   nowMs = Date.now(),
 ): boolean {
-  const trimmedDir = pluginDataDir.trim();
-  if (trimmedDir.length === 0) {
-    return false;
-  }
-
-  const prunedEntries = pruneBoundedEntries(
+  return writeVersionedStateDoc(
+    pluginDataDir,
+    ALERT_STATE_FILENAME,
     state.entries,
     ALERT_STATE_MAX_ENTRIES,
     (entry) => entry.lastShownAtMs,
     (entry) => nowMs - entry.lastShownAtMs <= ALERT_ENTRY_MAX_AGE_MS,
+    nowMs,
   );
-
-  const nextState: AlertReadState = {
-    schemaVersion: 1,
-    updatedAt: new Date(nowMs).toISOString(),
-    entries: prunedEntries,
-  };
-
-  return writeJsonAtomicSync(path.join(trimmedDir, ALERT_STATE_FILENAME), nextState);
 }
 
 /**

@@ -1,6 +1,8 @@
 import { AlertTriangle, Check, RefreshCw, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  CONTEXT_ATTACH_GRANULARITIES,
+  type ContextAttachGranularity,
   DEFAULT_UI_PREFS,
   type EscalationSnapshotState,
   type HealthFilterKey,
@@ -12,12 +14,21 @@ import {
   type UiPrefs,
   type UiPrefsPatch,
   type UiPrefsValidationError,
+  type UiPrefsValidationErrorCode,
+  type UiPrefsValidationResult,
   validateUiPrefsPatch,
 } from "../../shared";
+import {
+  type I18nTranslator,
+  listRegisteredLocaleOptions,
+  resolveEffectiveLocale,
+} from "../../shared/i18n";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface SettingsViewProps {
   surface: SurfaceType;
   prefs: UiPrefs | null;
+  hostLocale?: string;
   loading: boolean;
   saving: boolean;
   loadError: string | null;
@@ -31,16 +42,36 @@ export interface SettingsViewProps {
   onResetEscalation?: (conversationId?: string) => Promise<boolean>;
 }
 
-const HEALTH_FILTER_OPTIONS: ReadonlyArray<{ value: HealthFilterKey; label: string }> = [
-  { value: "all", label: "All Tasks" },
-  { value: "alerts", label: "Alerts Only" },
-  { value: "ACTIVE", label: "Active" },
-  { value: "SILENT_COMPUTING", label: "Silent Computing" },
-  { value: "NEEDS_APPROVAL", label: "Needs Approval" },
-  { value: "SUSPECTED_DEADLOCK", label: "Suspected Deadlock" },
-  { value: "ZOMBIE_STALE", label: "Zombie Stale" },
-  { value: "terminal", label: "Done · Failed" },
+const HEALTH_FILTER_VALUES: readonly HealthFilterKey[] = [
+  "all",
+  "alerts",
+  "ACTIVE",
+  "SILENT_COMPUTING",
+  "NEEDS_APPROVAL",
+  "SUSPECTED_DEADLOCK",
+  "ZOMBIE_STALE",
+  "terminal",
 ];
+
+/**
+ * Maps a structured UiPrefsValidationErrorCode to the active localized validation message.
+ */
+export function formatValidationErrorCode(
+  code: UiPrefsValidationErrorCode,
+  t: I18nTranslator,
+): string {
+  return t(`settings.validation.${code}`);
+}
+
+function findValidationError(
+  validation: UiPrefsValidationResult | null,
+  field: UiPrefsValidationError["field"],
+): UiPrefsValidationError | undefined {
+  if (!validation || validation.ok) {
+    return undefined;
+  }
+  return validation.errors.find((err) => err.field === field);
+}
 
 type FailedAction = { kind: "update"; patch: UiPrefsPatch } | { kind: "reset" };
 
@@ -134,6 +165,7 @@ function SwitchRow({ label, description, checked, disabled, onToggle }: SwitchRo
 export function SettingsView({
   surface,
   prefs,
+  hostLocale,
   loading,
   saving,
   loadError,
@@ -146,6 +178,8 @@ export function SettingsView({
   activeConversationId,
   onResetEscalation,
 }: SettingsViewProps) {
+  const { t, hostLocale: contextHostLocale } = useI18n();
+  const effectiveHostLocale = hostLocale ?? contextHostLocale;
   const effectivePrefs = useMemo(() => normalizeUiPrefs(prefs ?? { ...DEFAULT_UI_PREFS }), [prefs]);
 
   const savedSilenceSec = Math.round(effectivePrefs.silenceThresholdMs / 1000);
@@ -196,6 +230,8 @@ export function SettingsView({
   const sessionCooldownErrorId = useId();
   const maxPerSessionInputId = useId();
   const maxPerSessionErrorId = useId();
+  const localeErrorId = useId();
+  const granularityErrorId = useId();
 
   useEffect(() => {
     setSilenceSecondsDraft(String(savedSilenceSec));
@@ -293,13 +329,29 @@ export function SettingsView({
     [effectivePrefs, parsedSilenceMs, parsedDeadlockMs],
   );
 
-  const silenceError: UiPrefsValidationError | undefined = thresholdValidation.ok
-    ? undefined
-    : thresholdValidation.errors.find((err) => err.field === "silenceThresholdMs");
+  const silenceError = findValidationError(thresholdValidation, "silenceThresholdMs");
 
-  const deadlockError: UiPrefsValidationError | undefined = thresholdValidation.ok
-    ? undefined
-    : thresholdValidation.errors.find((err) => err.field === "deadlockConfirmMs");
+  const deadlockError = findValidationError(thresholdValidation, "deadlockConfirmMs");
+
+  const localeValidation = useMemo(
+    () =>
+      prefs?.locale !== undefined
+        ? validateUiPrefsPatch(effectivePrefs, { locale: prefs.locale })
+        : null,
+    [effectivePrefs, prefs?.locale],
+  );
+  const localeError = findValidationError(localeValidation, "locale");
+
+  const granularityValidation = useMemo(
+    () =>
+      prefs?.contextAttachGranularity !== undefined
+        ? validateUiPrefsPatch(effectivePrefs, {
+            contextAttachGranularity: prefs.contextAttachGranularity,
+          })
+        : null,
+    [effectivePrefs, prefs?.contextAttachGranularity],
+  );
+  const granularityError = findValidationError(granularityValidation, "contextAttachGranularity");
 
   const isThresholdDirty =
     parsedSilenceMs !== effectivePrefs.silenceThresholdMs ||
@@ -397,21 +449,21 @@ export function SettingsView({
     !Number.isInteger(parsedTaskCooldownMin) ||
     parsedTaskCooldownMin < cooldownMinMinutes ||
     parsedTaskCooldownMin > cooldownMaxMinutes
-      ? "Task cooldown must be an integer between 0 and 1440 minutes."
+      ? t("settings.escalate.taskCooldownError")
       : undefined;
 
   const sessionCooldownError =
     !Number.isInteger(parsedSessionCooldownMin) ||
     parsedSessionCooldownMin < cooldownMinMinutes ||
     parsedSessionCooldownMin > cooldownMaxMinutes
-      ? "Session cooldown must be an integer between 0 and 1440 minutes."
+      ? t("settings.escalate.sessionCooldownError")
       : undefined;
 
   const maxPerSessionError =
     !Number.isInteger(parsedMaxPerSession) ||
     parsedMaxPerSession < UI_PREFS_LIMITS.AUTO_ESCALATE_MAX_PER_SESSION_MIN ||
     parsedMaxPerSession > UI_PREFS_LIMITS.AUTO_ESCALATE_MAX_PER_SESSION_MAX
-      ? "Max escalations per session must be an integer between 0 and 100."
+      ? t("settings.escalate.maxPerSessionError")
       : undefined;
 
   const isEscalationValid =
@@ -493,17 +545,46 @@ export function SettingsView({
       ? "mx-auto flex w-full max-w-[720px] min-w-0 flex-col gap-4"
       : "flex w-full min-w-0 flex-col gap-4";
 
+  const localeOptions = listRegisteredLocaleOptions();
+  const currentLocalePref = effectivePrefs.locale ?? DEFAULT_UI_PREFS.locale;
+  const currentGranularity: ContextAttachGranularity =
+    effectivePrefs.contextAttachGranularity ?? DEFAULT_UI_PREFS.contextAttachGranularity;
+  const resolvedLocaleCode = resolveEffectiveLocale(currentLocalePref, effectiveHostLocale);
+  const resolvedLocaleOption = localeOptions.find(
+    (option) => option.id.toLowerCase() === resolvedLocaleCode.toLowerCase(),
+  );
+  const resolvedLocaleDisplay = resolvedLocaleOption
+    ? `${resolvedLocaleOption.nativeLabel} (${resolvedLocaleOption.id})`
+    : resolvedLocaleCode;
+  const trimmedHostLocale = effectiveHostLocale?.trim();
+  const languageHint =
+    currentLocalePref === "auto"
+      ? trimmedHostLocale
+        ? t("settings.language.hostHint", {
+            locale: trimmedHostLocale,
+            resolved: resolvedLocaleDisplay,
+          })
+        : t("settings.language.hostUnset")
+      : trimmedHostLocale
+        ? t("settings.language.explicitHint", {
+            resolved: resolvedLocaleDisplay,
+            hostLocale: trimmedHostLocale,
+          })
+        : t("settings.language.explicitHintNoHost", {
+            resolved: resolvedLocaleDisplay,
+          });
+
   const renderToolbar = () => (
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="flex items-center gap-2">
-        <h1 className="text-lg font-semibold leading-tight text-fg-1">Preferences</h1>
+        <h1 className="text-lg font-semibold leading-tight text-fg-1">{t("settings.title")}</h1>
         {saving ? (
           <span
             role="status"
             aria-live="polite"
             className="inline-flex items-center gap-1 rounded border border-line-1 bg-surface-2 px-2 py-1 text-xs font-semibold leading-none text-fg-2"
           >
-            Saving…
+            {t("settings.saving")}
           </span>
         ) : justSaved ? (
           <span
@@ -512,7 +593,7 @@ export function SettingsView({
             className="inline-flex items-center gap-1 rounded border border-status-ok-border bg-status-ok-bg px-2 py-1 text-xs font-semibold leading-none text-status-ok"
           >
             <Check size={12} aria-hidden="true" />
-            <span>Saved</span>
+            <span>{t("settings.saved")}</span>
           </span>
         ) : null}
       </div>
@@ -522,7 +603,7 @@ export function SettingsView({
         onClick={onBackToTasks}
         className="inline-flex h-8 items-center rounded border border-line-1 bg-surface-2 px-4 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3"
       >
-        Back to Tasks
+        {t("settings.backToTasks")}
       </button>
     </div>
   );
@@ -536,10 +617,7 @@ export function SettingsView({
         >
           <div className="flex min-w-0 flex-1 items-start gap-2">
             <AlertTriangle className="mt-1 h-4 w-4 shrink-0 text-status-err" aria-hidden="true" />
-            <span className="min-w-0">
-              Unable to load persisted preferences ({loadError}). Showing default values until
-              &quot;Reload Preferences&quot; succeeds.
-            </span>
+            <span className="min-w-0">{t("settings.loadErrorBanner", { error: loadError })}</span>
           </div>
           <button
             type="button"
@@ -548,7 +626,7 @@ export function SettingsView({
             className="inline-flex shrink-0 items-center gap-2 rounded border border-status-err-border bg-surface-1 px-4 py-2 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3 disabled:opacity-50"
           >
             <RefreshCw size={16} aria-hidden="true" />
-            <span>Reload Preferences</span>
+            <span>{t("settings.reloadPrefs")}</span>
           </button>
         </div>
       ) : null}
@@ -560,10 +638,7 @@ export function SettingsView({
         >
           <div className="flex min-w-0 flex-1 items-start gap-2">
             <AlertTriangle className="mt-1 h-4 w-4 shrink-0 text-status-err" aria-hidden="true" />
-            <span className="min-w-0">
-              Unable to save preferences ({saveError}). Reverted to last saved settings — click
-              &quot;Retry Save Preferences&quot; to try again.
-            </span>
+            <span className="min-w-0">{t("settings.saveErrorBanner", { error: saveError })}</span>
           </div>
           <button
             type="button"
@@ -574,7 +649,7 @@ export function SettingsView({
             className="inline-flex shrink-0 items-center gap-2 rounded border border-status-err-border bg-surface-1 px-4 py-2 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3 disabled:opacity-50"
           >
             <RotateCcw size={16} aria-hidden="true" />
-            <span>Retry Save Preferences</span>
+            <span>{t("settings.retrySave")}</span>
           </button>
         </div>
       ) : null}
@@ -587,7 +662,7 @@ export function SettingsView({
         {renderToolbar()}
         {renderErrorBanners()}
         <section
-          aria-label="Preferences Loading"
+          aria-label={t("settings.loadingLabel")}
           aria-busy="true"
           className="flex min-w-0 flex-col gap-4"
         >
@@ -609,20 +684,85 @@ export function SettingsView({
   const silenceMaxSec = UI_PREFS_LIMITS.SILENCE_MAX_MS / 1000;
   const deadlockMinSec = UI_PREFS_LIMITS.DEADLOCK_MIN_MS / 1000;
   const deadlockMaxSec = UI_PREFS_LIMITS.DEADLOCK_MAX_MS / 1000;
+  const secondsUnit = t("settings.thresholds.unitSeconds");
 
   return (
     <div className={containerClass}>
       {renderToolbar()}
       {renderErrorBanners()}
 
+      {/* Language Selector */}
+      <section className="flex flex-col gap-4 rounded-lg border border-line-1 bg-surface-2 p-4">
+        <div className="flex flex-col gap-1">
+          <h2 className="text-sm font-semibold text-fg-1">{t("settings.language.title")}</h2>
+          <p className="text-sm font-normal text-fg-2">{t("settings.language.description")}</p>
+        </div>
+
+        <fieldset
+          aria-label={t("settings.language.fieldsetLabel")}
+          aria-describedby={localeError ? localeErrorId : undefined}
+          className="m-0 flex flex-wrap items-center gap-2 border-0 p-0"
+        >
+          <button
+            type="button"
+            disabled={saving}
+            aria-pressed={currentLocalePref === "auto"}
+            onClick={() => {
+              if (currentLocalePref !== "auto") {
+                void runUpdate({ locale: "auto" });
+              }
+            }}
+            className={`rounded border px-3 py-1.5 text-xs font-semibold leading-none transition-colors disabled:opacity-50 ${
+              currentLocalePref === "auto"
+                ? "border-accent bg-surface-1 text-accent"
+                : "border-line-1 bg-surface-1 text-fg-2 hover:bg-surface-3"
+            }`}
+          >
+            {t("settings.language.auto")}
+          </button>
+
+          {localeOptions.map((option) => {
+            const isSelected = currentLocalePref.toLowerCase() === option.id.toLowerCase();
+            return (
+              <button
+                key={option.id}
+                type="button"
+                disabled={saving}
+                aria-pressed={isSelected}
+                onClick={() => {
+                  if (!isSelected) {
+                    void runUpdate({ locale: option.id });
+                  }
+                }}
+                className={`rounded border px-3 py-1.5 text-xs font-semibold leading-none transition-colors disabled:opacity-50 ${
+                  isSelected
+                    ? "border-accent bg-surface-1 text-accent"
+                    : "border-line-1 bg-surface-1 text-fg-2 hover:bg-surface-3"
+                }`}
+              >
+                {option.nativeLabel}
+              </button>
+            );
+          })}
+        </fieldset>
+
+        <p className="text-xs font-normal text-fg-2">{languageHint}</p>
+
+        {localeError ? (
+          <p id={localeErrorId} className="text-xs font-semibold text-status-err">
+            {formatValidationErrorCode(localeError.code, t)}
+          </p>
+        ) : null}
+      </section>
+
       {/* Card 1: Diagnostics Thresholds */}
       <section className="flex flex-col gap-4 rounded-lg border border-line-1 bg-surface-2 p-4">
-        <h2 className="text-sm font-semibold text-fg-1">Diagnostics Thresholds</h2>
+        <h2 className="text-sm font-semibold text-fg-1">{t("settings.thresholds.title")}</h2>
 
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor={silenceInputId} className="text-sm font-semibold text-fg-1">
-              Silence Threshold (seconds)
+              {t("settings.thresholds.silenceLabel")}
             </label>
             <div className="flex items-center gap-2">
               <input
@@ -645,12 +785,12 @@ export function SettingsView({
                   silenceError ? "border-status-err" : "border-line-1"
                 }`}
               />
-              <span className="text-sm font-normal text-fg-2">s</span>
+              <span className="text-sm font-normal text-fg-2">{secondsUnit}</span>
             </div>
           </div>
 
           <fieldset
-            aria-label="Silence Threshold Presets"
+            aria-label={t("settings.thresholds.silencePresetsLabel")}
             className="m-0 flex flex-wrap items-center gap-2 border-0 p-0"
           >
             {UI_PREFS_PRESETS.SILENCE_SECONDS.map((seconds) => {
@@ -668,7 +808,8 @@ export function SettingsView({
                       : "border-line-1 bg-surface-1 text-fg-2 hover:bg-surface-3"
                   }`}
                 >
-                  {seconds}s
+                  {seconds}
+                  {secondsUnit}
                 </button>
               );
             })}
@@ -676,7 +817,7 @@ export function SettingsView({
 
           {silenceError ? (
             <p id={silenceErrorId} className="text-xs font-semibold text-status-err">
-              {silenceError.message}
+              {formatValidationErrorCode(silenceError.code, t)}
             </p>
           ) : null}
         </div>
@@ -684,7 +825,7 @@ export function SettingsView({
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor={deadlockInputId} className="text-sm font-semibold text-fg-1">
-              Deadlock Confirmation (seconds)
+              {t("settings.thresholds.deadlockLabel")}
             </label>
             <div className="flex items-center gap-2">
               <input
@@ -707,12 +848,12 @@ export function SettingsView({
                   deadlockError ? "border-status-err" : "border-line-1"
                 }`}
               />
-              <span className="text-sm font-normal text-fg-2">s</span>
+              <span className="text-sm font-normal text-fg-2">{secondsUnit}</span>
             </div>
           </div>
 
           <fieldset
-            aria-label="Deadlock Confirmation Presets"
+            aria-label={t("settings.thresholds.deadlockPresetsLabel")}
             className="m-0 flex flex-wrap items-center gap-2 border-0 p-0"
           >
             {UI_PREFS_PRESETS.DEADLOCK_SECONDS.map((seconds) => {
@@ -730,7 +871,8 @@ export function SettingsView({
                       : "border-line-1 bg-surface-1 text-fg-2 hover:bg-surface-3"
                   }`}
                 >
-                  {seconds}s
+                  {seconds}
+                  {secondsUnit}
                 </button>
               );
             })}
@@ -738,7 +880,7 @@ export function SettingsView({
 
           {deadlockError ? (
             <p id={deadlockErrorId} className="text-xs font-semibold text-status-err">
-              {deadlockError.message}
+              {formatValidationErrorCode(deadlockError.code, t)}
             </p>
           ) : null}
         </div>
@@ -752,19 +894,19 @@ export function SettingsView({
             }}
             className="inline-flex h-8 items-center rounded bg-accent px-4 text-sm font-normal text-fg-inverse transition-opacity hover:opacity-90 disabled:opacity-50"
           >
-            {saving ? "Applying Thresholds…" : "Apply Thresholds"}
+            {saving ? t("settings.thresholds.applying") : t("settings.thresholds.apply")}
           </button>
         </div>
       </section>
 
       {/* Card 2: View & Log Defaults */}
       <section className="flex flex-col gap-4 rounded-lg border border-line-1 bg-surface-2 p-4">
-        <h2 className="text-sm font-semibold text-fg-1">View &amp; Log Defaults</h2>
+        <h2 className="text-sm font-semibold text-fg-1">{t("settings.viewDefaults.title")}</h2>
 
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor={healthFilterSelectId} className="text-sm font-semibold text-fg-1">
-              Default Health Filter
+              {t("settings.viewDefaults.healthFilterLabel")}
             </label>
             <select
               id={healthFilterSelectId}
@@ -777,21 +919,20 @@ export function SettingsView({
               }}
               className="h-8 min-w-[180px] rounded border border-line-1 bg-surface-1 px-2 text-sm font-normal text-fg-1 disabled:opacity-50"
             >
-              {HEALTH_FILTER_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
+              {HEALTH_FILTER_VALUES.map((value) => (
+                <option key={value} value={value}>
+                  {t(`settings.viewDefaults.filter.${value}`)}
                 </option>
               ))}
             </select>
           </div>
           <p className="text-xs font-semibold text-fg-2">
-            Applied when opening AGY Vitals. Clicking summary capsules in the main view does not
-            overwrite this default.
+            {t("settings.viewDefaults.healthFilterHint")}
           </p>
         </div>
 
         <SwitchRow
-          label="Collapse Completed Tasks & Past Subagents"
+          label={t("settings.viewDefaults.collapseTerminal")}
           checked={
             effectivePrefs.collapseTerminalDefault ?? DEFAULT_UI_PREFS.collapseTerminalDefault
           }
@@ -804,7 +945,7 @@ export function SettingsView({
         />
 
         <SwitchRow
-          label="Auto-Follow Live Logs"
+          label={t("settings.viewDefaults.autoFollow")}
           checked={effectivePrefs.autoFollowDefault}
           disabled={saving}
           onToggle={() => {
@@ -813,7 +954,7 @@ export function SettingsView({
         />
 
         <SwitchRow
-          label="Wrap Log Lines"
+          label={t("settings.viewDefaults.wrapLines")}
           checked={effectivePrefs.wrapLinesDefault}
           disabled={saving}
           onToggle={() => {
@@ -822,13 +963,63 @@ export function SettingsView({
         />
       </section>
 
+      {/* Model Context Granularity */}
+      <section className="flex flex-col gap-4 rounded-lg border border-line-1 bg-surface-2 p-4">
+        <div className="flex flex-col gap-1">
+          <h2 className="text-sm font-semibold text-fg-1">{t("settings.contextAttach.title")}</h2>
+          <p className="text-sm font-normal text-fg-2">{t("settings.contextAttach.description")}</p>
+        </div>
+
+        <fieldset
+          aria-label={t("settings.contextAttach.fieldsetLabel")}
+          aria-describedby={granularityError ? granularityErrorId : undefined}
+          className="m-0 flex flex-wrap items-center gap-2 border-0 p-0"
+        >
+          {CONTEXT_ATTACH_GRANULARITIES.map((option) => {
+            const isSelected = currentGranularity === option;
+            return (
+              <button
+                key={option}
+                type="button"
+                disabled={saving}
+                aria-pressed={isSelected}
+                onClick={() => {
+                  if (!isSelected) {
+                    void runUpdate({ contextAttachGranularity: option });
+                  }
+                }}
+                className={`rounded border px-3 py-1.5 text-xs font-semibold leading-none transition-colors disabled:opacity-50 ${
+                  isSelected
+                    ? "border-accent bg-surface-1 text-accent"
+                    : "border-line-1 bg-surface-1 text-fg-2 hover:bg-surface-3"
+                }`}
+              >
+                {t(
+                  option === "compact"
+                    ? "settings.contextAttach.compact"
+                    : "settings.contextAttach.withLogTail",
+                )}
+              </button>
+            );
+          })}
+        </fieldset>
+
+        <p className="text-xs font-normal text-fg-2">{t("settings.contextAttach.hint")}</p>
+
+        {granularityError ? (
+          <p id={granularityErrorId} className="text-xs font-semibold text-status-err">
+            {formatValidationErrorCode(granularityError.code, t)}
+          </p>
+        ) : null}
+      </section>
+
       {/* Card 3: Source-Level Governance */}
       <section className="flex flex-col gap-4 rounded-lg border border-line-1 bg-surface-2 p-4">
-        <h2 className="text-sm font-semibold text-fg-1">Source-Level Governance</h2>
+        <h2 className="text-sm font-semibold text-fg-1">{t("settings.governance.title")}</h2>
 
         <SwitchRow
-          label="Strict PreToolUse Guard"
-          description="Blocks high-risk detached Windows shell patterns (such as Start-Process without -Wait and redirected streams) before execution. Takes effect on the next command call."
+          label={t("settings.governance.strictLabel")}
+          description={t("settings.governance.strictDesc")}
           checked={
             effectivePrefs.governanceStrictPreToolUse ?? DEFAULT_UI_PREFS.governanceStrictPreToolUse
           }
@@ -844,11 +1035,11 @@ export function SettingsView({
 
       {/* Card 4: Auto-Escalate to Model */}
       <section className="flex flex-col gap-4 rounded-lg border border-line-1 bg-surface-2 p-4">
-        <h2 className="text-sm font-semibold text-fg-1">Auto-Escalate to Model</h2>
+        <h2 className="text-sm font-semibold text-fg-1">{t("settings.escalate.title")}</h2>
 
         <SwitchRow
-          label="Enable Auto-Escalate to Model"
-          description="When enabled in the Session side pane (aux_pane), AGY Vitals waits through a grace window and a 5-second cancelable countdown before sending a structured wakeup prompt for confirmed deadlocks, zombies, or silent completions (never for NEEDS_APPROVAL)."
+          label={t("settings.escalate.enableLabel")}
+          description={t("settings.escalate.enableDesc")}
           checked={effectivePrefs.autoEscalateEnabled}
           disabled={saving}
           onToggle={() => {
@@ -859,7 +1050,7 @@ export function SettingsView({
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor={taskCooldownInputId} className="text-sm font-semibold text-fg-1">
-              Task Cooldown (minutes)
+              {t("settings.escalate.taskCooldownLabel")}
             </label>
             <div className="flex items-center gap-2">
               <input
@@ -882,7 +1073,9 @@ export function SettingsView({
                   taskCooldownError ? "border-status-err" : "border-line-1"
                 }`}
               />
-              <span className="text-xs font-semibold text-fg-2">0 = no cooldown</span>
+              <span className="text-xs font-semibold text-fg-2">
+                {t("settings.escalate.noCooldownHint")}
+              </span>
             </div>
           </div>
           {taskCooldownError ? (
@@ -895,7 +1088,7 @@ export function SettingsView({
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor={sessionCooldownInputId} className="text-sm font-semibold text-fg-1">
-              Session Cooldown (minutes)
+              {t("settings.escalate.sessionCooldownLabel")}
             </label>
             <div className="flex items-center gap-2">
               <input
@@ -918,7 +1111,9 @@ export function SettingsView({
                   sessionCooldownError ? "border-status-err" : "border-line-1"
                 }`}
               />
-              <span className="text-xs font-semibold text-fg-2">0 = no cooldown</span>
+              <span className="text-xs font-semibold text-fg-2">
+                {t("settings.escalate.noCooldownHint")}
+              </span>
             </div>
           </div>
           {sessionCooldownError ? (
@@ -931,7 +1126,7 @@ export function SettingsView({
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor={maxPerSessionInputId} className="text-sm font-semibold text-fg-1">
-              Max Escalations per Session
+              {t("settings.escalate.maxPerSessionLabel")}
             </label>
             <div className="flex items-center gap-2">
               <input
@@ -954,7 +1149,9 @@ export function SettingsView({
                   maxPerSessionError ? "border-status-err" : "border-line-1"
                 }`}
               />
-              <span className="text-xs font-semibold text-fg-2">0 = unlimited</span>
+              <span className="text-xs font-semibold text-fg-2">
+                {t("settings.escalate.unlimitedHint")}
+              </span>
             </div>
           </div>
           {maxPerSessionError ? (
@@ -973,18 +1170,21 @@ export function SettingsView({
             }}
             className="inline-flex h-8 items-center rounded bg-accent px-4 text-sm font-normal text-fg-inverse transition-opacity hover:opacity-90 disabled:opacity-50"
           >
-            {saving ? "Applying Escalation Rules…" : "Apply Escalation Rules"}
+            {saving ? t("settings.escalate.applying") : t("settings.escalate.apply")}
           </button>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-1 pt-4">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-xs font-semibold text-fg-2">
-              Circuit Breaker: {breakerUsedCount} / {breakerMaxDisplay} escalations used
+              {t("settings.escalate.breakerStatus", {
+                used: breakerUsedCount,
+                max: breakerMaxDisplay,
+              })}
             </span>
             {breakerTripped ? (
               <span className="rounded border border-status-warn-border bg-status-warn-bg px-2 py-1 text-xs font-semibold leading-none text-status-warn">
-                Limit Reached
+                {t("settings.escalate.limitReached")}
               </span>
             ) : null}
           </div>
@@ -998,7 +1198,7 @@ export function SettingsView({
             className="inline-flex h-8 items-center gap-2 rounded border border-line-1 bg-surface-1 px-4 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3 disabled:opacity-50"
           >
             <RotateCcw size={16} aria-hidden="true" />
-            <span>Reset Circuit Breaker</span>
+            <span>{t("settings.escalate.resetBreaker")}</span>
           </button>
         </div>
       </section>
@@ -1008,7 +1208,7 @@ export function SettingsView({
         {confirmingReset ? (
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
             <span className="text-sm font-semibold text-fg-1">
-              Reset all preferences to factory defaults?
+              {t("settings.reset.confirmPrompt")}
             </span>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -1019,7 +1219,7 @@ export function SettingsView({
                 }}
                 className="inline-flex h-8 items-center rounded border border-status-err-border bg-status-err-bg px-4 text-sm font-normal text-status-err transition-colors hover:bg-surface-3 disabled:opacity-50"
               >
-                Confirm Reset Defaults
+                {t("settings.reset.confirmButton")}
               </button>
               <button
                 type="button"
@@ -1027,7 +1227,7 @@ export function SettingsView({
                 onClick={() => setConfirmingReset(false)}
                 className="inline-flex h-8 items-center rounded border border-line-1 bg-surface-1 px-4 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3 disabled:opacity-50"
               >
-                Keep Current Settings
+                {t("settings.reset.keepButton")}
               </button>
             </div>
           </div>
@@ -1040,7 +1240,7 @@ export function SettingsView({
               className="inline-flex h-8 items-center gap-2 rounded border border-line-1 bg-surface-1 px-4 text-sm font-normal text-fg-1 transition-colors hover:bg-surface-3 disabled:opacity-50"
             >
               <RotateCcw size={16} aria-hidden="true" />
-              <span>Reset to Defaults</span>
+              <span>{t("settings.reset.triggerButton")}</span>
             </button>
           </div>
         )}

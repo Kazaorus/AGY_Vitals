@@ -1,7 +1,6 @@
-import path from "node:path";
 import { HOOK_PROBE_FILENAME } from "../shared/constants";
 import type { HookProbeSnapshot } from "../shared/types";
-import { writeJsonAtomicSync } from "./hook-utils";
+import { path, writeJsonAtomicSync } from "./hook-utils";
 
 /**
  * Atomically writes the redacted hook probe snapshot to `${dataDir}/hook-probe.json`.

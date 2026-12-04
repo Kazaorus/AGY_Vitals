@@ -7,7 +7,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ServerRuntimeConfig } from "../../src/server/cli";
 import { createVitalsServer } from "../../src/server/mcp/create-server";
 import { TelemetryService } from "../../src/server/telemetry/telemetry-service";
+import { registerLocalePack, resetLocaleRegistryForTests } from "../../src/shared/i18n/index";
 import {
+  type AnalyticsClearResult,
+  type AnalyticsQueryResult,
   type BridgeEvent,
   DEFAULT_UI_PREFS,
   EVENTS_LOG_FILENAME,
@@ -17,8 +20,12 @@ import {
   isTelemetrySnapshot,
   isUiPrefs,
   LOG_TAIL_DEFAULT_CHUNK_BYTES,
+  MAX_ANALYTICS_PAYLOAD_BYTES,
   MAX_LOG_TAIL_RESPONSE_BYTES,
   MCP_TOOL_NAMES,
+  RESCUE_AUDIT_FILENAME,
+  type RescueAuditEntry,
+  TASK_HISTORY_FILENAME,
   UI_PREFS_FILENAME,
   type UiPrefs,
 } from "../../src/shared/index";
@@ -37,7 +44,7 @@ async function makeTempDir(prefix: string): Promise<string> {
 
 async function seedFixtureConversation(
   brainRoot: string,
-  options: { clearPendingApproval?: boolean } = {},
+  options: { clearPendingApproval?: boolean; rebaseTimestampsToNow?: boolean } = {},
 ): Promise<{
   task3LogPath: string;
   task7LogPath: string;
@@ -61,9 +68,19 @@ async function seedFixtureConversation(
     fs.readFile(path.join(FIXTURES_DIR, "subagent-sample.json"), "utf8"),
   ]);
 
-  const transcriptContent = options.clearPendingApproval
+  const baseTranscriptContent = options.clearPendingApproval
     ? `${transcriptRaw.trimEnd()}\n{"step_index":11,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-27T01:07:30Z","content":"Proceed"}\n`
     : transcriptRaw;
+
+  const transcriptContent = options.rebaseTimestampsToNow
+    ? (() => {
+        const anchorMs = Date.parse("2026-11-27T01:10:00Z");
+        const deltaMs = Date.now() - 600_000 - anchorMs;
+        return baseTranscriptContent.replace(/2026-11-27T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, (iso) =>
+          new Date(Date.parse(iso) + deltaMs).toISOString(),
+        );
+      })()
+    : baseTranscriptContent;
 
   const subagents = JSON.parse(subagentRaw) as Array<{ conversationId: string }>;
   const task3LogPath = path.join(tasksDir, "task-3.log");
@@ -133,6 +150,7 @@ async function createConnectedTelemetryServer(options?: {
 }
 
 afterEach(async () => {
+  resetLocaleRegistryForTests();
   while (cleanups.length > 0) {
     const cleanup = cleanups.pop();
     if (cleanup) {
@@ -673,4 +691,532 @@ describe("Phase 5 UI preferences MCP tools & hasPendingApproval E2E", () => {
     );
     expect(task12After?.status).toBe("silent");
   }, 15_000);
+});
+
+describe("Phase 7 locale preferences & dynamic locale allowlist E2E", () => {
+  it("persists locale across restarts, resets to auto, rejects unregistered locales, and allows dynamically registered locales", async () => {
+    const pluginRoot = await makeTempDir("agy-vitals-p7-prefs-root-");
+    const dataDir = await makeTempDir("agy-vitals-p7-prefs-data-");
+    const brainRoot = await makeTempDir("agy-vitals-p7-prefs-brain-");
+    await fs.mkdir(path.join(pluginRoot, "dist", "ui"), { recursive: true });
+    await fs.writeFile(path.join(pluginRoot, "dist", "ui", "app.html"), "<html></html>", "utf8");
+
+    const openSession = async () => {
+      const config: ServerRuntimeConfig = { dataDir, pluginRoot, brainRoot, env: {} };
+      const telemetryService = new TelemetryService({
+        brainRoot,
+        dataDir,
+        env: {},
+        enableChokidar: false,
+      });
+      const server = createVitalsServer(config, {
+        telemetryService,
+        autoStartTelemetry: false,
+      });
+      const client = new Client({ name: "p7-prefs-client", version: "1.0.0" });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      return {
+        client,
+        close: async () => {
+          await client.close();
+          await server.close();
+        },
+      };
+    };
+
+    const s1 = await openSession();
+    try {
+      const initialRes = await s1.client.callTool({
+        name: MCP_TOOL_NAMES.GET_PREFS,
+        arguments: {},
+      });
+      expect(initialRes.isError).not.toBe(true);
+      expect((initialRes.structuredContent as UiPrefs).locale).toBe("auto");
+
+      const updateRes = await s1.client.callTool({
+        name: MCP_TOOL_NAMES.UPDATE_PREFS,
+        arguments: { locale: "zh-CN" },
+      });
+      expect(updateRes.isError).not.toBe(true);
+      expect((updateRes.structuredContent as UiPrefs).locale).toBe("zh-CN");
+      expect(JSON.stringify(updateRes.content)).toContain("locale=zh-CN");
+    } finally {
+      await s1.close();
+    }
+
+    const s2 = await openSession();
+    try {
+      const reloadedRes = await s2.client.callTool({
+        name: MCP_TOOL_NAMES.GET_PREFS,
+        arguments: {},
+      });
+      expect(reloadedRes.isError).not.toBe(true);
+      expect((reloadedRes.structuredContent as UiPrefs).locale).toBe("zh-CN");
+
+      const prefsDiskBefore = await fs.readFile(path.join(dataDir, UI_PREFS_FILENAME), "utf8");
+
+      const invalidRes = await s2.client.callTool({
+        name: MCP_TOOL_NAMES.UPDATE_PREFS,
+        arguments: { locale: "bogus-xx" },
+      });
+      expect(invalidRes.isError).toBe(true);
+      expect(await fs.readFile(path.join(dataDir, UI_PREFS_FILENAME), "utf8")).toBe(
+        prefsDiskBefore,
+      );
+
+      registerLocalePack("ja", { "surface.aux_pane": "セッション" }, { nativeLabel: "日本語" });
+
+      const jaRes = await s2.client.callTool({
+        name: MCP_TOOL_NAMES.UPDATE_PREFS,
+        arguments: { locale: "ja" },
+      });
+      expect(jaRes.isError).not.toBe(true);
+      expect((jaRes.structuredContent as UiPrefs).locale).toBe("ja");
+      const diskAfterJa = JSON.parse(
+        await fs.readFile(path.join(dataDir, UI_PREFS_FILENAME), "utf8"),
+      ) as UiPrefs;
+      expect(diskAfterJa.locale).toBe("ja");
+
+      const resetRes = await s2.client.callTool({
+        name: MCP_TOOL_NAMES.UPDATE_PREFS,
+        arguments: { resetToDefaults: true },
+      });
+      expect(resetRes.isError).not.toBe(true);
+      expect((resetRes.structuredContent as UiPrefs).locale).toBe("auto");
+
+      resetLocaleRegistryForTests();
+      const rejectedAfterReset = await s2.client.callTool({
+        name: MCP_TOOL_NAMES.UPDATE_PREFS,
+        arguments: { locale: "ja" },
+      });
+      expect(rejectedAfterReset.isError).toBe(true);
+    } finally {
+      await s2.close();
+    }
+  });
+
+  it("attaches persisted uiPrefs (including locale) to subsequent vitals_list_tasks telemetry snapshots", async () => {
+    const { client, brainRoot } = await createConnectedTelemetryServer();
+    await seedFixtureConversation(brainRoot, { clearPendingApproval: true });
+
+    const updateRes = await client.callTool({
+      name: MCP_TOOL_NAMES.UPDATE_PREFS,
+      arguments: { locale: "zh-CN" },
+    });
+    expect(updateRes.isError).not.toBe(true);
+
+    const listRes = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "inline" },
+    });
+    expect(listRes.isError).not.toBe(true);
+    expect(isTelemetrySnapshot(listRes.structuredContent)).toBe(true);
+    if (!isTelemetrySnapshot(listRes.structuredContent)) {
+      return;
+    }
+    expect(listRes.structuredContent.uiPrefs?.locale).toBe("zh-CN");
+  });
+
+  it("persists contextAttachGranularity via vitals_update_prefs, exposes it in snapshot/prefs, and resets to compact", async () => {
+    const { client, brainRoot } = await createConnectedTelemetryServer();
+    await seedFixtureConversation(brainRoot, { clearPendingApproval: true });
+
+    const initialRes = await client.callTool({
+      name: MCP_TOOL_NAMES.GET_PREFS,
+      arguments: {},
+    });
+    expect(initialRes.isError).not.toBe(true);
+    expect((initialRes.structuredContent as UiPrefs).contextAttachGranularity).toBe("compact");
+
+    const updateRes = await client.callTool({
+      name: MCP_TOOL_NAMES.UPDATE_PREFS,
+      arguments: { contextAttachGranularity: "with_log_tail" },
+    });
+    expect(updateRes.isError).not.toBe(true);
+    expect((updateRes.structuredContent as UiPrefs).contextAttachGranularity).toBe("with_log_tail");
+    expect(JSON.stringify(updateRes.content)).toContain("contextGranularity=with_log_tail");
+
+    const getAfter = await client.callTool({
+      name: MCP_TOOL_NAMES.GET_PREFS,
+      arguments: {},
+    });
+    expect((getAfter.structuredContent as UiPrefs).contextAttachGranularity).toBe("with_log_tail");
+
+    const listAfter = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "aux_pane" },
+    });
+    expect(isTelemetrySnapshot(listAfter.structuredContent)).toBe(true);
+    if (isTelemetrySnapshot(listAfter.structuredContent)) {
+      expect(listAfter.structuredContent.uiPrefs?.contextAttachGranularity).toBe("with_log_tail");
+    }
+
+    const resetRes = await client.callTool({
+      name: MCP_TOOL_NAMES.UPDATE_PREFS,
+      arguments: { resetToDefaults: true },
+    });
+    expect(resetRes.isError).not.toBe(true);
+    expect((resetRes.structuredContent as UiPrefs).contextAttachGranularity).toBe("compact");
+  });
+});
+
+describe("Phase 9 Analytics & HistoryLedger E2E (FS-Only Mode)", () => {
+  it("ingests tasks, subagents, and PreToolUse blocks in FS-Only Mode without steps/ scanning and returns bounded analytics", async () => {
+    const { client, dataDir, brainRoot } = await createConnectedTelemetryServer();
+    await seedFixtureConversation(brainRoot, {
+      clearPendingApproval: true,
+      rebaseTimestampsToNow: true,
+    });
+
+    // Seed the child subagent conversation declared in seedFixtureConversation's subagents/ directory.
+    const subagentConvId = "22222222-2222-4222-8222-222222222222";
+    const subagentSysGen = path.join(brainRoot, subagentConvId, ".system_generated");
+    await Promise.all([
+      fs.mkdir(path.join(subagentSysGen, "logs"), { recursive: true }),
+      fs.mkdir(path.join(subagentSysGen, "tasks"), { recursive: true }),
+    ]);
+    await fs.writeFile(
+      path.join(subagentSysGen, "tasks", "task-1.log"),
+      "Subagent hung output\n",
+      "utf8",
+    );
+    const nowIso = new Date().toISOString();
+    await fs.writeFile(
+      path.join(subagentSysGen, "logs", "transcript.jsonl"),
+      `${[
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: nowIso,
+          tool_calls: [
+            {
+              name: "run_command",
+              args: { CommandLine: '"python C:\\\\Users\\\\Tester\\\\subagent.py"' },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: nowIso,
+          content: `Tool is running as a background task with task id: ${subagentConvId}/task-1\nTask Description: Run subagent script`,
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          created_at: nowIso,
+          content: `Task id "${subagentConvId}/task-1" finished with result:\nCommand exited with code 1.`,
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    // Other unrelated session task to verify scope="current" isolation vs scope="all"
+    const otherConvId = "55555555-5555-4555-8555-555555555555";
+    const otherSysGen = path.join(brainRoot, otherConvId, ".system_generated");
+    await Promise.all([
+      fs.mkdir(path.join(otherSysGen, "logs"), { recursive: true }),
+      fs.mkdir(path.join(otherSysGen, "tasks"), { recursive: true }),
+    ]);
+    await fs.writeFile(path.join(otherSysGen, "tasks", "task-2.log"), "ok\n", "utf8");
+    await fs.writeFile(
+      path.join(otherSysGen, "logs", "transcript.jsonl"),
+      `${[
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: nowIso,
+          tool_calls: [{ name: "run_command", args: { CommandLine: '"npm test"' } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: nowIso,
+          content: `Tool is running as a background task with task id: ${otherConvId}/task-2\nTask Description: npm test`,
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          created_at: nowIso,
+          content: `Task id "${otherConvId}/task-2" finished with result:\nCommand exited with code 0.`,
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
+
+    const govEventMain: BridgeEvent = {
+      schemaVersion: 1,
+      ts: new Date().toISOString(),
+      hookEventName: "PreToolUse",
+      conversationId: CONV_ID,
+      stepIdx: 4,
+      toolCallId: "tc-p9-main",
+      toolName: "run_command",
+      commandPreview: "Start-Process node.exe",
+      decision: "deny",
+    };
+    const govEventSub: BridgeEvent = {
+      schemaVersion: 1,
+      ts: new Date().toISOString(),
+      hookEventName: "PreToolUse",
+      conversationId: subagentConvId,
+      stepIdx: 2,
+      toolCallId: "tc-p9-sub",
+      toolName: "run_command",
+      commandPreview: "$env:PYTHONUNBUFFERED='1'; python C:\\Users\\Tester\\subagent.py",
+      decision: "rewritten",
+    };
+    await fs.writeFile(
+      path.join(dataDir, EVENTS_LOG_FILENAME),
+      `${JSON.stringify(govEventMain)}\n${JSON.stringify(govEventSub)}\n`,
+      "utf8",
+    );
+
+    // Trigger normal FS-Only telemetry snapshot (no steps/ directory exists anywhere).
+    const listRes = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "aux_pane" },
+      _meta: { "antigravity.google/conversation_id": CONV_ID },
+    });
+    expect(listRes.isError).not.toBe(true);
+    expect(isTelemetrySnapshot(listRes.structuredContent)).toBe(true);
+    if (isTelemetrySnapshot(listRes.structuredContent)) {
+      expect(listRes.structuredContent.conversationStatus.mode).toBe("fs_only");
+    }
+
+    // Current scope with host conversation ID includes main + subagent tasks and governance blocks, excluding otherConvId.
+    const currentAnalyticsRes = await client.callTool({
+      name: MCP_TOOL_NAMES.GET_ANALYTICS,
+      arguments: { timeWindow: "7d", scope: "current" },
+      _meta: { "antigravity.google/conversation_id": CONV_ID },
+    });
+    expect(currentAnalyticsRes.isError).not.toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(currentAnalyticsRes), "utf8")).toBeLessThan(
+      MAX_ANALYTICS_PAYLOAD_BYTES,
+    );
+    const currentAnalytics = currentAnalyticsRes.structuredContent as AnalyticsQueryResult;
+    expect(currentAnalytics.scope).toBe("current");
+    expect(currentAnalytics.resolvedConversationId).toBe(CONV_ID);
+    expect(currentAnalytics.kpi.totalTasks).toBe(4);
+    expect(currentAnalytics.kpi.doneCount).toBe(1);
+    expect(currentAnalytics.kpi.failedCount).toBe(2);
+    expect(currentAnalytics.kpi.governanceBlocksTotal).toBe(2);
+    expect(currentAnalytics.kpi.denyCount).toBe(1);
+    expect(currentAnalytics.kpi.overwriteCount).toBe(1);
+    expect(currentAnalytics.topHangPatterns.length).toBeGreaterThanOrEqual(2);
+
+    // Scope="all" across 30d/all includes otherConvId as well.
+    const allAnalyticsRes = await client.callTool({
+      name: MCP_TOOL_NAMES.GET_ANALYTICS,
+      arguments: { timeWindow: "all", scope: "all" },
+    });
+    expect(allAnalyticsRes.isError).not.toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(allAnalyticsRes), "utf8")).toBeLessThan(
+      MAX_ANALYTICS_PAYLOAD_BYTES,
+    );
+    const allAnalytics = allAnalyticsRes.structuredContent as AnalyticsQueryResult;
+    expect(allAnalytics.scope).toBe("all");
+    expect(allAnalytics.kpi.totalTasks).toBe(5);
+    expect(allAnalytics.kpi.doneCount).toBe(2);
+    expect(allAnalytics.kpi.failedCount).toBe(2);
+
+    // Unbound scope="current" returns empty analytics safely.
+    const unboundRes = await client.callTool({
+      name: MCP_TOOL_NAMES.GET_ANALYTICS,
+      arguments: { timeWindow: "7d", scope: "current" },
+    });
+    const unbound = unboundRes.structuredContent as AnalyticsQueryResult;
+    expect(unbound.resolvedConversationId).toBeUndefined();
+    expect(unbound.kpi.totalTasks).toBe(0);
+  });
+
+  it("clears analytics via vitals_clear_analytics without resurrecting terminal tasks or touching rescue-audit.jsonl", async () => {
+    const { client, dataDir, brainRoot } = await createConnectedTelemetryServer();
+    await seedFixtureConversation(brainRoot, { clearPendingApproval: true });
+
+    const preClearTs = new Date(Date.now() - 60_000).toISOString();
+    const auditEntry: RescueAuditEntry = {
+      schemaVersion: 1,
+      ts: preClearTs,
+      action: "kill_tree",
+      conversationId: CONV_ID,
+      taskKey: `${CONV_ID}/task-3`,
+      platform: "win32",
+      healthState: "SUSPECTED_DEADLOCK",
+      probeConfidence: "high",
+      targetPids: [8888],
+      status: "killed",
+      pidResults: [{ pid: 8888, status: "killed", exitCode: 0 }],
+      commandPreviewRedacted: "python C:\\Users\\<USER>\\hang.py",
+    };
+    const auditPath = path.join(dataDir, RESCUE_AUDIT_FILENAME);
+    const auditRaw = `${JSON.stringify(auditEntry)}\n`;
+    await fs.writeFile(auditPath, auditRaw, "utf8");
+    const auditStatBefore = await fs.stat(auditPath);
+
+    const preClearEvent: BridgeEvent = {
+      schemaVersion: 1,
+      ts: preClearTs,
+      hookEventName: "PreToolUse",
+      conversationId: CONV_ID,
+      stepIdx: 5,
+      toolCallId: "tc-pre-clear",
+      toolName: "run_command",
+      commandPreview: "cmd /c start daemon.exe",
+      decision: "ask",
+    };
+    await fs.writeFile(
+      path.join(dataDir, EVENTS_LOG_FILENAME),
+      `${JSON.stringify(preClearEvent)}\n`,
+      "utf8",
+    );
+
+    await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "global" },
+    });
+
+    const beforeClear = (
+      await client.callTool({
+        name: MCP_TOOL_NAMES.GET_ANALYTICS,
+        arguments: { timeWindow: "all", scope: "all" },
+      })
+    ).structuredContent as AnalyticsQueryResult;
+    expect(beforeClear.kpi.totalTasks).toBeGreaterThanOrEqual(2);
+    expect(beforeClear.kpi.governanceBlocksTotal).toBe(1);
+    expect(beforeClear.kpi.rescueCount).toBe(1);
+
+    const clearRes = await client.callTool({
+      name: MCP_TOOL_NAMES.CLEAR_ANALYTICS,
+      arguments: {},
+    });
+    expect(clearRes.isError).not.toBe(true);
+    const cleared = clearRes.structuredContent as AnalyticsClearResult;
+    expect(cleared.ok).toBe(true);
+    expect(cleared.auditLogPreserved).toBe(true);
+    expect(cleared.clearedTaskRecords).toBeGreaterThanOrEqual(2);
+    expect(cleared.clearedGovernanceRecords).toBe(1);
+
+    expect(await fs.readFile(path.join(dataDir, TASK_HISTORY_FILENAME), "utf8")).toBe("");
+
+    // Re-poll telemetry snapshot and query analytics: old terminal tasks and old events MUST NOT resurrect.
+    await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "global" },
+    });
+
+    const afterClear = (
+      await client.callTool({
+        name: MCP_TOOL_NAMES.GET_ANALYTICS,
+        arguments: { timeWindow: "all", scope: "all" },
+      })
+    ).structuredContent as AnalyticsQueryResult;
+    expect(afterClear.clearedAt).toBe(cleared.clearedAt);
+    expect(afterClear.totalLedgerEntries).toBe(0);
+    expect(afterClear.kpi.totalTasks).toBe(0);
+    expect(afterClear.kpi.governanceBlocksTotal).toBe(0);
+
+    // rescue-audit.jsonl MUST remain 100% untouched in content, size, and mtime.
+    const auditContentAfter = await fs.readFile(auditPath, "utf8");
+    const auditStatAfter = await fs.stat(auditPath);
+    expect(auditContentAfter).toBe(auditRaw);
+    expect(auditStatAfter.size).toBe(auditStatBefore.size);
+    expect(auditStatAfter.mtimeMs).toBe(auditStatBefore.mtimeMs);
+  });
+
+  it("polls incremental events.jsonl hook records on vitals_get_analytics while task polling is paused", async () => {
+    const { client, dataDir, brainRoot } = await createConnectedTelemetryServer();
+    await seedFixtureConversation(brainRoot, {
+      clearPendingApproval: true,
+      rebaseTimestampsToNow: true,
+    });
+
+    // Warm up HistoryLedger once via initial telemetry snapshot.
+    const initialList = await client.callTool({
+      name: MCP_TOOL_NAMES.LIST_TASKS,
+      arguments: { surface: "aux_pane" },
+      _meta: { "antigravity.google/conversation_id": CONV_ID },
+    });
+    expect(initialList.isError).not.toBe(true);
+
+    const baseline = (
+      await client.callTool({
+        name: MCP_TOOL_NAMES.GET_ANALYTICS,
+        arguments: { timeWindow: "all", scope: "all" },
+      })
+    ).structuredContent as AnalyticsQueryResult;
+    expect(baseline.kpi.denyCount).toBe(0);
+    expect(baseline.kpi.warnCount).toBe(0);
+
+    // Append new PreToolUse events while lingering on InsightsView (no vitals_list_tasks call).
+    const laterTs = new Date().toISOString();
+    const denyEvent: BridgeEvent = {
+      schemaVersion: 1,
+      ts: laterTs,
+      hookEventName: "PreToolUse",
+      conversationId: CONV_ID,
+      stepIdx: 21,
+      toolCallId: "tc-inc-deny",
+      toolName: "run_command",
+      commandPreview: "Start-Process worker.exe",
+      decision: "deny",
+      matchedRuleId: "builtin/detached_start_process",
+    };
+    const warnEvent: BridgeEvent = {
+      schemaVersion: 1,
+      ts: laterTs,
+      hookEventName: "PreToolUse",
+      conversationId: CONV_ID,
+      stepIdx: 22,
+      toolCallId: "tc-inc-warn",
+      toolName: "run_command",
+      commandPreview: "git push --force origin feature",
+      decision: "warn",
+      matchedRuleId: "team-pack/no-force-push",
+    };
+    await fs.writeFile(
+      path.join(dataDir, EVENTS_LOG_FILENAME),
+      `${JSON.stringify(denyEvent)}\n${JSON.stringify(warnEvent)}\n`,
+      "utf8",
+    );
+
+    const refreshed = (
+      await client.callTool({
+        name: MCP_TOOL_NAMES.GET_ANALYTICS,
+        arguments: { timeWindow: "all", scope: "all" },
+      })
+    ).structuredContent as AnalyticsQueryResult;
+    expect(refreshed.kpi.denyCount).toBe(1);
+    expect(refreshed.kpi.warnCount).toBe(1);
+    expect(
+      refreshed.topHangPatterns.some(
+        (entry) => entry.warnRuleIds?.includes("team-pack/no-force-push") ?? false,
+      ),
+    ).toBe(true);
+
+    // Clearing analytics still respects clearedAt watermark on subsequent getAnalytics() polls.
+    await client.callTool({ name: MCP_TOOL_NAMES.CLEAR_ANALYTICS, arguments: {} });
+    const afterClear = (
+      await client.callTool({
+        name: MCP_TOOL_NAMES.GET_ANALYTICS,
+        arguments: { timeWindow: "all", scope: "all" },
+      })
+    ).structuredContent as AnalyticsQueryResult;
+    expect(afterClear.totalLedgerEntries).toBe(0);
+    expect(afterClear.kpi.denyCount).toBe(0);
+    expect(afterClear.kpi.warnCount).toBe(0);
+  });
 });

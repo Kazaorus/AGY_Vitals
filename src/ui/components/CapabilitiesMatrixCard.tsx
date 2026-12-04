@@ -5,6 +5,8 @@ import type {
   HostContextSnapshot,
   SurfaceType,
 } from "../../shared";
+import type { I18nTranslator } from "../../shared/i18n";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface CapabilitiesMatrixCardProps {
   surface: SurfaceType;
@@ -24,12 +26,13 @@ interface CapabilityRow {
 function getToggleAuxPaneRow(
   capabilities: HostCapabilitiesSnapshot,
   surface: SurfaceType,
+  t: I18nTranslator,
 ): CapabilityRow {
   if (surface === "global" || capabilities.toggleAuxPane === "unavailable_global") {
     return {
       id: "toggle-aux-pane",
       label: "toggle-aux-pane",
-      statusText: "unavailable_global",
+      statusText: t("diagnostics.caps.unavailableGlobal"),
       tone: "muted",
     };
   }
@@ -37,14 +40,22 @@ function getToggleAuxPaneRow(
     return {
       id: "toggle-aux-pane",
       label: "toggle-aux-pane",
-      statusText: "available",
+      statusText: t("diagnostics.caps.available"),
       tone: "ok",
+    };
+  }
+  if (capabilities.toggleAuxPane === "unsupported") {
+    return {
+      id: "toggle-aux-pane",
+      label: "toggle-aux-pane",
+      statusText: t("diagnostics.caps.unsupported"),
+      tone: "muted",
     };
   }
   return {
     id: "toggle-aux-pane",
     label: "toggle-aux-pane",
-    statusText: "unprobed",
+    statusText: t("diagnostics.caps.unprobed"),
     tone: "warn",
   };
 }
@@ -69,41 +80,46 @@ export function CapabilitiesMatrixCard({
   hostContextProbe,
   compact = false,
 }: CapabilitiesMatrixCardProps) {
+  const { t } = useI18n();
   const isGlobal = surface === "global";
+
+  const supportedText = t("diagnostics.caps.supported");
+  const unsupportedText = t("diagnostics.caps.unsupported");
+  const noneText = t("diagnostics.caps.none");
 
   const rows: CapabilityRow[] = [
     {
       id: "serverTools",
       label: "serverTools",
-      statusText: capabilities.serverTools ? "supported" : "unsupported",
+      statusText: capabilities.serverTools ? supportedText : unsupportedText,
       tone: capabilities.serverTools ? "ok" : "muted",
     },
     isGlobal
       ? {
           id: "message",
           label: "message",
-          statusText: "message: unavailable (global surface)",
+          statusText: t("diagnostics.caps.messageUnavailableGlobal"),
           tone: "muted",
         }
       : {
           id: "message",
           label: "message",
-          statusText: capabilities.message ? "supported" : "unsupported",
+          statusText: capabilities.message ? supportedText : unsupportedText,
           tone: capabilities.message ? "ok" : "muted",
         },
     {
       id: "updateModelContext",
       label: "updateModelContext",
-      statusText: capabilities.updateModelContext ? "supported" : "unsupported",
+      statusText: capabilities.updateModelContext ? supportedText : unsupportedText,
       tone: capabilities.updateModelContext ? "ok" : "muted",
     },
     {
       id: "openLinks",
       label: "openLinks",
-      statusText: capabilities.openLinks ? "supported" : "unsupported",
+      statusText: capabilities.openLinks ? supportedText : unsupportedText,
       tone: capabilities.openLinks ? "ok" : "muted",
     },
-    getToggleAuxPaneRow(capabilities, surface),
+    getToggleAuxPaneRow(capabilities, surface, t),
   ];
 
   const contextItems = [
@@ -112,7 +128,10 @@ export function CapabilitiesMatrixCard({
     { label: "platform", value: hostContext.platform },
     {
       label: "containerDimensions.maxHeight",
-      value: hostContext.maxHeight !== undefined ? `${hostContext.maxHeight}px` : "unbounded",
+      value:
+        hostContext.maxHeight !== undefined
+          ? `${hostContext.maxHeight}px`
+          : t("diagnostics.caps.unbounded"),
     },
   ];
 
@@ -120,47 +139,49 @@ export function CapabilitiesMatrixCard({
     {
       label: "hostBinding",
       value: hostContextProbe?.resolvedConversationIdPresent
-        ? "bound"
-        : "unverified (copy-safe wakeup)",
+        ? t("diagnostics.caps.bound")
+        : t("diagnostics.caps.unverifiedCopySafe"),
     },
     {
       label: "hostContext.keys",
       value:
         hostContext.rawKeys && hostContext.rawKeys.length > 0
           ? hostContext.rawKeys.join(", ")
-          : "none",
+          : noneText,
     },
     {
       label: "mcp.extra.keys",
       value:
         hostContextProbe && hostContextProbe.extraKeys.length > 0
           ? hostContextProbe.extraKeys.join(", ")
-          : "none",
+          : noneText,
     },
     {
       label: "mcpReq.keys",
       value:
         hostContextProbe?.mcpReqKeys && hostContextProbe.mcpReqKeys.length > 0
           ? hostContextProbe.mcpReqKeys.join(", ")
-          : "none",
+          : noneText,
     },
     {
       label: "mcpReq.envelope.keys",
       value:
         hostContextProbe?.envelopeKeys && hostContextProbe.envelopeKeys.length > 0
           ? hostContextProbe.envelopeKeys.join(", ")
-          : "none",
+          : noneText,
     },
     {
       label: "mcp._meta.keys",
       value:
         hostContextProbe && hostContextProbe.metaKeys.length > 0
           ? hostContextProbe.metaKeys.join(", ")
-          : "none",
+          : noneText,
     },
     {
       label: "mcp.sessionId",
-      value: hostContextProbe?.sessionIdPresent ? "present" : "absent",
+      value: hostContextProbe?.sessionIdPresent
+        ? t("diagnostics.caps.present")
+        : t("diagnostics.caps.absent"),
     },
     ...(hostContext.toolInfoKeys && hostContext.toolInfoKeys.length > 0
       ? [
@@ -182,13 +203,13 @@ export function CapabilitiesMatrixCard({
 
   return (
     <section
-      aria-label="Host Capabilities & Context"
+      aria-label={t("diagnostics.caps.title")}
       className={`min-w-0 rounded-lg border border-line-1 bg-surface-2 ${compact ? "p-4" : "p-4"}`}
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <SlidersHorizontal className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
-          <h2 className="text-lg font-semibold text-fg-1">Host Capabilities & Context</h2>
+          <h2 className="text-lg font-semibold text-fg-1">{t("diagnostics.caps.title")}</h2>
         </div>
         <span className="rounded border border-line-1 bg-surface-1 px-2 py-1 text-xs font-semibold text-fg-2">
           {surface}
@@ -214,7 +235,9 @@ export function CapabilitiesMatrixCard({
       </div>
 
       <div className="mt-4 rounded border border-line-1 bg-surface-1 p-2">
-        <div className="mb-2 text-xs font-semibold text-fg-3">hostContext</div>
+        <div className="mb-2 text-xs font-semibold text-fg-3">
+          {t("diagnostics.caps.hostContextHeading")}
+        </div>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {contextItems.map((item) => (
             <div key={item.label} className="min-w-0">
@@ -236,7 +259,9 @@ export function CapabilitiesMatrixCard({
         data-testid="host-context-probe-section"
         className="mt-2 rounded border border-line-1 bg-surface-1 p-2"
       >
-        <div className="mb-2 text-xs font-semibold text-fg-3">hostContextProbe (keys only)</div>
+        <div className="mb-2 text-xs font-semibold text-fg-3">
+          {t("diagnostics.caps.hostContextProbeHeading")}
+        </div>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {probeItems.map((item) => (
             <div key={item.label} className="min-w-0">
@@ -259,7 +284,7 @@ export function CapabilitiesMatrixCard({
 
       {isGlobal ? (
         <p className="mt-2 text-xs font-normal text-fg-2">
-          Conversation-bound actions are disabled on the global surface.
+          {t("diagnostics.caps.globalDisabledNote")}
         </p>
       ) : null}
     </section>

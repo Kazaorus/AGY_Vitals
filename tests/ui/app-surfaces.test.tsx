@@ -14,14 +14,27 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  type AnalyticsClearResult,
+  type AnalyticsQueryResult,
+  type AnalyticsScope,
+  type AnalyticsTimeWindow,
+  BUILTIN_HYGIENE_RULES,
   buildRedactedEnvRecord,
   type ConversationServiceStatus,
   DEFAULT_UI_PREFS,
   type EntrypointToolResult,
+  evaluateHygieneRulesDryRun,
   type HostDiagnosticsReport,
   INLINE_MAX_HEIGHT_PX,
   LOG_TAIL_DEFAULT_CHUNK_BYTES,
   type LogTailResponse,
+  MAX_EXEMPTION_PATTERN_CHARS,
+  MAX_RULE_EXEMPTIONS,
+  MAX_RULE_MESSAGE_CHARS,
+  MAX_RULE_PACKS,
+  MAX_RULE_PATTERN_CHARS,
+  MAX_RULES_PER_PACK,
+  MAX_TOTAL_CUSTOM_RULES,
   MCP_TOOL_NAMES,
   type ModelDiagnosticsResult,
   normalizeUiPrefs,
@@ -56,6 +69,7 @@ interface MockAppHarness {
   callServerToolMock: ReturnType<typeof vi.fn>;
   requestMock: ReturnType<typeof vi.fn>;
   sendMessageMock: ReturnType<typeof vi.fn>;
+  updateModelContextMock: ReturnType<typeof vi.fn>;
   resolveConnect?: () => void;
 }
 
@@ -188,6 +202,7 @@ function createMockAppHarness(options?: {
   }) => Promise<unknown>;
   requestImpl?: (request: unknown, schema: unknown) => Promise<unknown>;
   sendMessageImpl?: (params: unknown) => Promise<unknown>;
+  updateModelContextImpl?: (params: unknown) => Promise<unknown>;
 }): MockAppHarness {
   const surface = options?.surface ?? "aux_pane";
   let currentHostContext: McpUiHostContext = options?.hostContext ?? {
@@ -313,6 +328,62 @@ function createMockAppHarness(options?: {
             structuredContent: response,
           };
         }
+        if (params.name === MCP_TOOL_NAMES.GET_ANALYTICS) {
+          const timeWindow =
+            (params.arguments?.timeWindow as AnalyticsTimeWindow | undefined) ?? "7d";
+          const scope =
+            (params.arguments?.scope as AnalyticsScope | undefined) ??
+            (surface === "global" ? "all" : "current");
+          const result: AnalyticsQueryResult = {
+            schemaVersion: 1,
+            generatedAt: "2026-12-03T05:00:00.000Z",
+            timeWindow,
+            scope,
+            ...(scope === "current"
+              ? {
+                  resolvedConversationId:
+                    (params.arguments?.conversationId as string | undefined) ??
+                    "conv-1111-2222-3333",
+                }
+              : {}),
+            kpi: {
+              totalTasks: 0,
+              terminalTasks: 0,
+              doneCount: 0,
+              failedCount: 0,
+              successRate: null,
+              deadlockOrZombieCount: 0,
+              deadlockOrZombieRate: null,
+              avgQuietDurationMs: null,
+              governanceBlocksTotal: 0,
+              denyCount: 0,
+              overwriteCount: 0,
+              warnCount: 0,
+              rescueCount: 0,
+              rescueSuccessCount: 0,
+            },
+            rootCauseDistribution: [],
+            topHangPatterns: [],
+            totalLedgerEntries: 0,
+          };
+          return {
+            content: [],
+            structuredContent: result,
+          };
+        }
+        if (params.name === MCP_TOOL_NAMES.CLEAR_ANALYTICS) {
+          const cleared: AnalyticsClearResult = {
+            ok: true,
+            clearedAt: "2026-12-03T05:05:00.000Z",
+            clearedTaskRecords: 0,
+            clearedGovernanceRecords: 0,
+            auditLogPreserved: true,
+          };
+          return {
+            content: [],
+            structuredContent: cleared,
+          };
+        }
         return {
           content: [],
           structuredContent: makeDiagnostics(surface, "synced"),
@@ -335,6 +406,7 @@ function createMockAppHarness(options?: {
 
   const requestMock = vi.fn(options?.requestImpl ?? (async () => ({ isError: false })));
   const sendMessageMock = vi.fn(options?.sendMessageImpl ?? (async () => ({ isError: false })));
+  const updateModelContextMock = vi.fn(options?.updateModelContextImpl ?? (async () => ({})));
 
   let resolveConnect: (() => void) | undefined;
 
@@ -382,6 +454,7 @@ function createMockAppHarness(options?: {
     callServerTool: callServerToolMock,
     request: requestMock,
     sendMessage: sendMessageMock,
+    updateModelContext: updateModelContextMock,
   };
 
   return {
@@ -410,6 +483,7 @@ function createMockAppHarness(options?: {
     callServerToolMock,
     requestMock,
     sendMessageMock,
+    updateModelContextMock,
     ...(options?.deferConnect ? { resolveConnect: () => resolveConnect?.() } : {}),
   };
 }
@@ -697,10 +771,21 @@ describe("App multi-surface integration and Phase 2 telemetry workspace", () => 
 
     const brandTitle = screen.getByText("AGY Vitals");
     const surfacePill = screen.getByText("Session");
+    const brandGroup = brandTitle.parentElement;
+    expect(brandGroup?.className).toContain("overflow-hidden");
+    expect(brandGroup?.className).toContain("min-w-0");
     expect(brandTitle.className).toContain("whitespace-nowrap");
     expect(brandTitle.className).toContain("shrink-0");
+    expect(brandTitle.className).toContain("min-[400px]:inline");
     expect(surfacePill.className).toContain("whitespace-nowrap");
     expect(surfacePill.className).toContain("shrink-0");
+    expect(surfacePill.className).toContain("min-[500px]:inline-flex");
+    const themePill = screen.getByText("Dark");
+    expect(themePill.className).toContain("min-[660px]:inline-flex");
+    const fsOnlyLabel = screen.queryByText("FS-Only");
+    if (fsOnlyLabel) {
+      expect(fsOnlyLabel.className).toContain("min-[580px]:inline");
+    }
 
     harness.emitToolResult({ structuredContent: makeEntrypointResult("aux_pane") });
     fireEvent.click(screen.getByRole("button", { name: "Toggle Host Diagnostics" }));
@@ -1744,5 +1829,835 @@ describe("App multi-surface integration and Phase 2 telemetry workspace", () => 
       expect(result.current.telemetry?.focusSource).toBe("host");
       expect(result.current.telemetry?.focusedConversationId).toBe(hostBoundId);
     });
+  });
+
+  it("syncs hostContext.locale = zh-CN across aux_pane, global, and inline surfaces", async () => {
+    for (const [surface, expectedBadge] of [
+      ["aux_pane", "会话"],
+      ["global", "全局"],
+      ["inline", "快照"],
+    ] as const) {
+      const harness = createMockAppHarness({
+        surface,
+        hostContext: {
+          theme: "dark",
+          displayMode: surface === "global" ? "fullscreen" : "inline",
+          platform: "desktop",
+          locale: "zh-CN",
+          containerDimensions:
+            surface === "inline" ? { maxHeight: INLINE_MAX_HEIGHT_PX } : undefined,
+        },
+      });
+
+      render(<App appFactory={() => harness.app} initialSurface={surface} enablePolling={false} />);
+
+      await waitFor(() => {
+        expect(screen.getByText(expectedBadge)).toBeTruthy();
+        expect(screen.getByRole("button", { name: "刷新遥测" })).toBeTruthy();
+      });
+
+      expect(document.documentElement.lang).toBe("zh-CN");
+      expect(screen.getByRole("button", { name: "切换宿主诊断" })).toBeTruthy();
+      if (surface !== "inline") {
+        expect(screen.getByRole("button", { name: "打开设置" })).toBeTruthy();
+      }
+      cleanup();
+    }
+  });
+
+  it("persists SettingsView language switch via vitals_update_prefs without redundant telemetry poll and preserves locale on partial onhostcontextchanged", async () => {
+    const harness = createMockAppHarness({
+      surface: "aux_pane",
+      hostContext: {
+        theme: "dark",
+        displayMode: "inline",
+        platform: "desktop",
+        locale: "en-US",
+        containerDimensions: { maxHeight: INLINE_MAX_HEIGHT_PX },
+      },
+    });
+
+    render(<App appFactory={() => harness.app} initialSurface="aux_pane" enablePolling={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Session")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Open Settings" })).toBeTruthy();
+    });
+    expect(document.documentElement.lang).toBe("en");
+
+    // Partial hostContext update changing only theme preserves existing locale ("en-US").
+    harness.emitHostContextChanged({ theme: "light" });
+    expect(document.documentElement.lang).toBe("en");
+
+    // Open Settings and switch to 简体中文 -> calls vitals_update_prefs({ locale: "zh-CN" }) without redundant LIST_TASKS.
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Language" })).toBeTruthy();
+    });
+
+    const listCallsBeforeLocaleSwitch = harness.callServerToolMock.mock.calls.filter(
+      (c) => c[0].name === MCP_TOOL_NAMES.LIST_TASKS,
+    ).length;
+
+    fireEvent.click(screen.getByRole("button", { name: "简体中文" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("会话")).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "偏好设置" })).toBeTruthy();
+      expect(document.documentElement.lang).toBe("zh-CN");
+    });
+
+    expect(
+      harness.callServerToolMock.mock.calls.some(
+        (c) => c[0].name === MCP_TOOL_NAMES.UPDATE_PREFS && c[0].arguments?.locale === "zh-CN",
+      ),
+    ).toBe(true);
+    expect(
+      harness.callServerToolMock.mock.calls.filter((c) => c[0].name === MCP_TOOL_NAMES.LIST_TASKS)
+        .length,
+    ).toBe(listCallsBeforeLocaleSwitch);
+
+    // Partial hostContext update changing only theme preserves explicit locale ("zh-CN").
+    harness.emitHostContextChanged({ theme: "dark" });
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(screen.getByText("会话")).toBeTruthy();
+  });
+
+  it("wires App -> HostDiagnosticsView -> ContextPillSelfTestCard to mockApp.updateModelContext across aux_pane, inline, and global", async () => {
+    // 1. aux_pane end-to-end: Attach (2 KB), Replace (6 KB), Clear
+    const auxHarness = createMockAppHarness({ surface: "aux_pane" });
+    render(
+      <App appFactory={() => auxHarness.app} initialSurface="aux_pane" enablePolling={false} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Session")).toBeTruthy();
+    });
+
+    auxHarness.emitToolResult({ structuredContent: makeEntrypointResult("aux_pane") });
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Host Diagnostics" }));
+
+    expect(screen.getByText("Context Pill Self-Test")).toBeTruthy();
+    expect(auxHarness.updateModelContextMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Test Attach (2 KB)" }));
+    await waitFor(() => {
+      expect(auxHarness.updateModelContextMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("PASS")).toBeTruthy();
+    });
+    const firstArg = auxHarness.updateModelContextMock.mock.calls[0]?.[0] as {
+      content: Array<{ type: string; text?: string }>;
+    };
+    expect(firstArg.content).toHaveLength(1);
+    expect(firstArg.content[0]?.type).toBe("text");
+    expect(
+      new TextEncoder().encode(firstArg.content[0]?.text ?? "").byteLength,
+    ).toBeLessThanOrEqual(2_048);
+
+    fireEvent.click(screen.getByRole("button", { name: "Test Replace (6 KB)" }));
+    await waitFor(() => {
+      expect(auxHarness.updateModelContextMock).toHaveBeenCalledTimes(2);
+    });
+    const secondArg = auxHarness.updateModelContextMock.mock.calls[1]?.[0] as {
+      content: Array<{ type: string; text?: string }>;
+    };
+    expect(secondArg.content).toHaveLength(1);
+    expect(new TextEncoder().encode(secondArg.content[0]?.text ?? "").byteLength).toBeGreaterThan(
+      2_048,
+    );
+    expect(
+      new TextEncoder().encode(secondArg.content[0]?.text ?? "").byteLength,
+    ).toBeLessThanOrEqual(6_144);
+
+    fireEvent.click(screen.getByRole("button", { name: "Test Clear" }));
+    await waitFor(() => {
+      expect(auxHarness.updateModelContextMock).toHaveBeenCalledTimes(3);
+    });
+    expect(auxHarness.updateModelContextMock).toHaveBeenNthCalledWith(3, { content: [] });
+    cleanup();
+
+    // 2. inline surface: strictly 3 tabs, mounts ContextPillSelfTestCard inside 4-Lane Test tab
+    const inlineHarness = createMockAppHarness({ surface: "inline" });
+    render(
+      <App appFactory={() => inlineHarness.app} initialSurface="inline" enablePolling={false} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Snapshot")).toBeTruthy();
+    });
+    inlineHarness.emitToolResult({ structuredContent: makeEntrypointResult("inline") });
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Host Diagnostics" }));
+
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "Env & Caps",
+      "Theme Tokens",
+      "4-Lane Test",
+    ]);
+    fireEvent.click(screen.getByRole("tab", { name: "4-Lane Test" }));
+    fireEvent.click(screen.getByRole("button", { name: "Test Attach (2 KB)" }));
+    await waitFor(() => {
+      expect(inlineHarness.updateModelContextMock).toHaveBeenCalledTimes(1);
+    });
+    cleanup();
+
+    // 3. global surface: all 3 buttons disabled
+    const globalHarness = createMockAppHarness({ surface: "global" });
+    render(
+      <App appFactory={() => globalHarness.app} initialSurface="global" enablePolling={false} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Global")).toBeTruthy();
+    });
+    globalHarness.emitToolResult({ structuredContent: makeEntrypointResult("global") });
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Host Diagnostics" }));
+
+    expect(
+      (screen.getByRole("button", { name: "Test Attach (2 KB)" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Test Replace (6 KB)" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect((screen.getByRole("button", { name: "Test Clear" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(globalHarness.updateModelContextMock).not.toHaveBeenCalled();
+  });
+
+  it("preserves attachedContext across Tasks <-> Settings and resets stale pill after Diagnostics self-test replace/clear (WR-02)", async () => {
+    const task = makeTask();
+    const hostSnapshot: TelemetrySnapshot = {
+      ...makeTelemetrySnapshot([task]),
+      focusSource: "host",
+      focusedConversationId: task.conversationId,
+      focusedSessionIds: [task.conversationId],
+    };
+    const harness = createMockAppHarness({
+      surface: "aux_pane",
+      telemetrySnapshot: hostSnapshot,
+    });
+
+    render(<App appFactory={() => harness.app} initialSurface="aux_pane" enablePolling={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Run Vitest UI Suite/)).toBeTruthy();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Attach Context" }));
+    });
+    expect(screen.getByTestId("attached-context-pill-bar").textContent).toContain(
+      "Attached: Run Vitest UI Suite",
+    );
+
+    // Tasks -> Settings -> Tasks preserves AttachedContextPillBar.
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Back to Tasks" })).toBeTruthy();
+    });
+    expect(screen.queryByTestId("attached-context-pill-bar")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to Tasks" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("attached-context-pill-bar").textContent).toContain(
+        "Attached: Run Vitest UI Suite",
+      );
+    });
+
+    // Tasks -> Diagnostics (Test Clear) -> Tasks resets the stale pill bar.
+    harness.emitToolResult({ structuredContent: makeEntrypointResult("aux_pane") });
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Host Diagnostics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Test Clear" }));
+    await waitFor(() => {
+      expect(screen.getByText("PASS")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Host Diagnostics" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Run Vitest UI Suite/)).toBeTruthy();
+    });
+    expect(screen.queryByTestId("attached-context-pill-bar")).toBeNull();
+
+    // Re-attach -> Diagnostics (Test Attach 2 KB) -> Tasks also resets the stale pill bar.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Attach Context" }));
+    });
+    expect(screen.getByTestId("attached-context-pill-bar")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Host Diagnostics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Test Attach (2 KB)" }));
+    await waitFor(() => {
+      expect(screen.getByText("PASS")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Host Diagnostics" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Run Vitest UI Suite/)).toBeTruthy();
+    });
+    expect(screen.queryByTestId("attached-context-pill-bar")).toBeNull();
+  });
+
+  it("schedules getAnalytics on Lane D with dedupKey + sequence guard, clearAnalytics on Lane C, and pauses 2.5s LIST_TASKS polling in insights view", async () => {
+    vi.useFakeTimers();
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => false,
+    });
+
+    const pendingAnalytics: Array<{
+      timeWindow: AnalyticsTimeWindow;
+      resolve: (value: unknown) => void;
+    }> = [];
+
+    const makeAnalyticsPayload = (
+      timeWindow: AnalyticsTimeWindow,
+      totalTasks: number,
+    ): AnalyticsQueryResult => ({
+      schemaVersion: 1,
+      generatedAt: "2026-12-03T05:10:00.000Z",
+      timeWindow,
+      scope: "all",
+      kpi: {
+        totalTasks,
+        terminalTasks: totalTasks,
+        doneCount: totalTasks,
+        failedCount: 0,
+        successRate: totalTasks > 0 ? 1 : null,
+        deadlockOrZombieCount: 0,
+        deadlockOrZombieRate: totalTasks > 0 ? 0 : null,
+        avgQuietDurationMs: totalTasks > 0 ? 1_000 : null,
+        governanceBlocksTotal: 0,
+        denyCount: 0,
+        overwriteCount: 0,
+        warnCount: 0,
+        rescueCount: 0,
+        rescueSuccessCount: 0,
+      },
+      rootCauseDistribution: [],
+      topHangPatterns: [],
+      totalLedgerEntries: totalTasks,
+    });
+
+    const harness = createMockAppHarness({
+      surface: "aux_pane",
+      callServerToolImpl: (params) => {
+        if (params.name === MCP_TOOL_NAMES.LIST_TASKS) {
+          return Promise.resolve({
+            content: [],
+            structuredContent: makeTelemetrySnapshot(),
+          });
+        }
+        if (params.name === MCP_TOOL_NAMES.GET_PREFS) {
+          return Promise.resolve({
+            content: [],
+            structuredContent: normalizeUiPrefs({ ...DEFAULT_UI_PREFS }),
+          });
+        }
+        if (params.name === MCP_TOOL_NAMES.GET_ANALYTICS) {
+          const timeWindow =
+            (params.arguments?.timeWindow as AnalyticsTimeWindow | undefined) ?? "7d";
+          return new Promise((resolve) => {
+            pendingAnalytics.push({ timeWindow, resolve });
+          });
+        }
+        if (params.name === MCP_TOOL_NAMES.CLEAR_ANALYTICS) {
+          return Promise.resolve({
+            content: [],
+            structuredContent: {
+              ok: true,
+              clearedAt: "2026-12-03T05:20:00.000Z",
+              clearedTaskRecords: 12,
+              clearedGovernanceRecords: 3,
+              auditLogPreserved: true,
+            } satisfies AnalyticsClearResult,
+          });
+        }
+        return Promise.resolve({
+          content: [],
+          structuredContent: makeDiagnostics("aux_pane", "synced"),
+        });
+      },
+    });
+
+    const { result, rerender } = renderHook(
+      ({ activeView }: { activeView: "tasks" | "insights" }) =>
+        useMcpApp({
+          appFactory: () => harness.app,
+          initialSurface: "aux_pane",
+          enablePolling: true,
+          activeView,
+        }),
+      { initialProps: { activeView: "insights" as "tasks" | "insights" } },
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const listCallsAtInsightsStart = harness.callServerToolMock.mock.calls.filter(
+      (c) => c[0].name === MCP_TOOL_NAMES.LIST_TASKS,
+    ).length;
+
+    // 2.5s polling must remain paused while activeView === "insights".
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_500);
+    });
+    expect(
+      harness.callServerToolMock.mock.calls.filter((c) => c[0].name === MCP_TOOL_NAMES.LIST_TASKS)
+        .length,
+    ).toBe(listCallsAtInsightsStart);
+
+    // Switching back to tasks resumes 2.5s polling.
+    rerender({ activeView: "tasks" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_600);
+    });
+    expect(
+      harness.callServerToolMock.mock.calls.filter((c) => c[0].name === MCP_TOOL_NAMES.LIST_TASKS)
+        .length,
+    ).toBeGreaterThan(listCallsAtInsightsStart);
+
+    // Single-flight dedupKey deduplicates identical in-flight getAnalytics calls on Lane D.
+    let pDup1!: Promise<AnalyticsQueryResult | null>;
+    let pDup2!: Promise<AnalyticsQueryResult | null>;
+    let pNewer!: Promise<AnalyticsQueryResult | null>;
+    await act(async () => {
+      pDup1 = result.current.getAnalytics({ timeWindow: "7d", scope: "all" });
+      pDup2 = result.current.getAnalytics({ timeWindow: "7d", scope: "all" });
+      await Promise.resolve();
+    });
+    expect(pendingAnalytics).toHaveLength(1);
+    expect(result.current.schedulerMetrics.totalDeduped).toBeGreaterThanOrEqual(1);
+
+    // Rapid switch to 30d while 7d is still in flight; resolve 30d first, then stale 7d.
+    await act(async () => {
+      pNewer = result.current.getAnalytics({ timeWindow: "30d", scope: "all" });
+      await Promise.resolve();
+    });
+    expect(pendingAnalytics).toHaveLength(2);
+
+    await act(async () => {
+      pendingAnalytics[1]?.resolve({
+        content: [],
+        structuredContent: makeAnalyticsPayload("30d", 42),
+      });
+      await pNewer;
+    });
+    expect(result.current.analytics?.timeWindow).toBe("30d");
+    expect(result.current.analytics?.kpi.totalTasks).toBe(42);
+
+    // Resolving stale 7d afterwards MUST NOT overwrite newer 30d result.
+    await act(async () => {
+      pendingAnalytics[0]?.resolve({
+        content: [],
+        structuredContent: makeAnalyticsPayload("7d", 7),
+      });
+      await Promise.all([pDup1, pDup2]);
+    });
+    expect(result.current.analytics?.timeWindow).toBe("30d");
+    expect(result.current.analytics?.kpi.totalTasks).toBe(42);
+
+    // clearAnalytics executes on Lane C and resets analytics immediately.
+    const clearOutcome = await act(async () => result.current.clearAnalytics());
+    expect(clearOutcome?.ok).toBe(true);
+    expect(clearOutcome?.auditLogPreserved).toBe(true);
+    expect(result.current.analytics?.totalLedgerEntries).toBe(0);
+    expect(result.current.analytics?.clearedAt).toBe("2026-12-03T05:20:00.000Z");
+    expect(
+      result.current.schedulerMetrics.lanes.find((l) => l.laneId === "C")?.completedCount,
+    ).toBe(1);
+    expect(
+      result.current.schedulerMetrics.lanes.find((l) => l.laneId === "D")?.completedCount,
+    ).toBeGreaterThanOrEqual(2);
+    expect(result.current.schedulerMetrics.totalDeduped).toBeGreaterThanOrEqual(1);
+  });
+
+  it("isolates post-clear getAnalytics dedupKey and resets analyticsLoading/analyticsRefreshing on clearAnalytics (WR-04)", async () => {
+    const pendingAnalytics: Array<{ resolve: (value: unknown) => void }> = [];
+
+    const makeAnalyticsPayload = (totalTasks: number): AnalyticsQueryResult => ({
+      schemaVersion: 1,
+      generatedAt: "2026-12-03T06:00:00.000Z",
+      timeWindow: "7d",
+      scope: "all",
+      kpi: {
+        totalTasks,
+        terminalTasks: totalTasks,
+        doneCount: totalTasks,
+        failedCount: 0,
+        successRate: totalTasks > 0 ? 1 : null,
+        deadlockOrZombieCount: 0,
+        deadlockOrZombieRate: totalTasks > 0 ? 0 : null,
+        avgQuietDurationMs: totalTasks > 0 ? 500 : null,
+        governanceBlocksTotal: 0,
+        denyCount: 0,
+        overwriteCount: 0,
+        warnCount: 0,
+        rescueCount: 0,
+        rescueSuccessCount: 0,
+      },
+      rootCauseDistribution: [],
+      topHangPatterns: [],
+      totalLedgerEntries: totalTasks,
+    });
+
+    const harness = createMockAppHarness({
+      surface: "aux_pane",
+      callServerToolImpl: (params) => {
+        if (params.name === MCP_TOOL_NAMES.LIST_TASKS) {
+          return Promise.resolve({
+            content: [],
+            structuredContent: makeTelemetrySnapshot(),
+          });
+        }
+        if (params.name === MCP_TOOL_NAMES.GET_PREFS) {
+          return Promise.resolve({
+            content: [],
+            structuredContent: normalizeUiPrefs({ ...DEFAULT_UI_PREFS }),
+          });
+        }
+        if (params.name === MCP_TOOL_NAMES.GET_ANALYTICS) {
+          return new Promise((resolve) => {
+            pendingAnalytics.push({ resolve });
+          });
+        }
+        if (params.name === MCP_TOOL_NAMES.CLEAR_ANALYTICS) {
+          return Promise.resolve({
+            content: [],
+            structuredContent: {
+              ok: true,
+              clearedAt: "2026-12-03T06:00:05.000Z",
+              clearedTaskRecords: 5,
+              clearedGovernanceRecords: 1,
+              auditLogPreserved: true,
+            } satisfies AnalyticsClearResult,
+          });
+        }
+        return Promise.resolve({
+          content: [],
+          structuredContent: makeDiagnostics("aux_pane", "synced"),
+        });
+      },
+    });
+
+    const { result } = renderHook(() =>
+      useMcpApp({
+        appFactory: () => harness.app,
+        initialSurface: "aux_pane",
+        enablePolling: false,
+        activeView: "insights",
+      }),
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Start pre-clear manual getAnalytics and keep it in flight.
+    let preClearPromise!: Promise<AnalyticsQueryResult | null>;
+    await act(async () => {
+      preClearPromise = result.current.getAnalytics({
+        timeWindow: "7d",
+        scope: "all",
+        manual: true,
+      });
+      await Promise.resolve();
+    });
+    expect(pendingAnalytics).toHaveLength(1);
+    expect(result.current.analyticsLoading).toBe(true);
+    expect(result.current.analyticsRefreshing).toBe(true);
+
+    // 2. Trigger clearAnalytics while pre-clear getAnalytics is still in flight.
+    await act(async () => {
+      await result.current.clearAnalytics();
+    });
+    expect(result.current.analyticsLoading).toBe(false);
+    expect(result.current.analyticsRefreshing).toBe(false);
+
+    // 3. Re-query identical timeWindow/scope while pre-clear request is still unresolved:
+    //    must NOT coalesce onto pre-clear Promise (clear epoch changed dedupKey).
+    let postClearPromise!: Promise<AnalyticsQueryResult | null>;
+    await act(async () => {
+      postClearPromise = result.current.getAnalytics({ timeWindow: "7d", scope: "all" });
+      await Promise.resolve();
+    });
+    expect(pendingAnalytics).toHaveLength(2);
+
+    // 4. Resolve post-clear with 0 tasks, then resolve stale pre-clear with 99 tasks.
+    await act(async () => {
+      pendingAnalytics[1]?.resolve({
+        content: [],
+        structuredContent: makeAnalyticsPayload(0),
+      });
+      await postClearPromise;
+    });
+    expect(result.current.analytics?.kpi.totalTasks).toBe(0);
+
+    await act(async () => {
+      pendingAnalytics[0]?.resolve({
+        content: [],
+        structuredContent: makeAnalyticsPayload(99),
+      });
+      await preClearPromise;
+    });
+    expect(result.current.analytics?.kpi.totalTasks).toBe(0);
+    expect(result.current.analyticsLoading).toBe(false);
+    expect(result.current.analyticsRefreshing).toBe(false);
+  });
+
+  it("toggles App between Tasks, Insights, Settings, and Diagnostics across surfaces while preserving attachedContext", async () => {
+    const task = makeTask();
+    const hostSnapshot: TelemetrySnapshot = {
+      ...makeTelemetrySnapshot([task]),
+      focusSource: "host",
+      focusedConversationId: task.conversationId,
+      focusedSessionIds: [task.conversationId],
+    };
+
+    const auxHarness = createMockAppHarness({
+      surface: "aux_pane",
+      telemetrySnapshot: hostSnapshot,
+    });
+
+    render(
+      <App appFactory={() => auxHarness.app} initialSurface="aux_pane" enablePolling={false} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Run Vitest UI Suite/)).toBeTruthy();
+    });
+
+    // Attach context pill before switching to Insights
+    fireEvent.click(screen.getByRole("button", { name: "Attach Context" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("attached-context-pill-bar")).toBeTruthy();
+    });
+
+    // Toggle to Insights via SurfaceHeader button
+    const insightsBtn = screen.getByRole("button", { name: "Toggle Insights" });
+    fireEvent.click(insightsBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText("Reliability Insights")).toBeTruthy();
+    });
+    expect(insightsBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "Refresh Insights" })).toBeTruthy();
+    expect(screen.queryByTestId("attached-context-pill-bar")).toBeNull();
+
+    // Switch back to Tasks -> attachedContext pill is preserved intact
+    fireEvent.click(insightsBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId("attached-context-pill-bar").textContent).toContain(
+        "Attached: Run Vitest UI Suite",
+      );
+    });
+
+    cleanup();
+
+    // inline surface exposes Toggle Insights while hiding Clear History and Settings
+    const inlineHarness = createMockAppHarness({ surface: "inline" });
+    render(
+      <App appFactory={() => inlineHarness.app} initialSurface="inline" enablePolling={false} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Snapshot")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Insights" }));
+    await waitFor(() => {
+      expect(screen.getByText("Reliability Insights")).toBeTruthy();
+    });
+    expect(screen.queryByRole("button", { name: "Clear History" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open Settings" })).toBeNull();
+  });
+
+  it("integrates RulesView in App.tsx: toggles Rules, wires Insights -> Draft Rule -> Test Draft, and enforces inline fallback + existing view contracts", async () => {
+    const mockPatternSample = "pip install requests";
+    const mockAnalyticsWithPattern: AnalyticsQueryResult = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-03T06:00:00.000Z",
+      timeWindow: "7d",
+      scope: "current",
+      resolvedConversationId: "conv-1111-2222-3333",
+      kpi: {
+        totalTasks: 5,
+        terminalTasks: 5,
+        doneCount: 4,
+        failedCount: 1,
+        successRate: 0.8,
+        deadlockOrZombieCount: 1,
+        deadlockOrZombieRate: 0.2,
+        avgQuietDurationMs: 12_000,
+        governanceBlocksTotal: 2,
+        denyCount: 1,
+        overwriteCount: 1,
+        warnCount: 1,
+        rescueCount: 1,
+        rescueSuccessCount: 1,
+      },
+      rootCauseDistribution: [{ rootCause: "STDIN_BLOCKED", count: 1, percentage: 100 }],
+      topHangPatterns: [
+        {
+          fingerprint: "pip install <ARG>",
+          executable: "pip",
+          sampleCommandRedacted: mockPatternSample,
+          dominantRootCause: "STDIN_BLOCKED",
+          matchedRuleIds: ["local-custom/pip-warn"],
+          warnCount: 1,
+          warnRuleIds: ["local-custom/pip-warn"],
+          totalHits: 3,
+          deadlockCount: 1,
+          zombieCount: 0,
+          blockCount: 1,
+          rescueCount: 0,
+          lastSeenAt: "2026-12-03T05:55:00.000Z",
+        },
+      ],
+      totalLedgerEntries: 7,
+    };
+
+    const mockRulesSnapshot = {
+      builtinRules: BUILTIN_HYGIENE_RULES,
+      packs: [],
+      activeRuleCount: 0,
+      totalCustomRuleCount: 0,
+      conflicts: [],
+      governanceStrictPreToolUse: true,
+      limits: {
+        maxPacks: MAX_RULE_PACKS,
+        maxTotalRules: MAX_TOTAL_CUSTOM_RULES,
+        maxRulesPerPack: MAX_RULES_PER_PACK,
+        maxPatternChars: MAX_RULE_PATTERN_CHARS,
+        maxExemptions: MAX_RULE_EXEMPTIONS,
+        maxExemptionPatternChars: MAX_EXEMPTION_PATTERN_CHARS,
+        maxMessageChars: MAX_RULE_MESSAGE_CHARS,
+      },
+    };
+
+    const auxHarness = createMockAppHarness({
+      surface: "aux_pane",
+      callServerToolImpl: async (params) => {
+        if (params.name === MCP_TOOL_NAMES.GET_PREFS) {
+          return { content: [], structuredContent: normalizeUiPrefs({ ...DEFAULT_UI_PREFS }) };
+        }
+        if (params.name === MCP_TOOL_NAMES.LIST_TASKS) {
+          return { content: [], structuredContent: makeTelemetrySnapshot() };
+        }
+        if (params.name === MCP_TOOL_NAMES.GET_ANALYTICS) {
+          return { content: [], structuredContent: mockAnalyticsWithPattern };
+        }
+        if (params.name === MCP_TOOL_NAMES.LIST_RULES) {
+          return { content: [], structuredContent: mockRulesSnapshot };
+        }
+        if (params.name === MCP_TOOL_NAMES.TEST_RULES) {
+          const dryRun = evaluateHygieneRulesDryRun({
+            command: String(params.arguments?.command ?? ""),
+            packs: mockRulesSnapshot.packs,
+            strictMode:
+              typeof params.arguments?.strictMode === "boolean"
+                ? params.arguments.strictMode
+                : true,
+            draftRule: params.arguments?.draftRule as never,
+          });
+          return {
+            content: [],
+            structuredContent: { ok: true, ...dryRun },
+          };
+        }
+        return { content: [], structuredContent: makeDiagnostics("aux_pane", "synced") };
+      },
+    });
+
+    render(
+      <App appFactory={() => auxHarness.app} initialSurface="aux_pane" enablePolling={false} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Toggle Insights" })).not.toBeNull();
+    });
+    expect(screen.queryByRole("button", { name: "Toggle Rules" })).not.toBeNull();
+
+    // 1) InsightsView -> expand top pattern -> click "Draft Rule" -> opens RulesView Author tab prefilled
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Insights" }));
+    await waitFor(() => {
+      expect(screen.getByText("pip install <ARG>")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /pip install <ARG>/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Draft Rule" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Hygiene Rule Packs")).toBeTruthy();
+    });
+    expect(screen.getByRole("tab", { name: "Import & Draft" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    expect((screen.getByLabelText("Severity") as HTMLSelectElement).value).toBe("warn");
+    expect((screen.getByLabelText("Pattern") as HTMLInputElement).value).toBe("pip install");
+
+    // 2) Clicking "Test Draft" immediately switches to Dry-Run Tester and simulates with draftRule
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Test Draft" }));
+    });
+    await waitFor(() => {
+      expect(
+        auxHarness.callServerToolMock.mock.calls.some(
+          (c) =>
+            c[0].name === MCP_TOOL_NAMES.TEST_RULES &&
+            c[0].arguments?.command === mockPatternSample &&
+            Boolean(c[0].arguments?.draftRule),
+        ),
+      ).toBe(true);
+    });
+    expect(screen.getByRole("tab", { name: "Dry-Run Tester" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    expect(
+      (screen.getByLabelText("PowerShell Command to Simulate") as HTMLTextAreaElement).value,
+    ).toBe(mockPatternSample);
+    expect(screen.getByText(/Winning Rule: local-custom\/draft-pip-/)).toBeTruthy();
+
+    // 3) SettingsView retains strictly 5 role="switch" controls
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    await waitFor(() => {
+      expect(screen.getAllByRole("switch")).toHaveLength(5);
+    });
+    cleanup();
+
+    // 4) inline surface hides Toggle Rules and Draft Rule, and keeps HostDiagnosticsView at 3 tabs
+    const inlineHarness = createMockAppHarness({
+      surface: "inline",
+      callServerToolImpl: async (params) => {
+        if (params.name === MCP_TOOL_NAMES.GET_PREFS) {
+          return { content: [], structuredContent: normalizeUiPrefs({ ...DEFAULT_UI_PREFS }) };
+        }
+        if (params.name === MCP_TOOL_NAMES.LIST_TASKS) {
+          return { content: [], structuredContent: makeTelemetrySnapshot() };
+        }
+        if (params.name === MCP_TOOL_NAMES.GET_ANALYTICS) {
+          return { content: [], structuredContent: mockAnalyticsWithPattern };
+        }
+        return { content: [], structuredContent: makeDiagnostics("inline", "synced") };
+      },
+    });
+    render(
+      <App appFactory={() => inlineHarness.app} initialSurface="inline" enablePolling={false} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Snapshot")).toBeTruthy();
+    });
+    expect(screen.queryByRole("button", { name: "Toggle Rules" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Insights" }));
+    await waitFor(() => {
+      expect(screen.getByText("pip install <ARG>")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /pip install <ARG>/ }));
+    expect(screen.queryByRole("button", { name: "Draft Rule" })).toBeNull();
+
+    inlineHarness.emitToolResult({ structuredContent: makeEntrypointResult("inline") });
+    fireEvent.click(screen.getByRole("button", { name: "Toggle Host Diagnostics" }));
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
   });
 });

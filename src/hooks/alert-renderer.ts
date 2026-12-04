@@ -7,6 +7,7 @@ import {
   recordRenderedAlertsSync,
   sanitizeAlertSummary,
 } from "./alert-state";
+import { trimNonEmpty } from "./hook-utils";
 
 export interface InvocationAlertRenderResult {
   stdoutObj: Record<string, unknown>;
@@ -30,12 +31,13 @@ const ALERT_BADGE_MAP: Record<string, string> = {
   NEEDS_APPROVAL: "APPROVAL",
 };
 
-function formatAlertBadge(alert: HealthUnreadAlert): string {
-  return ALERT_BADGE_MAP[alert.healthState] ?? "WAKEUP";
+function formatOtherSessionsSummary(otherSessions: readonly HealthUnreadAlert[]): string {
+  const uniqueOtherSessions = new Set(otherSessions.map((a) => a.conversationId)).size;
+  return `+ ${otherSessions.length} alert(s) in ${uniqueOtherSessions} other session(s) — open AGY Vitals Global view.`;
 }
 
 function formatFocusedAlertLine(alert: HealthUnreadAlert, currentConvId?: string): string {
-  const badge = formatAlertBadge(alert);
+  const badge = ALERT_BADGE_MAP[alert.healthState] ?? "WAKEUP";
   const isSubagent =
     currentConvId !== undefined &&
     alert.parentConversationId === currentConvId &&
@@ -50,14 +52,6 @@ function formatFocusedAlertLine(alert: HealthUnreadAlert, currentConvId?: string
   const summaryPart = sanitizedSummary.length > 0 ? ` — ${sanitizedSummary}` : "";
 
   return `- **[${badge}]**${subagentTag} \`${alert.taskKey}\`${causeTag}${portsTag}${summaryPart}`;
-}
-
-function extractConversationId(payload: Record<string, unknown> | null): string | undefined {
-  const raw = payload?.conversationId ?? payload?.conversation_id;
-  if (typeof raw === "string" && raw.trim().length > 0) {
-    return raw.trim();
-  }
-  return undefined;
 }
 
 /**
@@ -84,30 +78,26 @@ export function renderInvocationZeroTokenAlerts(
       return EMPTY_RENDER_RESULT;
     }
 
-    const currentConvId = extractConversationId(payload);
+    const currentConvId = trimNonEmpty(payload?.conversationId ?? payload?.conversation_id);
     const focused: HealthUnreadAlert[] = [];
     const otherSessions: HealthUnreadAlert[] = [];
 
-    if (currentConvId !== undefined) {
-      for (const alert of eligible) {
-        if (
-          alert.conversationId === currentConvId ||
-          alert.parentConversationId === currentConvId
-        ) {
-          focused.push(alert);
-        } else {
-          otherSessions.push(alert);
-        }
+    for (const alert of eligible) {
+      if (
+        !currentConvId ||
+        alert.conversationId === currentConvId ||
+        alert.parentConversationId === currentConvId
+      ) {
+        focused.push(alert);
+      } else {
+        otherSessions.push(alert);
       }
-    } else {
-      focused.push(...eligible);
     }
 
-    const uniqueOtherSessions = new Set(otherSessions.map((a) => a.conversationId)).size;
     let rawMarkdown: string;
 
     if (focused.length === 0) {
-      rawMarkdown = `> **AGY Vitals**: + ${otherSessions.length} alert(s) in ${uniqueOtherSessions} other session(s) — open AGY Vitals Global view.`;
+      rawMarkdown = `> **AGY Vitals**: ${formatOtherSessionsSummary(otherSessions)}`;
     } else {
       const lines: string[] = ["> **AGY Vitals**"];
       for (const alert of focused.slice(0, MAX_FOCUSED_ALERTS)) {
@@ -119,9 +109,7 @@ export function renderInvocationZeroTokenAlerts(
         );
       }
       if (otherSessions.length > 0) {
-        lines.push(
-          `- + ${otherSessions.length} alert(s) in ${uniqueOtherSessions} other session(s) — open AGY Vitals Global view.`,
-        );
+        lines.push(`- ${formatOtherSessionsSummary(otherSessions)}`);
       }
       rawMarkdown = lines.join("\n");
     }

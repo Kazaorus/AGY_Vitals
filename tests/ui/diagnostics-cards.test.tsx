@@ -16,10 +16,13 @@ import {
 } from "../../src/shared";
 import { BaselineReportBar } from "../../src/ui/components/BaselineReportBar";
 import { CapabilitiesMatrixCard } from "../../src/ui/components/CapabilitiesMatrixCard";
+import { ContextPillSelfTestCard } from "../../src/ui/components/ContextPillSelfTestCard";
 import { EnvInheritanceCard } from "../../src/ui/components/EnvInheritanceCard";
 import { HostDiagnosticsView } from "../../src/ui/components/HostDiagnosticsView";
+import { ReadinessCapsuleStrip } from "../../src/ui/components/ReadinessCapsuleStrip";
 import { SchedulerStressCard } from "../../src/ui/components/SchedulerStressCard";
 import { ThemeTokenSwatchesCard } from "../../src/ui/components/ThemeTokenSwatchesCard";
+import { I18nProvider } from "../../src/ui/i18n/I18nProvider";
 
 const SECRET_TOKEN = "super-secret-csrf-token-value-123456";
 const LONG_WINDOWS_PATH =
@@ -539,5 +542,476 @@ describe("Host Diagnostics 5 Cards & Multi-Surface View", () => {
     expect(boundSection.textContent).toContain("absent");
     expect(boundSection.textContent).not.toContain("unverified (copy-safe wakeup)");
     expect(boundSection.textContent).toContain("none");
+  });
+
+  it("distinguishes toggleAuxPane unsupported from unprobed in both en and zh-CN", () => {
+    const unsupportedCaps: HostCapabilitiesSnapshot = {
+      serverTools: true,
+      message: true,
+      updateModelContext: true,
+      openLinks: true,
+      toggleAuxPane: "unsupported",
+    };
+
+    const { rerender } = render(
+      <CapabilitiesMatrixCard
+        surface="aux_pane"
+        capabilities={unsupportedCaps}
+        hostContext={makeHostContext()}
+      />,
+    );
+
+    const enRow = screen.getByText("toggle-aux-pane").parentElement;
+    expect(enRow?.textContent).toContain("unsupported");
+    expect(enRow?.textContent).not.toContain("unprobed");
+
+    rerender(
+      <I18nProvider locale="zh-CN">
+        <CapabilitiesMatrixCard
+          surface="aux_pane"
+          capabilities={unsupportedCaps}
+          hostContext={makeHostContext()}
+        />
+      </I18nProvider>,
+    );
+
+    const zhRow = screen.getByText("toggle-aux-pane").parentElement;
+    expect(zhRow?.textContent).toContain("不支持");
+    expect(zhRow?.textContent).not.toContain("未探测");
+  });
+
+  it("renders ReadinessCapsuleStrip in both default en and zh-CN across pending/synced/corrupt and scheduler states", () => {
+    const { rerender } = render(
+      <ReadinessCapsuleStrip
+        surface="aux_pane"
+        diagnostics={makeDiagnostics("aux_pane", "synced")}
+        capabilities={makeCapabilities("aux_pane")}
+        schedulerMetrics={makeSchedulerMetrics()}
+        loading={false}
+      />,
+    );
+
+    expect(screen.getByRole("region", { name: "Host Readiness Summary" })).toBeTruthy();
+    expect(screen.getByText("MCP Env")).toBeTruthy();
+    expect(screen.getByText("Hook Probe")).toBeTruthy();
+    expect(screen.getByText("Synced")).toBeTruthy();
+    expect(screen.getByText("Capabilities")).toBeTruthy();
+    expect(screen.getByText("Scheduler Gate")).toBeTruthy();
+    expect(screen.getByText("0/4 Idle")).toBeTruthy();
+
+    rerender(
+      <I18nProvider locale="zh-CN">
+        <ReadinessCapsuleStrip
+          surface="global"
+          diagnostics={makeDiagnostics("global", "corrupt")}
+          capabilities={makeCapabilities("global")}
+          schedulerMetrics={makeSchedulerMetrics({
+            totalDispatched: 6,
+            peakInFlightCount: 4,
+            maxConcurrency: 4,
+          })}
+          loading={false}
+        />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByRole("region", { name: "宿主就绪摘要" })).toBeTruthy();
+    expect(screen.getByText("MCP 环境变量")).toBeTruthy();
+    expect(screen.getByText("Hook 探针")).toBeTruthy();
+    expect(screen.getByText("已损坏")).toBeTruthy();
+    expect(screen.getByText("宿主能力")).toBeTruthy();
+    expect(screen.getByText("调度器限流")).toBeTruthy();
+    expect(screen.getByText("4/4 已验证")).toBeTruthy();
+
+    rerender(
+      <I18nProvider locale="zh-CN">
+        <ReadinessCapsuleStrip
+          surface="inline"
+          diagnostics={makeDiagnostics("inline", "pending")}
+          capabilities={makeCapabilities("inline")}
+          schedulerMetrics={makeSchedulerMetrics({
+            totalDispatched: 6,
+            peakInFlightCount: 5,
+            maxConcurrency: 4,
+          })}
+          loading={false}
+        />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByText("待探测")).toBeTruthy();
+    expect(screen.getByText("5/4 超限")).toBeTruthy();
+  });
+});
+
+describe("Host Diagnostics Bilingual (zh-CN) & Technical Identifier Invariants", () => {
+  it("renders all 5 diagnostic cards in zh-CN across aux_pane, global, and inline while preserving raw keys and redaction", () => {
+    const auxProps = {
+      surface: "aux_pane" as const,
+      diagnostics: makeDiagnostics("aux_pane", "synced"),
+      capabilities: makeCapabilities("aux_pane"),
+      hostContext: makeHostContext({
+        displayMode: "aux_pane",
+        rawKeys: ["displayMode", "platform", "theme"],
+      }),
+      schedulerMetrics: makeSchedulerMetrics(),
+      themeRevision: 0,
+      loading: false,
+      stressRunning: false,
+      errorCode: "E_BRIDGE_TIMEOUT",
+      onRefresh: vi.fn(),
+      onRunStressTest: vi.fn(),
+      onResetMetrics: vi.fn(),
+      buildExportReport: () => makeExportReport("aux_pane"),
+    };
+
+    const { rerender, container } = render(
+      <I18nProvider locale="zh-CN">
+        <HostDiagnosticsView {...auxProps} />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByText("双侧环境变量矩阵")).toBeTruthy();
+    expect(screen.getByText("宿主能力与上下文")).toBeTruthy();
+    expect(screen.getByText("实时主题 Token 色板")).toBeTruthy();
+    expect(screen.getByText("4 通道 ToolScheduler 并发压测")).toBeTruthy();
+    expect(screen.getByText("脱敏基线诊断报告")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "刷新宿主快照" })).toBeTruthy();
+    expect(screen.getByText(/宿主桥接请求失败（E_BRIDGE_TIMEOUT）/)).toBeTruthy();
+
+    // Raw env keys, MCP capability keys, CSS variable names, and hostContext keys stay untranslated
+    expect(screen.getByText("ANTIGRAVITY_LS_ADDRESS")).toBeTruthy();
+    expect(screen.getByText("ANTIGRAVITY_CSRF_TOKEN")).toBeTruthy();
+    expect(screen.getByText("PLUGIN_ROOT")).toBeTruthy();
+    expect(screen.getByText("PLUGIN_DATA")).toBeTruthy();
+    expect(screen.getByText("serverTools")).toBeTruthy();
+    expect(screen.getByText("message")).toBeTruthy();
+    expect(screen.getByText("updateModelContext")).toBeTruthy();
+    expect(screen.getByText("openLinks")).toBeTruthy();
+    expect(screen.getByText("toggle-aux-pane")).toBeTruthy();
+    expect(screen.getByText("hostContext.keys")).toBeTruthy();
+    expect(screen.getByText("mcp.extra.keys")).toBeTruthy();
+    expect(screen.getByText("mcpReq.keys")).toBeTruthy();
+    expect(screen.getByText("mcp._meta.keys")).toBeTruthy();
+    for (const token of THEME_SWATCH_TOKENS) {
+      expect(screen.getByText(token.cssVar)).toBeTruthy();
+    }
+
+    // Secret token and user path redaction must hold under zh-CN
+    expect(container.textContent).not.toContain(SECRET_TOKEN);
+    expect(container.textContent).not.toContain("Alice Smith");
+    expect(container.textContent).toContain("sha256:");
+    expect(screen.getAllByText("已脱敏").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("已注入").length).toBeGreaterThan(0);
+
+    // Switch to global surface in zh-CN
+    rerender(
+      <I18nProvider locale="zh-CN">
+        <HostDiagnosticsView
+          {...auxProps}
+          surface="global"
+          errorCode={null}
+          diagnostics={makeDiagnostics("global", "pending")}
+          capabilities={makeCapabilities("global")}
+          hostContext={makeHostContext({ displayMode: "global", maxHeight: undefined })}
+          buildExportReport={() => makeExportReport("global")}
+        />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByText("等待首次 Hook 探针")).toBeTruthy();
+    expect(screen.getByText("message: 不可用（global 视图）")).toBeTruthy();
+    expect(screen.getByText("全局视图（global）中已禁用会话绑定操作。")).toBeTruthy();
+    expect(screen.getByText("无限制")).toBeTruthy();
+    expect(screen.getByText("Hook: 待探测")).toBeTruthy();
+
+    // Switch to inline surface in zh-CN and verify localized 3 tabs
+    rerender(
+      <I18nProvider locale="zh-CN">
+        <HostDiagnosticsView
+          {...auxProps}
+          surface="inline"
+          errorCode={null}
+          diagnostics={makeDiagnostics("inline", "synced")}
+          capabilities={makeCapabilities("inline")}
+          hostContext={makeHostContext({ displayMode: "inline", maxHeight: 640 })}
+          buildExportReport={() => makeExportReport("inline")}
+        />
+      </I18nProvider>,
+    );
+
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs.map((t) => t.textContent)).toEqual(["环境与能力", "主题色板", "4 通道压测"]);
+
+    fireEvent.click(screen.getByRole("tab", { name: "主题色板" }));
+    expect(screen.getByText("实时主题 Token 色板")).toBeTruthy();
+    expect(screen.getByText("主题: dark")).toBeTruthy();
+    expect(screen.getAllByText("使用兜底值").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("tab", { name: "4 通道压测" }));
+    expect(screen.getByText("4 通道 ToolScheduler 并发压测")).toBeTruthy();
+  });
+
+  it("localizes SchedulerStressCard and BaselineReportBar in zh-CN while keeping BaselineExportReport JSON schema intact", async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const { rerender } = render(
+      <I18nProvider locale="zh-CN">
+        <SchedulerStressCard
+          metrics={makeSchedulerMetrics({
+            inFlightCount: 4,
+            peakInFlightCount: 4,
+            queuedCount: 1,
+            totalDispatched: 5,
+            documentHidden: true,
+            pollIntervalMs: 10000,
+          })}
+          running
+          onRunStressTest={vi.fn()}
+          onResetMetrics={vi.fn()}
+        />
+        <BaselineReportBar report={makeExportReport("aux_pane")} />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "正在运行 4 通道压测…" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "重置压测指标" })).toBeTruthy();
+    expect(screen.getByText("通过 (<= 4)")).toBeTruthy();
+    expect(screen.getByText("4/4 已达并发上限")).toBeTruthy();
+    expect(screen.getByText("1 个调用排队中")).toBeTruthy();
+    expect(screen.getByText("后台隐藏 (10000ms)")).toBeTruthy();
+    expect(screen.getByText("通道 A")).toBeTruthy();
+    expect(screen.getByText("已派发")).toBeTruthy();
+    expect(screen.getByText("峰值并发")).toBeTruthy();
+    expect(screen.getByText("已去重")).toBeTruthy();
+    expect(screen.getByText("已完成")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "复制基线 JSON" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "已复制基线 JSON" })).toBeTruthy();
+    });
+
+    const exported = JSON.parse(writeTextMock.mock.calls[0][0] as string) as BaselineExportReport;
+    expect(exported.schemaVersion).toBe(1);
+    expect(exported.surface).toBe("aux_pane");
+    expect(exported.surfaceSubtitle).toBe(SURFACE_SUBTITLES.aux_pane);
+    expect(exported.diagnostics?.server.env.ANTIGRAVITY_CSRF_TOKEN.preview).toMatch(/^sha256:/);
+    expect(exported.diagnostics?.server.pluginDataDir).toContain("<USER>");
+    expect(JSON.stringify(exported)).not.toContain("Alice Smith");
+    expect(JSON.stringify(exported)).not.toContain(SECRET_TOKEN);
+
+    writeTextMock.mockRejectedValueOnce(new Error("NotAllowedError"));
+    rerender(
+      <I18nProvider locale="zh-CN">
+        <SchedulerStressCard
+          metrics={makeSchedulerMetrics({
+            inFlightCount: 2,
+            peakInFlightCount: 5,
+            queuedCount: 3,
+            totalDispatched: 7,
+            documentHidden: false,
+            pollIntervalMs: 2500,
+          })}
+          running={false}
+          onRunStressTest={vi.fn()}
+          onResetMetrics={vi.fn()}
+        />
+        <BaselineReportBar report={makeExportReport("aux_pane")} />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "重新运行 4 通道压测" })).toBeTruthy();
+    expect(screen.getByText("失败 (> 4)")).toBeTruthy();
+    expect(screen.getByText("2/4 运行中")).toBeTruthy();
+    expect(screen.getByText("3 个调用排队中")).toBeTruthy();
+    expect(screen.getByText("前台可见 (2500ms)")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /复制基线 JSON|已复制基线 JSON/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/剪贴板写入被 iframe 沙盒拦截/)).toBeTruthy();
+    });
+    expect(screen.getByRole("textbox", { name: "脱敏 JSON 预览" })).toBeTruthy();
+  });
+});
+
+describe("ContextPillSelfTestCard & HostDiagnosticsView integration (D-12 & D-13)", () => {
+  it("triggers 2 KB Attach, 6 KB Replace, and Clear only on explicit clicks and shows byte/duration/status receipts", async () => {
+    const onUpdateModelContext = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, bytes: 1980, durationMs: 12 })
+      .mockResolvedValueOnce({ ok: true, bytes: 5920, durationMs: 18 });
+    const onClearModelContext = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, bytes: 0, durationMs: 6 });
+
+    render(
+      <ContextPillSelfTestCard
+        surface="aux_pane"
+        capabilities={makeCapabilities("aux_pane")}
+        onUpdateModelContext={onUpdateModelContext}
+        onClearModelContext={onClearModelContext}
+      />,
+    );
+
+    // Must never auto-trigger on mount (D-13 / T-08-05)
+    expect(onUpdateModelContext).not.toHaveBeenCalled();
+    expect(onClearModelContext).not.toHaveBeenCalled();
+    expect(screen.getByText("Ready")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Test Attach (2 KB)" }));
+    await waitFor(() => {
+      expect(screen.getByText("PASS")).toBeTruthy();
+      expect(screen.getByText("1980 B")).toBeTruthy();
+    });
+
+    const attachPayload = onUpdateModelContext.mock.calls[0]?.[0] as string;
+    expect(new TextEncoder().encode(attachPayload).byteLength).toBeLessThanOrEqual(2_048);
+    expect(attachPayload).toContain("[AGY Vitals Diagnostic Context]");
+    expect(attachPayload).not.toContain("Alice Smith");
+
+    fireEvent.click(screen.getByRole("button", { name: "Test Replace (6 KB)" }));
+    await waitFor(() => {
+      expect(screen.getByText("5920 B")).toBeTruthy();
+      expect(screen.getByText("18ms")).toBeTruthy();
+    });
+
+    const replacePayload = onUpdateModelContext.mock.calls[1]?.[0] as string;
+    expect(new TextEncoder().encode(replacePayload).byteLength).toBeGreaterThan(2_048);
+    expect(new TextEncoder().encode(replacePayload).byteLength).toBeLessThanOrEqual(6_144);
+    expect(replacePayload).toContain("Log tail (redacted):");
+
+    fireEvent.click(screen.getByRole("button", { name: "Test Clear" }));
+    await waitFor(() => {
+      expect(onClearModelContext).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("0 B")).toBeTruthy();
+      expect(screen.getByText("6ms")).toBeTruthy();
+    });
+  });
+
+  it("disables all 3 buttons on global or missing capability with bilingual notice and renders errorCode on failure", async () => {
+    const onUpdateModelContext = vi.fn().mockResolvedValue({
+      ok: false,
+      bytes: 2000,
+      durationMs: 9,
+      errorCode: "PAYLOAD_TOO_LARGE",
+      errorMessage: "Exceeds host context ceiling",
+    });
+    const onClearModelContext = vi.fn();
+
+    const { rerender } = render(
+      <ContextPillSelfTestCard
+        surface="global"
+        capabilities={makeCapabilities("global")}
+        onUpdateModelContext={onUpdateModelContext}
+        onClearModelContext={onClearModelContext}
+      />,
+    );
+
+    expect(
+      (screen.getByRole("button", { name: "Test Attach (2 KB)" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Test Replace (6 KB)" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect((screen.getByRole("button", { name: "Test Clear" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(screen.getByText("Unsupported")).toBeTruthy();
+    expect(screen.getByText(/Model context pills are disabled on the global surface/)).toBeTruthy();
+
+    rerender(
+      <I18nProvider locale="zh-CN">
+        <ContextPillSelfTestCard
+          surface="global"
+          capabilities={makeCapabilities("global")}
+          onUpdateModelContext={onUpdateModelContext}
+          onClearModelContext={onClearModelContext}
+        />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByText("Context Pill 自检")).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "测试附着 (2 KB)" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.getByText(/全局视图（global）已禁用模型上下文药丸/)).toBeTruthy();
+
+    rerender(
+      <ContextPillSelfTestCard
+        surface="aux_pane"
+        capabilities={{ ...makeCapabilities("aux_pane"), updateModelContext: false }}
+        onUpdateModelContext={onUpdateModelContext}
+        onClearModelContext={onClearModelContext}
+      />,
+    );
+    expect(
+      screen.getByText(/Host did not advertise updateModelContext capability on this surface/),
+    ).toBeTruthy();
+
+    rerender(
+      <ContextPillSelfTestCard
+        surface="inline"
+        capabilities={makeCapabilities("inline")}
+        compact
+        onUpdateModelContext={onUpdateModelContext}
+        onClearModelContext={onClearModelContext}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Test Attach (2 KB)" }));
+    await waitFor(() => {
+      expect(screen.getByText("FAIL")).toBeTruthy();
+      expect(screen.getByText(/PAYLOAD_TOO_LARGE/)).toBeTruthy();
+    });
+  });
+
+  it("mounts ContextPillSelfTestCard inside inline four_lane tabpanel while keeping strictly 3 tabs", async () => {
+    const onUpdateModelContext = vi.fn().mockResolvedValue({
+      ok: true,
+      bytes: 1850,
+      durationMs: 7,
+    });
+    const onClearModelContext = vi.fn().mockResolvedValue({
+      ok: true,
+      bytes: 0,
+      durationMs: 4,
+    });
+
+    render(
+      <HostDiagnosticsView
+        surface="inline"
+        diagnostics={makeDiagnostics("inline", "synced")}
+        capabilities={makeCapabilities("inline")}
+        hostContext={makeHostContext({ displayMode: "inline", maxHeight: 640 })}
+        schedulerMetrics={makeSchedulerMetrics()}
+        themeRevision={0}
+        loading={false}
+        stressRunning={false}
+        errorCode={null}
+        onRefresh={vi.fn()}
+        onRunStressTest={vi.fn()}
+        onResetMetrics={vi.fn()}
+        buildExportReport={() => makeExportReport("inline")}
+        onUpdateModelContext={onUpdateModelContext}
+        onClearModelContext={onClearModelContext}
+      />,
+    );
+
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs.map((t) => t.textContent)).toEqual(["Env & Caps", "Theme Tokens", "4-Lane Test"]);
+    expect(screen.queryByText("Context Pill Self-Test")).toBeNull();
+
+    fireEvent.click(screen.getByRole("tab", { name: "4-Lane Test" }));
+    expect(screen.getByText("4-Lane ToolScheduler Stress Test")).toBeTruthy();
+    expect(screen.getByText("Context Pill Self-Test")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Test Attach (2 KB)" }));
+    await waitFor(() => {
+      expect(onUpdateModelContext).toHaveBeenCalledTimes(1);
+    });
   });
 });

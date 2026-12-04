@@ -1,12 +1,11 @@
-import fs from "node:fs";
-import path from "node:path";
 import {
+  ACTIVE_RULES_FILENAME,
   MAX_DENY_REASON_CHARS,
   PRE_TOOL_ALLOW_MARKER,
   UI_PREFS_FILENAME,
 } from "../shared/constants";
 import type { BridgeEventDecision } from "../shared/types";
-import { isPlainRecord, readNestedRecord, readNonEmptyString } from "./hook-utils";
+import { fs, isPlainRecord, path, readJsonSync, readObj, readStr } from "./hook-utils";
 
 export interface PowerShellLexicalScan {
   stripped: string;
@@ -22,13 +21,8 @@ export interface PreToolGovernanceOutcome {
     reason?: string;
     overwrite?: Record<string, string>;
   };
-  decision: Extract<BridgeEventDecision, "allow" | "deny" | "rewritten" | "bypassed">;
-  matchedRule?:
-    | "start_process_detached"
-    | "cmd_c_start"
-    | "dotnet_detached_start"
-    | "wscript_detached"
-    | "python_unbuffered";
+  decision: Extract<BridgeEventDecision, "allow" | "deny" | "rewritten" | "bypassed" | "warn">;
+  matchedRule?: string;
   reason?: string;
   overwrittenKey?: string;
 }
@@ -76,11 +70,9 @@ const FLAG_WAIT_RE = /(?:^|\s)-wait(?:\s|$|:\s*(?:\$true|1)\b)/i;
 const FLAG_REDIRECT_OUT_RE = /(?:^|\s)-redirectstandardoutput(?:\s|$|:)/i;
 const FLAG_REDIRECT_ERR_RE = /(?:^|\s)-redirectstandarderror(?:\s|$|:)/i;
 
-const UNSAFE_PYTHON_STRIPPED_RE = /[|;><&{}`]|\$\(|\$\{/;
-const UNSAFE_PYTHON_RAW_RE = /\$\(|\$\{/;
-const PYTHON_ALREADY_UNBUFFERED_RE = /\bPYTHONUNBUFFERED\b/i;
-const PYTHON_U_FLAG_RE = /(?:^|\s)-u(?:\s|$)/;
-const PYTHON_QUERY_FLAG_RE = /(?:^|\s)(?:--version|-V|--help|-h)(?:\s|$)/;
+const UNSAFE_PYTHON_STRIPPED_RE =
+  /[|;><&{}`]|\$\(|\$\{|(?:^|\s)(?:-u|--version|-V|--help|-h)(?:\s|$)/;
+const UNSAFE_PYTHON_RAW_RE = /\$\(|\$\{|\bPYTHONUNBUFFERED\b/i;
 const PYTHON_BASENAME_RE = /^(?:python(?:3(?:\.\d+)?)?|py|pytest)(?:\.exe)?$/i;
 
 const COMMAND_KEYS = ["CommandLine", "commandLine", "command"] as const;
@@ -88,10 +80,10 @@ const COMMAND_KEYS = ["CommandLine", "commandLine", "command"] as const;
 function extractCommandTarget(
   payload: Record<string, unknown>,
 ): { command: string; cmdKey: string } | null {
-  const toolCall = readNestedRecord(payload, ["toolCall", "tool_call"]);
+  const toolCall = readObj([payload], ["toolCall", "tool_call"]);
   const argsContainer =
-    readNestedRecord(toolCall, ["args", "toolInput", "tool_input", "input"]) ??
-    readNestedRecord(payload, ["toolInput", "tool_input", "args", "input"]);
+    readObj([toolCall], ["args", "toolInput", "tool_input", "input"]) ??
+    readObj([payload], ["toolInput", "tool_input", "args", "input"]);
 
   for (const container of [argsContainer, payload]) {
     if (container === null) {
@@ -151,20 +143,18 @@ function scanPowerShellInternal(command: string): InternalScanResult {
     }
 
     // Here-string: @"<newline>...<newline>"@ or @'<newline>...<newline>'@
+    const next = command[i + 1];
     if (
       ch === "@" &&
-      i + 2 < len &&
-      (command[i + 1] === '"' || command[i + 1] === "'") &&
+      (next === '"' || next === "'") &&
       (command[i + 2] === "\r" || command[i + 2] === "\n")
     ) {
-      const quoteChar = command[i + 1];
       hasHereString = true;
       const start = i;
       i += 2;
       while (i < len) {
         if (
-          command[i] === quoteChar &&
-          i + 1 < len &&
+          command[i] === next &&
           command[i + 1] === "@" &&
           (command[i - 1] === "\n" || command[i - 1] === "\r")
         ) {
@@ -178,11 +168,11 @@ function scanPowerShellInternal(command: string): InternalScanResult {
     }
 
     // Block comment: <# ... #>
-    if (ch === "<" && i + 1 < len && command[i + 1] === "#") {
+    if (ch === "<" && next === "#") {
       const start = i;
       i += 2;
       while (i < len) {
-        if (command[i] === "#" && i + 1 < len && command[i + 1] === ">") {
+        if (command[i] === "#" && command[i + 1] === ">") {
           i += 2;
           break;
         }
@@ -199,7 +189,7 @@ function scanPowerShellInternal(command: string): InternalScanResult {
       i += 1;
       while (i < len) {
         if (command[i] === "'") {
-          if (i + 1 < len && command[i + 1] === "'") {
+          if (command[i + 1] === "'") {
             i += 2;
             continue;
           }
@@ -243,9 +233,9 @@ function scanPowerShellInternal(command: string): InternalScanResult {
     }
 
     // Statement separators in unquoted code
-    if (ch === ";" || ch === "|" || ch === "{" || ch === "}") {
+    if (";|{}".includes(ch)) {
       stripped += ch;
-      if (ch === "|" && i + 1 < len && command[i + 1] === "|") {
+      if (ch === "|" && next === "|") {
         stripped += "|";
         i += 2;
       } else {
@@ -255,7 +245,7 @@ function scanPowerShellInternal(command: string): InternalScanResult {
       continue;
     }
 
-    if (ch === "&" && i + 1 < len && command[i + 1] === "&") {
+    if (ch === "&" && next === "&") {
       stripped += "&&";
       flushStatement();
       i += 2;
@@ -297,18 +287,8 @@ export function readGovernanceStrictPrefSync(pluginDataDir: string): boolean {
   if (trimmedDir.length === 0) {
     return true;
   }
-
-  try {
-    const raw = fs.readFileSync(path.join(trimmedDir, UI_PREFS_FILENAME), "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (isPlainRecord(parsed) && parsed.governanceStrictPreToolUse === false) {
-      return false;
-    }
-  } catch {
-    // Fail-safe: keep strict governance active when prefs cannot be read.
-  }
-
-  return true;
+  const parsed = readJsonSync(path.join(trimmedDir, UI_PREFS_FILENAME));
+  return !(isPlainRecord(parsed) && parsed.governanceStrictPreToolUse === false);
 }
 
 function detectHighRiskRule(statements: readonly ScannedStatement[]): DenyRuleId | null {
@@ -359,11 +339,6 @@ function extractFirstExecutableToken(trimmed: string): string | null {
   return match ? match[1] : null;
 }
 
-function getExecutableBaseName(token: string): string {
-  const lastSep = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
-  return lastSep >= 0 ? token.slice(lastSep + 1) : token;
-}
-
 function tryBuildPythonUnbufferedOverwrite(
   rawCommand: string,
   scan: PowerShellLexicalScan,
@@ -375,16 +350,11 @@ function tryBuildPythonUnbufferedOverwrite(
 
   const trimmed = rawCommand.trim();
   const strippedTrimmed = scan.stripped.trim();
-  if (trimmed.length === 0 || strippedTrimmed.length === 0) {
-    return null;
-  }
-
   if (
+    !trimmed ||
+    !strippedTrimmed ||
     UNSAFE_PYTHON_STRIPPED_RE.test(strippedTrimmed) ||
-    UNSAFE_PYTHON_RAW_RE.test(trimmed) ||
-    PYTHON_ALREADY_UNBUFFERED_RE.test(trimmed) ||
-    PYTHON_U_FLAG_RE.test(strippedTrimmed) ||
-    PYTHON_QUERY_FLAG_RE.test(strippedTrimmed)
+    UNSAFE_PYTHON_RAW_RE.test(trimmed)
   ) {
     return null;
   }
@@ -394,7 +364,9 @@ function tryBuildPythonUnbufferedOverwrite(
     return null;
   }
 
-  const baseName = getExecutableBaseName(firstToken);
+  const baseName = firstToken.slice(
+    Math.max(firstToken.lastIndexOf("/"), firstToken.lastIndexOf("\\")) + 1,
+  );
   if (!PYTHON_BASENAME_RE.test(baseName)) {
     return null;
   }
@@ -413,15 +385,201 @@ function tryBuildPythonUnbufferedOverwrite(
 }
 
 function clampDenyReason(reason: string): string {
-  if (reason.length < MAX_DENY_REASON_CHARS) {
-    return reason;
+  return reason.length < MAX_DENY_REASON_CHARS
+    ? reason
+    : reason.slice(0, MAX_DENY_REASON_CHARS - 1);
+}
+
+const ALLOW_OUTCOME = (): PreToolGovernanceOutcome => ({
+  stdoutObj: { decision: "allow" },
+  decision: "allow",
+});
+
+const STMT_CALL_PREFIX_RE = /^(?:\$[A-Za-z_]\w*\s*=\s*)?(?:&\s*|\.\s+)?/;
+
+type CompactExemption = { k: 0; p: string } | { k: 1; r: RegExp };
+
+interface CompiledCompactRule {
+  i: string;
+  k: 0 | 1 | 2;
+  p: string;
+  r?: RegExp;
+  m: string;
+  e?: CompactExemption[];
+}
+
+function compileSafeRegex(pattern: string, flags: unknown): RegExp | null {
+  if (flags !== undefined && flags !== "" && flags !== "i" && flags !== "m" && flags !== "im") {
+    return null;
   }
-  return reason.slice(0, MAX_DENY_REASON_CHARS - 1);
+  try {
+    return new RegExp(pattern, flags ?? "");
+  } catch {
+    return null;
+  }
+}
+
+function safeRegexTest(re: RegExp | undefined, text: string): boolean {
+  if (!re) {
+    return false;
+  }
+  try {
+    return re.test(text);
+  } catch {
+    return false;
+  }
+}
+
+function compileExemptions(raw: unknown): CompactExemption[] | undefined | null {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+  const out: CompactExemption[] = [];
+  const limit = Math.min(raw.length, 8);
+  for (let idx = 0; idx < limit; idx += 1) {
+    const item = raw[idx];
+    if (!Array.isArray(item)) {
+      return null;
+    }
+    const [exKind, exPat, exFlags] = item as unknown[];
+    if (
+      (exKind !== 0 && exKind !== 1) ||
+      typeof exPat !== "string" ||
+      !exPat ||
+      exPat.length > 128
+    ) {
+      return null;
+    }
+    if (exKind === 0) {
+      out.push({ k: 0, p: exPat.toLowerCase() });
+    } else {
+      const compiled = compileSafeRegex(exPat, exFlags);
+      if (!compiled) {
+        return null;
+      }
+      out.push({ k: 1, r: compiled });
+    }
+  }
+  return out;
+}
+
+function parseCompactActiveRules(raw: unknown): {
+  d: CompiledCompactRule[];
+  w: CompiledCompactRule[];
+} {
+  if (!isPlainRecord(raw) || raw.v !== 1 || !Array.isArray(raw.d) || !Array.isArray(raw.w)) {
+    return { d: [], w: [] };
+  }
+  let remaining = 200;
+  const compileBucket = (bucket: unknown[]): CompiledCompactRule[] => {
+    const out: CompiledCompactRule[] = [];
+    for (let idx = 0; idx < bucket.length && remaining > 0; idx += 1) {
+      const item = bucket[idx];
+      if (!isPlainRecord(item)) {
+        continue;
+      }
+      const { i, k, p, f, m, e } = item;
+      if (
+        typeof i !== "string" ||
+        !i.trim() ||
+        (k !== 0 && k !== 1 && k !== 2) ||
+        typeof p !== "string" ||
+        !p ||
+        p.length > 256 ||
+        typeof m !== "string"
+      ) {
+        continue;
+      }
+      let compiledRe: RegExp | undefined;
+      if (k === 2) {
+        const re = compileSafeRegex(p, f);
+        if (!re) {
+          continue;
+        }
+        compiledRe = re;
+      }
+      const exemptions = compileExemptions(e);
+      if (exemptions === null) {
+        continue;
+      }
+      out.push({
+        i: i.trim(),
+        k,
+        p: k === 2 ? p : p.toLowerCase(),
+        r: compiledRe,
+        m: m.slice(0, 240),
+        e: exemptions,
+      });
+      remaining -= 1;
+    }
+    return out;
+  };
+  return { d: compileBucket(raw.d), w: compileBucket(raw.w) };
+}
+
+function matchesCompactRule(rule: CompiledCompactRule, segments: readonly string[]): boolean {
+  const matched = segments.some((seg) => {
+    if (rule.k === 0) {
+      const cmd = seg.replace(STMT_CALL_PREFIX_RE, "").toLowerCase();
+      return cmd === rule.p || (cmd.startsWith(rule.p) && /^\s/.test(cmd.slice(rule.p.length)));
+    }
+    if (rule.k === 1) {
+      return seg.toLowerCase().includes(rule.p);
+    }
+    return safeRegexTest(rule.r, seg);
+  });
+  if (!matched) {
+    return false;
+  }
+  return !rule.e?.some((ex) =>
+    segments.some((seg) =>
+      ex.k === 0 ? seg.toLowerCase().includes(ex.p) : safeRegexTest(ex.r, seg),
+    ),
+  );
+}
+
+function loadCompactActiveRules(
+  pluginDataDir: string,
+): { d: CompiledCompactRule[]; w: CompiledCompactRule[] } | null {
+  const dir = pluginDataDir.trim();
+  if (!dir) {
+    return null;
+  }
+  const activePath = path.join(dir, ACTIVE_RULES_FILENAME);
+  if (!fs.existsSync(activePath)) {
+    return null;
+  }
+  return parseCompactActiveRules(readJsonSync(activePath, 262_144));
+}
+
+function buildDenyOutcome(
+  ruleId: string,
+  msg: string,
+  hasAllowMarker: boolean,
+  pluginDataDir: string,
+): PreToolGovernanceOutcome {
+  if (hasAllowMarker || !readGovernanceStrictPrefSync(pluginDataDir)) {
+    return {
+      stdoutObj: { decision: "allow" },
+      decision: "bypassed",
+      matchedRule: ruleId,
+    };
+  }
+  const reason = clampDenyReason(`${msg} To bypass: ${PRE_TOOL_ALLOW_MARKER}`);
+  return {
+    stdoutObj: { decision: "deny", reason },
+    decision: "deny",
+    matchedRule: ruleId,
+    reason,
+  };
 }
 
 /**
  * Evaluates a `PreToolUse` stdin payload for tiered PowerShell governance:
- * D-02 high-confidence handle-leak hard deny, D-03 dual-channel bypass, and D-01 Python unbuffered rewrite.
+ * D-01/D-02/D-03/D-04 built-in 4 denies > custom deny > python_unbuffered > custom warn > allow.
  * Strictly fail-open on unexpected errors.
  */
 export function evaluatePreToolGovernance(
@@ -430,53 +588,71 @@ export function evaluatePreToolGovernance(
 ): PreToolGovernanceOutcome {
   try {
     if (!isPlainRecord(payload)) {
-      return { stdoutObj: { decision: "allow" }, decision: "allow" };
+      return ALLOW_OUTCOME();
     }
 
-    const toolCall = readNestedRecord(payload, ["toolCall", "tool_call"]);
+    const toolCall = readObj([payload], ["toolCall", "tool_call"]);
     const toolName =
-      readNonEmptyString(payload, ["toolName", "tool_name"]) ??
-      readNonEmptyString(toolCall, ["name", "toolName", "tool_name"]);
+      readStr([payload], ["toolName", "tool_name"]) ??
+      readStr([toolCall], ["name", "toolName", "tool_name"]);
 
     if (toolName !== undefined && toolName !== "run_command") {
-      return { stdoutObj: { decision: "allow" }, decision: "allow" };
+      return ALLOW_OUTCOME();
     }
 
     const target = extractCommandTarget(payload);
     if (target === null) {
-      return { stdoutObj: { decision: "allow" }, decision: "allow" };
+      return ALLOW_OUTCOME();
     }
 
     const scan = scanPowerShellInternal(target.command);
     const matchedDenyRule = detectHighRiskRule(scan.statements);
-
     if (matchedDenyRule !== null) {
-      if (scan.hasAllowMarker || !readGovernanceStrictPrefSync(pluginDataDir)) {
-        return {
-          stdoutObj: { decision: "allow" },
-          decision: "bypassed",
-          matchedRule: matchedDenyRule,
-        };
-      }
-
-      const reason = clampDenyReason(
-        `Blocked: ${DENY_MESSAGES[matchedDenyRule]} To bypass: ${PRE_TOOL_ALLOW_MARKER}`,
+      return buildDenyOutcome(
+        matchedDenyRule,
+        `Blocked: ${DENY_MESSAGES[matchedDenyRule]}`,
+        scan.hasAllowMarker,
+        pluginDataDir,
       );
-      return {
-        stdoutObj: { decision: "deny", reason },
-        decision: "deny",
-        matchedRule: matchedDenyRule,
-        reason,
-      };
     }
 
-    const pythonRewrite = tryBuildPythonUnbufferedOverwrite(target.command, scan, target.cmdKey);
-    if (pythonRewrite !== null) {
-      return pythonRewrite;
+    const activeRules = loadCompactActiveRules(pluginDataDir);
+    const strippedSegments =
+      activeRules !== null
+        ? scan.statements.map((s) => s.stripped.trim()).filter((s) => s.length > 0)
+        : [];
+    if (activeRules !== null) {
+      for (const rule of activeRules.d) {
+        if (matchesCompactRule(rule, strippedSegments)) {
+          return buildDenyOutcome(
+            rule.i,
+            `Blocked [${rule.i}]: ${rule.m}`,
+            scan.hasAllowMarker,
+            pluginDataDir,
+          );
+        }
+      }
     }
 
-    return { stdoutObj: { decision: "allow" }, decision: "allow" };
+    const pyOutcome = tryBuildPythonUnbufferedOverwrite(target.command, scan, target.cmdKey);
+    if (pyOutcome !== null) {
+      return pyOutcome;
+    }
+
+    if (activeRules !== null) {
+      for (const rule of activeRules.w) {
+        if (matchesCompactRule(rule, strippedSegments)) {
+          return {
+            stdoutObj: { decision: "allow" },
+            decision: "warn",
+            matchedRule: rule.i,
+          };
+        }
+      }
+    }
+
+    return ALLOW_OUTCOME();
   } catch {
-    return { stdoutObj: { decision: "allow" }, decision: "allow" };
+    return ALLOW_OUTCOME();
   }
 }

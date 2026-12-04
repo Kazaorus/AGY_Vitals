@@ -4,6 +4,43 @@ All notable changes to **AGY Vitals** (`agy-vitals`) are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-04
+
+### Added
+
+#### Bilingual UI & Extensible i18n Framework
+
+- Added a zero-dependency extensible i18n engine (`en` single source of truth + `registerLocalePack()` registry with automatic `en` fallback) with **656 statically verified paired `en` / `zh-CN` keys** across all UI surfaces.
+- Added automatic `hostContext.locale` detection (`zh-*` -> `zh-CN`), manual `Auto` / `English` / `简体中文` selector in **Settings**, and cross-iframe preference sync via `ui-prefs.json` (`TelemetrySnapshot.uiPrefs`).
+- Kept all wire formats (wakeup prompts, redacted diagnostic reports, context pills, and model tool payloads) in deterministic English and physically isolated locale catalogs from `dist/hooks/entry.cjs`.
+
+#### SEP-1865 Diagnostic Context Pill (`app.updateModelContext()`)
+
+- Added single-task and current-session alert context attachment to the composer via `app.updateModelContext()` in two UTF-8-safe plain-text granularities: `compact` (`<= 2 KB`) and `with_log_tail` (`<= 6 KB`), with bounded Lane B log fetching (`<= 2` concurrent) and default granularity selection in **Settings**.
+- Guarded direct attachment behind `canDirectAttachContext()` (`focusSource === "host"` on `aux_pane` / `inline`); `global`, pinned views, and foreign-session tasks safely degrade to clipboard copy of the redacted context.
+- Added a persistent top-level `AttachedContextPillBar` (`Refresh` / `Clear` via `{ content: [] }`) and a permanent **Context Pill Self-Test** card in **Host Diagnostics**.
+
+#### Cross-Session Reliability Insights & History Ledger
+
+- Added dual-chain (`ingestChain` / `writeChain`) atomic `HistoryLedger` storing `${PLUGIN_DATA}/task-history.jsonl` and `${PLUGIN_DATA}/analytics-meta.json` with automatic NTFS-safe rotation (`2,000` records / `2 MiB` -> keeps `1,500`), `clearedAt` watermark anti-resurrection, strict read-only preservation of `${PLUGIN_DATA}/rescue-audit.jsonl`, full `FS-Only Mode` support, and zero `steps/` scanning.
+- Added semantic command fingerprinting (`Command Fingerprint`) and strict credential/`<USER>` path redaction (`redactAnalyticsCommandText`).
+- Added 2 strictly `app`-only MCP tools (`vitals_get_analytics`, `vitals_clear_analytics`) and a 3-surface **Reliability Insights** view (`7d` / `30d` / `All`, `Current Session` / `All Sessions`, 4 KPIs with pure `deny + rewrite` and layered `warn` / `rescue` counts, Root Cause Distribution, Top Hang & Governance Patterns, redacted Markdown/JSON export, and `inline` Clear History suppression).
+- Added incremental `events.jsonl` polling serialized via `bridgePollChain` inside `TelemetryService.getAnalytics()` so live `PreToolUse` events surface while `InsightsView` pauses task polling.
+
+#### Configurable Custom Hygiene Rule Packs (`schemaVersion: 1`)
+
+- Compacted `dist/hooks/entry.cjs` (`19,251 B < 20,480 B`) using `process.getBuiltinModule` and upgraded `PreToolUse` (`run_command`) to a **5-tier evaluation chain**: 4 locked built-in hard denies -> custom `deny` -> built-in `python_unbuffered` rewrite -> custom `warn` -> allow (plus `hint` in Dry-Run only), with `fs.existsSync()` zero-read fast path and sub-75ms 200-rule latency on Windows.
+- Added declarative `RulePack` validation (`src/shared/hygiene-rules.ts`): `commandPrefix` / `substring` / `regex` (`i`, `m` flags), up to `8` `substring` / `regex` exemptions per rule, capacity caps (`20` packs / `200` total rules / `50` per pack / `128 KiB` JSON import), slug & Windows NTFS reserved device-name checks, **zero-dependency single-pass static ReDoS guard** (rejecting backreferences, lookarounds, ES2025 inline modifier groups `(?i:...)`, nested/nullable quantifiers, ambiguous alternations, and bounds `> 100`), and 4 static conflict warnings capped at `100` (`MAX_RULE_CONFLICTS`).
+- Added server-side `RulePackStore` (`${PLUGIN_DATA}/rule-packs/*.json` -> atomic compiled `${PLUGIN_DATA}/active-rules.json`), overwrite version/count diff previews, and **6 strictly `app`-only MCP tools** (`vitals_list_rules`, `vitals_save_rule_pack`, `vitals_save_local_rule`, `vitals_toggle_rule`, `vitals_delete_rule`, `vitals_test_rules`), bringing total tools to **22** (`4` model-visible + `18` `app`-only).
+- Added a 3-tab **Hygiene Rule Packs** UI (`Rule List`, zero-write `Dry-Run Tester`, `Import & Draft` supporting paste, local `.json` upload, offline starter pack `community-cli-hygiene`, and single-rule drafting into `local-custom`), plus a one-click **Draft Rule** bridge from **Reliability Insights**.
+- Added dedicated bilingual configuration documentation: [docs/custom-rule-packs.md](docs/custom-rule-packs.md) and [docs/custom-rule-packs.zh-CN.md](docs/custom-rule-packs.zh-CN.md).
+
+### Fixed
+
+- **High-DPI Narrow-Pane Header Layout**: Hardened `SurfaceHeader` and `FsOnlyStatusBadge` with progressive responsive breakpoints (`400px` / `500px` / `580px` / `660px`) and `flex-1 overflow-hidden` so title/pills no longer overlap or jitter right-hand icon buttons in narrow side panes at 150% DPI scaling.
+- **Rules Payload & Conflict Resilience**: Capped conflict output (`MAX_RULE_CONFLICTS = 100`) and added `fitRulesPayloadUnderBudget()` so dense overlapping packs stay within the `262,144 B` budget without blocking `vitals_toggle_rule` / `vitals_delete_rule`.
+- **Static 7d Fixture Date Drift**: Added `rebaseTimestampsToNow` in `tests/server/telemetry-tools-e2e.test.ts` so `7d` analytics window tests never drift past fixture dates.
+
 ## [1.0.2] - 2026-12-01
 
 ### Added

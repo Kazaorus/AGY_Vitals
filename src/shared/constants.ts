@@ -5,7 +5,7 @@
 
 export const PLUGIN_NAME = "agy-vitals";
 export const PLUGIN_DISPLAY_NAME = "AGY Vitals";
-export const PLUGIN_VERSION = "1.0.2";
+export const PLUGIN_VERSION = "2.0.0";
 
 export const MCP_SERVER_KEY = "core";
 export const MCP_SERVER_FULL_NAME = "agy-vitals_core";
@@ -96,6 +96,8 @@ export const SCHEDULER_DEFAULTS = {
   LOG_FOLLOW_TERMINAL_MS: 5000,
 } as const;
 
+export const UI_LOCALE_PREF_VALUES = ["auto", "en", "zh-CN"] as const;
+
 export const DEFAULT_UI_PREFS = {
   silenceThresholdMs: 15_000,
   deadlockConfirmMs: 30_000,
@@ -108,6 +110,8 @@ export const DEFAULT_UI_PREFS = {
   governanceStrictPreToolUse: true,
   defaultHealthFilter: "all",
   collapseTerminalDefault: true,
+  locale: "auto",
+  contextAttachGranularity: "compact",
 } as const;
 
 export const MCP_TOOL_NAMES = {
@@ -125,6 +129,14 @@ export const MCP_TOOL_NAMES = {
   GET_DIAGNOSTICS: "vitals_get_diagnostics",
   RECORD_ESCALATION: "vitals_record_escalation",
   RESET_ESCALATION: "vitals_reset_escalation",
+  GET_ANALYTICS: "vitals_get_analytics",
+  CLEAR_ANALYTICS: "vitals_clear_analytics",
+  LIST_RULES: "vitals_list_rules",
+  SAVE_RULE_PACK: "vitals_save_rule_pack",
+  SAVE_LOCAL_RULE: "vitals_save_local_rule",
+  TOGGLE_RULE: "vitals_toggle_rule",
+  DELETE_RULE: "vitals_delete_rule",
+  TEST_RULES: "vitals_test_rules",
 } as const;
 
 // Phase 5: Multi-surface optical UI, lineage tree, and persistent settings
@@ -152,16 +164,16 @@ export const UI_PREFS_LIMITS = {
 
 // Phase 6: Safe one-click rescue, wakeup, model diagnostics, and auto-escalation
 export const RESCUE_AUDIT_FILENAME = "rescue-audit.jsonl";
-export const RESCUE_AUDIT_ROTATE_MAX_BYTES = 512 * 1024;
+export const RESCUE_AUDIT_ROTATE_MAX_BYTES = 524_288;
 export const RESCUE_AUDIT_ROTATE_MAX_LINES = 1_000;
 export const RESCUE_AUDIT_ROTATE_KEEP_LINES = 300;
 export const PRE_KILL_CIM_TIMEOUT_MS = 4_000;
 export const TASKKILL_TIMEOUT_MS = 5_000;
 export const ESCALATE_STATE_FILENAME = "escalate-state.json";
-export const MAX_MODEL_DIAGNOSTICS_BYTES = 50 * 1024;
+export const MAX_MODEL_DIAGNOSTICS_BYTES = 51_200;
 export const MODEL_DIAGNOSTICS_DEFAULT_LOG_LINES = 10;
 export const REPORT_LOG_MAX_LINES = 40;
-export const REPORT_LOG_MAX_BYTES = 8 * 1024;
+export const REPORT_LOG_MAX_BYTES = 8_192;
 export const WAKEUP_PROMPT_MAX_CHARS = 600;
 export const AUTO_ESCALATE_GRACE_DEADLOCK_MS = 30_000;
 export const AUTO_ESCALATE_GRACE_TERMINAL_MS = 20_000;
@@ -194,3 +206,52 @@ export const THEME_SWATCH_TOKENS: readonly ThemeSwatchTokenDef[] = [
   { cssVar: "--color-ring-primary", label: "ring-primary", fallback: "#2563eb" },
   { cssVar: "--color-text-danger", label: "text-danger", fallback: "#dc2626" },
 ] as const;
+
+// Phase 8: Diagnostic context pill attachment budgets and granularity defaults
+export const CONTEXT_ATTACH_GRANULARITIES = ["compact", "with_log_tail"] as const;
+export const CONTEXT_ATTACH_COMPACT_MAX_BYTES = 2_048;
+export const CONTEXT_ATTACH_FULL_MAX_BYTES = 6_144;
+export const CONTEXT_ATTACH_SINGLE_LOG_MAX_LINES = 20;
+export const CONTEXT_ATTACH_SINGLE_LOG_MAX_BYTES = 3_584;
+export const CONTEXT_ATTACH_SESSION_MAX_ALERTS = 8;
+export const CONTEXT_ATTACH_SESSION_ALERT_LOG_LINES = 6;
+export const CONTEXT_ATTACH_SESSION_ALERT_LOG_BYTES = 512;
+export const CONTEXT_ATTACH_LOG_TAIL_CONCURRENCY = 2;
+
+// Phase 9: Cross-session reliability analytics, history ledger rotation, and profiling limits
+export const TASK_HISTORY_FILENAME = "task-history.jsonl";
+export const ANALYTICS_META_FILENAME = "analytics-meta.json";
+export const TASK_HISTORY_MAX_RECORDS = 2_000;
+export const TASK_HISTORY_MAX_BYTES = 2_097_152;
+export const TASK_HISTORY_ROTATE_KEEP_RECORDS = 1_500;
+export const TASK_HISTORY_FLUSH_DEBOUNCE_MS = 5_000;
+export const MAX_ANALYTICS_PAYLOAD_BYTES = 262_144;
+export const ANALYTICS_TOP_LIMIT_DEFAULT = 10;
+export const ANALYTICS_TOP_LIMIT_INLINE = 5;
+export const ANALYTICS_TIME_WINDOWS = ["7d", "30d", "all"] as const;
+export const ANALYTICS_SCOPES = ["current", "all"] as const;
+
+// Phase 10: Configurable custom hygiene rule packs
+export const ACTIVE_RULES_FILENAME = "active-rules.json";
+export const RULE_PACKS_DIRNAME = "rule-packs";
+export const LOCAL_CUSTOM_PACK_ID = "local-custom";
+export const RESERVED_PACK_IDS = ["builtin"] as const;
+export const BUILTIN_RULE_IDS = [
+  "start_process_detached",
+  "cmd_c_start",
+  "dotnet_detached_start",
+  "wscript_detached",
+  "python_unbuffered",
+] as const;
+export const MAX_RULE_PACKS = 20;
+export const MAX_TOTAL_CUSTOM_RULES = 200;
+export const MAX_RULES_PER_PACK = 50;
+export const MAX_RULE_PATTERN_CHARS = 256;
+export const MAX_RULE_EXEMPTIONS = 8;
+export const MAX_EXEMPTION_PATTERN_CHARS = 128;
+export const MAX_RULE_MESSAGE_CHARS = 240;
+export const MAX_ACTIVE_RULES_BYTES = 262_144;
+export const MAX_RULES_PAYLOAD_BYTES = 262_144;
+export const MAX_RULE_PACK_JSON_BYTES = 131_072;
+export const MAX_RULE_CONFLICTS = 100;
+export const MAX_REGEX_QUANTIFIER_BOUND = 100;

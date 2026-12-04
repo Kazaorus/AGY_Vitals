@@ -1,4 +1,5 @@
 import { RotateCcw, Search, X } from "lucide-react";
+import { useI18n } from "../i18n/I18nProvider";
 
 export interface GlobalSessionOption {
   conversationId: string;
@@ -32,16 +33,19 @@ export function GlobalFilterBar({
   onKeywordChange,
   onResetFilters,
 }: GlobalFilterBarProps) {
+  const { t } = useI18n();
+  const clearSearchLabel = t("filter.clearSearch");
+
   return (
     <div className="rounded-lg border border-line-1 bg-surface-2 p-2">
       <div className="flex flex-wrap items-center gap-2">
         <select
-          aria-label="Filter by Session"
+          aria-label={t("filter.sessionSelectLabel")}
           value={selectedSessionId}
           onChange={(event) => onSessionChange(event.target.value)}
           className="h-8 min-w-[160px] max-w-[260px] rounded border border-line-1 bg-surface-1 px-2 text-sm font-normal text-fg-1"
         >
-          <option value="all">All Sessions</option>
+          <option value="all">{t("filter.allSessions")}</option>
           {sessions.map((session) => (
             <option key={session.conversationId} value={session.conversationId}>
               {session.label}
@@ -58,8 +62,8 @@ export function GlobalFilterBar({
             />
             <input
               type="search"
-              aria-label="Filter tasks by keyword"
-              placeholder="Search tasks, commands, or sessions..."
+              aria-label={t("filter.keywordInputLabel")}
+              placeholder={t("filter.keywordPlaceholder")}
               value={keyword}
               onChange={(event) => onKeywordChange(event.target.value)}
               className="h-8 w-full min-w-0 rounded border border-line-1 bg-surface-1 pl-8 pr-2 text-sm font-normal text-fg-1 placeholder:text-fg-3"
@@ -69,8 +73,8 @@ export function GlobalFilterBar({
           {keyword.length > 0 ? (
             <button
               type="button"
-              aria-label="Clear Search"
-              title="Clear Search"
+              aria-label={clearSearchLabel}
+              title={clearSearchLabel}
               onClick={() => onKeywordChange("")}
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-line-1 bg-surface-1 text-fg-2 transition-colors hover:bg-surface-3 hover:text-fg-1"
             >
@@ -86,7 +90,7 @@ export function GlobalFilterBar({
             className="inline-flex h-8 shrink-0 items-center gap-1 rounded border border-line-1 bg-surface-1 px-2 text-xs font-semibold text-fg-1 transition-colors hover:bg-surface-3"
           >
             <RotateCcw size={16} aria-hidden="true" />
-            <span>Reset Filters</span>
+            <span>{t("filter.resetFilters")}</span>
           </button>
         ) : null}
 
@@ -94,7 +98,7 @@ export function GlobalFilterBar({
           aria-live="polite"
           className="ml-auto whitespace-nowrap text-xs font-semibold text-fg-2"
         >
-          Showing {matchedTaskCount} of {totalTaskCount} tasks
+          {t("filter.showingCount", { matched: matchedTaskCount, total: totalTaskCount })}
         </span>
       </div>
     </div>
