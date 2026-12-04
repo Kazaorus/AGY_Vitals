@@ -47,7 +47,29 @@ jobs:
           Compress-Archive -Path "dist-plugin\*" -DestinationPath $zipName -Force
           Get-FileHash -Algorithm SHA256 $zipName | Format-List
 
-      - name: Publish GitHub Release
+      - name: Check curated release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notesPath = ".github/release-notes/$tag.md"
+          if (Test-Path $notesPath) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "exists=true" -Encoding utf8NoBOM
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "path=$notesPath" -Encoding utf8NoBOM
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "exists=false" -Encoding utf8NoBOM
+          }
+
+      - name: Publish GitHub Release (curated notes)
+        if: steps.notes.outputs.exists == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: ${{ steps.notes.outputs.path }}
+          files: |
+            agy-vitals-${{ github.ref_name }}.zip
+
+      - name: Publish GitHub Release (auto-generated notes)
+        if: steps.notes.outputs.exists != 'true'
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
