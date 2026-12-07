@@ -52,6 +52,7 @@ import {
   type UiPrefs,
   type UiPrefsPatch,
 } from "../../shared";
+import { HostThemeVariableGuard, type StyleVariableMap, type ThemePolarity } from "./theme-guard";
 import { ToolScheduler } from "./tool-scheduler";
 
 export type ActiveViewMode = "tasks" | "insights" | "rules" | "settings" | "diagnostics";
@@ -740,37 +741,90 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
       : new App({ name: PLUGIN_DISPLAY_NAME, version: PLUGIN_VERSION }, {});
     appRef.current = app;
 
+    const themeGuard = new HostThemeVariableGuard();
+
     const applyAndStoreHostContext = (ctx: McpUiHostContext | undefined) => {
       if (!ctx || disposed) {
         return;
       }
-      const prevVars = rawContextRef.current?.styles?.variables;
-      const nextVars = ctx.styles?.variables;
-      const mergedVars =
-        prevVars || nextVars ? ({ ...prevVars, ...nextVars } as McpUiStyles) : undefined;
-
-      const nextLocale = ctx.locale ?? rawContextRef.current?.locale;
-
-      rawContextRef.current = {
-        ...rawContextRef.current,
-        ...ctx,
-        ...(nextLocale !== undefined ? { locale: nextLocale } : {}),
-        styles:
-          ctx.styles || rawContextRef.current?.styles
-            ? {
-                ...rawContextRef.current?.styles,
-                ...ctx.styles,
-                variables: mergedVars,
-              }
-            : undefined,
-      };
+      const prevContext = rawContextRef.current;
+      const prevVars = prevContext?.styles?.variables;
+      const incomingVars = ctx.styles?.variables as StyleVariableMap | undefined;
+      const effectiveTheme: ThemePolarity | undefined =
+        ctx.theme === "dark" || ctx.theme === "light"
+          ? ctx.theme
+          : prevContext?.theme === "dark" || prevContext?.theme === "light"
+            ? prevContext.theme
+            : undefined;
 
       if (ctx.theme) {
         applyDocumentTheme(ctx.theme);
       }
-      if (ctx.styles?.variables) {
-        applyHostStyleVariables(ctx.styles.variables);
+
+      const guardResult = themeGuard.apply({
+        targetTheme: effectiveTheme,
+        incomingVars,
+        applyVars: (vars) => applyHostStyleVariables(vars),
+      });
+
+      let nextVars: McpUiStyles | undefined;
+      if (guardResult.action === "passthrough") {
+        nextVars =
+          prevVars || ctx.styles?.variables
+            ? ({ ...prevVars, ...ctx.styles?.variables } as McpUiStyles)
+            : undefined;
+      } else if (guardResult.action === "cached-restore") {
+        const preservedNonColor: Record<string, string | undefined> = {};
+        if (prevVars) {
+          for (const [key, value] of Object.entries(prevVars)) {
+            if (!key.startsWith("--color-")) {
+              preservedNonColor[key] = value;
+            }
+          }
+        }
+        nextVars = {
+          ...preservedNonColor,
+          ...guardResult.appliedVars,
+        } as McpUiStyles;
+      } else if (guardResult.action === "fallback-cleared") {
+        const preservedNonColor: Record<string, string | undefined> = {};
+        if (prevVars) {
+          for (const [key, value] of Object.entries(prevVars)) {
+            if (!key.startsWith("--color-")) {
+              preservedNonColor[key] = value;
+            }
+          }
+        }
+        if (guardResult.appliedVars) {
+          for (const [key, value] of Object.entries(guardResult.appliedVars)) {
+            if (!key.startsWith("--color-")) {
+              preservedNonColor[key] = value;
+            }
+          }
+        }
+        nextVars =
+          Object.keys(preservedNonColor).length > 0
+            ? (preservedNonColor as McpUiStyles)
+            : undefined;
+      } else {
+        nextVars = prevVars;
       }
+
+      const nextLocale = ctx.locale ?? prevContext?.locale;
+
+      rawContextRef.current = {
+        ...prevContext,
+        ...ctx,
+        ...(nextLocale !== undefined ? { locale: nextLocale } : {}),
+        styles:
+          ctx.styles || prevContext?.styles || nextVars !== undefined
+            ? {
+                ...prevContext?.styles,
+                ...ctx.styles,
+                variables: nextVars,
+              }
+            : undefined,
+      };
 
       const sdkHostContext = app.getHostContext();
       const merged = sdkHostContext
@@ -907,6 +961,8 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
     return () => {
       disposed = true;
       appRef.current = null;
+      rawContextRef.current = undefined;
+      themeGuard.reset();
     };
   }, []);
 

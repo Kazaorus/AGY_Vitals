@@ -68,6 +68,9 @@ export class TelemetryWatcher {
   private reconcileInFlight: Promise<FsSessionTelemetry[]> | null = null;
   private closed = false;
   private started = false;
+  private paused = false;
+  private startPromise: Promise<void> | null = null;
+  private pausePromise: Promise<void> | null = null;
 
   constructor(options: TelemetryWatcherOptions) {
     this.brainRoot = path.resolve(options.brainRoot);
@@ -80,49 +83,154 @@ export class TelemetryWatcher {
   }
 
   /**
+   * Returns whether background watching/reconciliation is currently active or starting.
+   */
+  isActive(): boolean {
+    return !this.closed && !this.paused && (this.started || this.startPromise !== null);
+  }
+
+  private async stopActiveResources(): Promise<void> {
+    if (this.reconcileTimer) {
+      clearInterval(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+
+    const pendingStart = this.startPromise;
+    if (this.startPromise === pendingStart) {
+      this.startPromise = null;
+    }
+    if (pendingStart) {
+      try {
+        await pendingStart;
+      } catch {
+        // Ignore startup errors during pause or shutdown.
+      }
+    }
+
+    if (this.reconcileInFlight) {
+      try {
+        await this.reconcileInFlight;
+      } catch {
+        // Ignore in-flight reconcile errors during pause or shutdown.
+      }
+    }
+
+    if (this.watcher) {
+      const w = this.watcher;
+      this.watcher = null;
+      await w.close();
+    }
+    this.watchedPaths.clear();
+  }
+
+  /**
    * Performs initial active session discovery, attaches `chokidar@6` to whitelisted paths,
    * and starts the periodic `fs.stat` reconciliation timer.
    */
   async start(lsRunningIds?: ReadonlySet<string>): Promise<void> {
-    if (this.closed || this.started) {
-      return;
-    }
-    this.started = true;
-
-    await this.refreshActiveSessions(lsRunningIds);
     if (this.closed) {
       return;
     }
-
-    if (this.enableChokidar) {
-      const initialPaths = Array.from(this.watchedPaths);
-      this.watcher = chokidarWatch(initialPaths, {
-        ignoreInitial: true,
-        depth: 1,
-        awaitWriteFinish: false,
-        ignorePermissionErrors: true,
-      });
-
-      // Absorb transient Windows EPERM/ENOENT errors when host rotates or deletes directories.
-      this.watcher.on("error", () => {});
-      this.watcher.on("all", () => {
-        this.scheduleDebouncedReconcile();
-      });
+    if (lsRunningIds) {
+      this.lastLsRunningIds = new Set(lsRunningIds);
     }
 
-    this.reconcileTimer = setInterval(() => {
-      void this.reconcileNow();
-    }, this.reconcileIntervalMs);
-    this.reconcileTimer.unref();
+    this.paused = false;
+    this.started = true;
+
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+    if (!this.pausePromise && this.reconcileTimer !== null) {
+      return;
+    }
+
+    const run = (async () => {
+      if (this.pausePromise) {
+        await this.pausePromise.catch(() => undefined);
+      }
+      if (this.closed || this.paused || !this.started) {
+        return;
+      }
+
+      await this.refreshActiveSessions(lsRunningIds);
+      if (this.closed || this.paused || !this.started) {
+        return;
+      }
+
+      if (this.enableChokidar) {
+        const initialPaths = Array.from(this.watchedPaths);
+        this.watcher = chokidarWatch(initialPaths, {
+          ignoreInitial: true,
+          depth: 1,
+          awaitWriteFinish: false,
+          ignorePermissionErrors: true,
+        });
+
+        // Absorb transient Windows EPERM/ENOENT errors when host rotates or deletes directories.
+        this.watcher.on("error", () => {});
+        this.watcher.on("all", () => {
+          this.scheduleDebouncedReconcile();
+        });
+      }
+
+      this.reconcileTimer = setInterval(() => {
+        if (!this.closed && !this.paused) {
+          void this.reconcileNow();
+        }
+      }, this.reconcileIntervalMs);
+      this.reconcileTimer.unref();
+    })()
+      .catch((error: unknown) => {
+        if (this.startPromise === run) {
+          this.started = false;
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (this.startPromise === run) {
+          this.startPromise = null;
+        }
+      });
+
+    this.startPromise = run;
+    return run;
+  }
+
+  /**
+   * Pauses background `chokidar@6` subscriptions and `fs.stat` polling while preserving
+   * incremental log tail cursors and session state for rapid resume on the next `start()`.
+   */
+  async pause(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    this.paused = true;
+    this.started = false;
+    if (this.pausePromise) {
+      return this.pausePromise;
+    }
+
+    const run = this.stopActiveResources().finally(() => {
+      if (this.pausePromise === run) {
+        this.pausePromise = null;
+      }
+    });
+    this.pausePromise = run;
+    return run;
   }
 
   private scheduleDebouncedReconcile(): void {
-    if (this.closed || this.debounceTimer) {
+    if (this.closed || this.paused || this.debounceTimer) {
       return;
     }
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      if (!this.closed) {
+      if (!this.closed && !this.paused) {
         void this.reconcileNow();
       }
     }, 80);
@@ -379,31 +487,25 @@ export class TelemetryWatcher {
    */
   async close(): Promise<void> {
     this.closed = true;
-    if (this.reconcileTimer) {
-      clearInterval(this.reconcileTimer);
-      this.reconcileTimer = null;
-    }
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
-    if (this.reconcileInFlight) {
+    this.paused = false;
+    this.started = false;
+    if (this.pausePromise) {
       try {
-        await this.reconcileInFlight;
+        await this.pausePromise;
       } catch {
-        // Ignore shutdown reconcile errors.
+        // Ignore pause errors during shutdown.
       }
     }
-    if (this.watcher) {
-      const w = this.watcher;
-      this.watcher = null;
-      await w.close();
-    }
-    this.watchedPaths.clear();
+    await this.stopActiveResources();
   }
 }
 
 function hasSnapshotChanged(prev: FsSessionTelemetry, next: FsSessionTelemetry): boolean {
+  const prevResolved = prev.resolvedStepIndices ?? [];
+  const nextResolved = next.resolvedStepIndices ?? [];
+  const prevPending = prev.pendingRunCommands ?? [];
+  const nextPending = next.pendingRunCommands ?? [];
+
   if (
     prev.undeliveredCount !== next.undeliveredCount ||
     prev.hasPendingApproval !== next.hasPendingApproval ||
@@ -412,9 +514,30 @@ function hasSnapshotChanged(prev: FsSessionTelemetry, next: FsSessionTelemetry):
     prev.lastUserViewTimeMs !== next.lastUserViewTimeMs ||
     prev.workspaceName !== next.workspaceName ||
     prev.tasks.length !== next.tasks.length ||
-    prev.subagents.length !== next.subagents.length
+    prev.subagents.length !== next.subagents.length ||
+    prevResolved.length !== nextResolved.length ||
+    prevPending.length !== nextPending.length
   ) {
     return true;
+  }
+
+  for (let i = 0; i < nextResolved.length; i += 1) {
+    if (prevResolved[i] !== nextResolved[i]) {
+      return true;
+    }
+  }
+
+  for (let i = 0; i < nextPending.length; i += 1) {
+    const a = prevPending[i];
+    const b = nextPending[i];
+    if (
+      a.stepIndex !== b.stepIndex ||
+      a.title !== b.title ||
+      a.commandLine !== b.commandLine ||
+      a.bypassSandbox !== b.bypassSandbox
+    ) {
+      return true;
+    }
   }
 
   for (let i = 0; i < next.tasks.length; i += 1) {

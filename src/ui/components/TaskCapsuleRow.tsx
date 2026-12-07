@@ -212,6 +212,15 @@ export function formatByteRate(bytesPerSec: number): string {
   return `+${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
+export function getSubagentTaskBadgePrefix(
+  task: Pick<TelemetryTask, "conversationId" | "parentConversationId">,
+): string | null {
+  if (task.parentConversationId !== undefined && task.conversationId.length > 0) {
+    return task.conversationId.slice(0, 4);
+  }
+  return null;
+}
+
 function buildTaskSummary(task: TelemetryTask, t: I18nTranslator): string {
   const command = task.commandLine?.trim();
   const title = task.title.trim();
@@ -260,6 +269,7 @@ export function TaskCapsuleRow({
   const listeningPorts = task.health?.listeningPorts ?? [];
   const wakeupNeeded = task.health?.wakeupNeeded === true;
   const taskId = getTaskCompositeId(task);
+  const subagentPrefix = getSubagentTaskBadgePrefix(task);
 
   const isCriticalOrApproval =
     effectiveHealthState === "SUSPECTED_DEADLOCK" ||
@@ -313,8 +323,20 @@ export function TaskCapsuleRow({
             >
               {badgeLabel}
             </span>
-            <span className="shrink-0 whitespace-nowrap rounded border border-line-1 bg-surface-1 px-2 py-1 font-mono text-xs font-semibold leading-none text-fg-2">
-              task-{task.taskStepIndex}
+            <span
+              title={task.taskKey}
+              className="inline-flex shrink-0 items-center whitespace-nowrap rounded border border-line-1 bg-surface-1 px-2 py-1 font-mono text-xs font-semibold leading-none text-fg-2"
+            >
+              {subagentPrefix ? (
+                <>
+                  <span className="text-fg-3" aria-hidden="true">
+                    {subagentPrefix}/
+                  </span>
+                  <span className="shrink-0">task-{task.taskStepIndex}</span>
+                </>
+              ) : (
+                `task-${task.taskStepIndex}`
+              )}
             </span>
             <span
               className="min-w-0 flex-1 truncate text-sm font-normal text-fg-1"

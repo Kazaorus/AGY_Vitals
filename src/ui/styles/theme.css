@@ -1,28 +1,28 @@
 @import "tailwindcss";
 
 @theme inline {
-  --color-surface-1: var(--color-background-primary, #ffffff);
-  --color-surface-2: var(--color-background-secondary, #f5f5f5);
-  --color-surface-3: var(--color-background-tertiary, #ebebeb);
-  --color-fg-1: var(--color-text-primary, #1f1f1f);
-  --color-fg-2: var(--color-text-secondary, #666666);
-  --color-fg-3: var(--color-text-tertiary, #8c8c8c);
-  --color-fg-inverse: var(--color-text-inverse, #ffffff);
-  --color-line-1: var(--color-border-primary, #e5e5e5);
-  --color-line-2: var(--color-border-secondary, #d4d4d4);
-  --color-accent: var(--color-ring-primary, var(--color-text-info, #2563eb));
-  --color-status-ok: var(--color-text-success, #16a34a);
-  --color-status-ok-bg: var(--color-background-success, #f0fdf4);
-  --color-status-ok-border: var(--color-border-success, #bbf7d0);
-  --color-status-warn: var(--color-text-warning, #d97706);
-  --color-status-warn-bg: var(--color-background-warning, #fffbeb);
-  --color-status-warn-border: var(--color-border-warning, #fde68a);
-  --color-status-err: var(--color-text-danger, #dc2626);
-  --color-status-err-bg: var(--color-background-danger, #fef2f2);
-  --color-status-err-border: var(--color-border-danger, #fecaca);
-  --color-status-info: var(--color-text-info, #2563eb);
-  --color-status-info-bg: var(--color-background-info, #eff6ff);
-  --color-status-info-border: var(--color-border-info, #bfdbfe);
+  --color-surface-1: var(--color-background-primary, var(--vitals-fb-bg-primary));
+  --color-surface-2: var(--color-background-secondary, var(--vitals-fb-bg-secondary));
+  --color-surface-3: var(--color-background-tertiary, var(--vitals-fb-bg-tertiary));
+  --color-fg-1: var(--color-text-primary, var(--vitals-fb-fg-primary));
+  --color-fg-2: var(--color-text-secondary, var(--vitals-fb-fg-secondary));
+  --color-fg-3: var(--color-text-tertiary, var(--vitals-fb-fg-tertiary));
+  --color-fg-inverse: var(--color-text-inverse, var(--vitals-fb-fg-inverse));
+  --color-line-1: var(--color-border-primary, var(--vitals-fb-border-primary));
+  --color-line-2: var(--color-border-secondary, var(--vitals-fb-border-secondary));
+  --color-accent: var(--color-ring-primary, var(--color-text-info, var(--vitals-fb-accent)));
+  --color-status-ok: var(--color-text-success, var(--vitals-fb-status-ok));
+  --color-status-ok-bg: var(--color-background-success, var(--vitals-fb-status-ok-bg));
+  --color-status-ok-border: var(--color-border-success, var(--vitals-fb-status-ok-border));
+  --color-status-warn: var(--color-text-warning, var(--vitals-fb-status-warn));
+  --color-status-warn-bg: var(--color-background-warning, var(--vitals-fb-status-warn-bg));
+  --color-status-warn-border: var(--color-border-warning, var(--vitals-fb-status-warn-border));
+  --color-status-err: var(--color-text-danger, var(--vitals-fb-status-err));
+  --color-status-err-bg: var(--color-background-danger, var(--vitals-fb-status-err-bg));
+  --color-status-err-border: var(--color-border-danger, var(--vitals-fb-status-err-border));
+  --color-status-info: var(--color-text-info, var(--vitals-fb-status-info));
+  --color-status-info-bg: var(--color-background-info, var(--vitals-fb-status-info-bg));
+  --color-status-info-border: var(--color-border-info, var(--vitals-fb-status-info-border));
   --color-ansi-magenta: color-mix(
     in srgb,
     var(--color-status-info) 50%,
@@ -48,6 +48,56 @@
 }
 
 @layer base {
+  :root {
+    --vitals-fb-bg-primary: #ffffff;
+    --vitals-fb-bg-secondary: #f5f5f5;
+    --vitals-fb-bg-tertiary: #ebebeb;
+    --vitals-fb-fg-primary: #1f1f1f;
+    --vitals-fb-fg-secondary: #666666;
+    --vitals-fb-fg-tertiary: #8c8c8c;
+    --vitals-fb-fg-inverse: #ffffff;
+    --vitals-fb-border-primary: #e5e5e5;
+    --vitals-fb-border-secondary: #d4d4d4;
+    --vitals-fb-accent: #2563eb;
+    --vitals-fb-status-ok: #16a34a;
+    --vitals-fb-status-ok-bg: #f0fdf4;
+    --vitals-fb-status-ok-border: #bbf7d0;
+    --vitals-fb-status-warn: #d97706;
+    --vitals-fb-status-warn-bg: #fffbeb;
+    --vitals-fb-status-warn-border: #fde68a;
+    --vitals-fb-status-err: #dc2626;
+    --vitals-fb-status-err-bg: #fef2f2;
+    --vitals-fb-status-err-border: #fecaca;
+    --vitals-fb-status-info: #2563eb;
+    --vitals-fb-status-info-bg: #eff6ff;
+    --vitals-fb-status-info-border: #bfdbfe;
+  }
+
+  :root[data-theme="dark"] {
+    --vitals-fb-bg-primary: #0f1117;
+    --vitals-fb-bg-secondary: #161a23;
+    --vitals-fb-bg-tertiary: #1f2532;
+    --vitals-fb-fg-primary: #e5e7eb;
+    --vitals-fb-fg-secondary: #9ca3af;
+    --vitals-fb-fg-tertiary: #6b7280;
+    --vitals-fb-fg-inverse: #0f1117;
+    --vitals-fb-border-primary: #2a3140;
+    --vitals-fb-border-secondary: #374151;
+    --vitals-fb-accent: #60a5fa;
+    --vitals-fb-status-ok: #4ade80;
+    --vitals-fb-status-ok-bg: #052e16;
+    --vitals-fb-status-ok-border: #166534;
+    --vitals-fb-status-warn: #fbbf24;
+    --vitals-fb-status-warn-bg: #451a03;
+    --vitals-fb-status-warn-border: #92400e;
+    --vitals-fb-status-err: #f87171;
+    --vitals-fb-status-err-bg: #450a0a;
+    --vitals-fb-status-err-border: #991b1b;
+    --vitals-fb-status-info: #60a5fa;
+    --vitals-fb-status-info-bg: #172554;
+    --vitals-fb-status-info-border: #1e40af;
+  }
+
   html,
   body {
     margin: 0;

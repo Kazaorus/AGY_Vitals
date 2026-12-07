@@ -855,4 +855,67 @@ describe("HistoryLedger", () => {
       await ledger.close();
     }
   });
+
+  it("skips transient pending approval-gate tasks without polluting task-history.jsonl", async () => {
+    const dataDir = await makeTempDir("agy-vitals-ledger-skip-pending-");
+    const baseMs = Date.parse("2026-12-05T10:00:00.000Z");
+    const ledger = new HistoryLedger({
+      dataDir,
+      nowFn: () => baseMs,
+    });
+
+    try {
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-1",
+            taskKey: "conv-1/task-9",
+            taskStepIndex: 9,
+            status: "pending",
+            isApprovalPending: true,
+            logExists: false,
+            logBytes: 0,
+            health: {
+              healthState: "NEEDS_APPROVAL",
+              rootCause: "APPROVAL_GATE",
+              wakeupNeeded: false,
+              probeMode: "win32_cim",
+              probeConfidence: "none",
+              listeningPorts: [],
+              consecutiveZeroGrowth: 0,
+              evaluatedAt: new Date(baseMs).toISOString(),
+            },
+          }),
+        ],
+        baseMs,
+      );
+
+      await ledger.flush();
+      const analyticsBefore = await ledger.query({ scope: "all", timeWindow: "all" });
+      expect(analyticsBefore.totalLedgerEntries).toBe(0);
+      await expect(fs.stat(path.join(dataDir, TASK_HISTORY_FILENAME))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+
+      // Once a real task at the same step completes, it is persisted normally.
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-1",
+            taskKey: "conv-1/task-9",
+            taskStepIndex: 9,
+            status: "completed",
+            finishedAt: new Date(baseMs + 5_000).toISOString(),
+          }),
+        ],
+        baseMs + 5_000,
+      );
+
+      const analyticsAfter = await ledger.query({ scope: "all", timeWindow: "all" });
+      expect(analyticsAfter.totalLedgerEntries).toBe(1);
+      expect(analyticsAfter.kpi.doneCount).toBe(1);
+    } finally {
+      await ledger.close();
+    }
+  });
 });

@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   type FsSessionTelemetry,
   type FsTaskTelemetry,
+  type PendingRunCommandSummary,
   redactLogForCopy,
   type SubagentSummary,
   TASK_SILENT_THRESHOLD_MS,
@@ -21,6 +22,7 @@ export interface PendingToolCommand {
   commandLine?: string;
   title?: string;
   createdAt?: string;
+  bypassSandbox?: boolean;
 }
 
 /**
@@ -52,6 +54,7 @@ export interface TranscriptSessionState {
   pendingToolCommandsByStep: Map<number, PendingToolCommand>;
   lastPendingTool?: PendingToolCommand;
   activeApprovalKeys: Set<string>;
+  resolvedStepIndices: Set<number>;
   hasPendingApproval: boolean;
   lastEventTs?: string;
   firstUserTitle?: string;
@@ -755,12 +758,18 @@ function handlePlannerResponse(
     if (toolName === "run_command") {
       const commandLine = unwrapJsonString(args.CommandLine);
       const toolSummary = unwrapJsonString(args.toolSummary);
+      const rawBypass = args.BypassSandbox ?? args.bypassSandbox;
+      const bypassSandbox =
+        rawBypass === true || unwrapJsonString(rawBypass)?.toLowerCase() === "true"
+          ? true
+          : undefined;
       const cmd: PendingToolCommand = {
         toolName,
         taskKind: "shell",
         commandLine,
         title: toolSummary || commandLine || "run_command",
         createdAt,
+        ...(bypassSandbox ? { bypassSandbox: true } : {}),
       };
       if (targetStepIndex !== undefined) {
         state.pendingToolCommandsByStep.set(targetStepIndex, cmd);
@@ -939,6 +948,9 @@ function handleGenericStep(
   if (status === "DONE" || status === "ERROR") {
     // Only consume exact stepIndex slot so a schedule N+2 reservation survives its N+1 receipt.
     consumePendingCommand(state, stepIndex);
+    if (stepIndex !== undefined) {
+      state.resolvedStepIndices.add(stepIndex);
+    }
     clearSyntheticApprovals(state);
   }
 }
@@ -1062,6 +1074,7 @@ export function createTranscriptSessionState(conversationId: string): Transcript
     tasksByKey: new Map<string, ParsedTranscriptTask>(),
     pendingToolCommandsByStep: new Map<number, PendingToolCommand>(),
     activeApprovalKeys: new Set<string>(),
+    resolvedStepIndices: new Set<number>(),
     hasPendingApproval: false,
   };
 }
@@ -1129,6 +1142,11 @@ export function parseTranscriptLines(
             if (state.lastPendingTool === pendingCmd) {
               state.lastPendingTool = undefined;
             }
+          }
+        }
+        for (const resolvedStep of state.resolvedStepIndices) {
+          if (resolvedStep >= stepIndex) {
+            state.resolvedStepIndices.delete(resolvedStep);
           }
         }
         state.hasPendingApproval = state.activeApprovalKeys.size > 0;
@@ -1506,6 +1524,22 @@ export async function scanSessionFilesystemTelemetry(
   workspaceName ??= options.state.inferredWorkspaceName;
 
   const resolvedSessionTitle = annotationTitle ?? options.state.firstUserTitle;
+  const resolvedStepIndices =
+    options.state.resolvedStepIndices.size > 0
+      ? Array.from(options.state.resolvedStepIndices).sort((a, b) => a - b)
+      : undefined;
+  const pendingRunCommands: PendingRunCommandSummary[] = [];
+  for (const [stepIdx, pendingCmd] of options.state.pendingToolCommandsByStep.entries()) {
+    if (pendingCmd.toolName === "run_command") {
+      pendingRunCommands.push({
+        stepIndex: stepIdx,
+        ...(pendingCmd.title !== undefined ? { title: pendingCmd.title } : {}),
+        ...(pendingCmd.commandLine !== undefined ? { commandLine: pendingCmd.commandLine } : {}),
+        ...(pendingCmd.bypassSandbox ? { bypassSandbox: true } : {}),
+      });
+    }
+  }
+  pendingRunCommands.sort((a, b) => a.stepIndex - b.stepIndex);
 
   return {
     conversationId: options.conversationId,
@@ -1519,5 +1553,7 @@ export async function scanSessionFilesystemTelemetry(
     tasks,
     subagents,
     hasPendingApproval: options.state.hasPendingApproval,
+    ...(resolvedStepIndices !== undefined ? { resolvedStepIndices } : {}),
+    ...(pendingRunCommands.length > 0 ? { pendingRunCommands } : {}),
   };
 }

@@ -10,6 +10,7 @@ import {
   type OsProcessSample,
   type OsProcessSnapshot,
 } from "../../shared/index";
+import { safeLogStderr } from "../safe-stderr";
 import type {
   ExecFileAsyncFn,
   ExecFileOptions,
@@ -389,7 +390,7 @@ export class Win32ProcessProbe implements IOsProcessProbe {
     } catch (error) {
       const failedAtMs = this.nowFn();
       const message = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`[agy-vitals] Win32ProcessProbe CIM query failed: ${message}\n`);
+      safeLogStderr("Win32ProcessProbe CIM query failed", message);
       return {
         mode: this.mode,
         supported: this.supported,
@@ -481,7 +482,7 @@ export class Win32ProcessProbe implements IOsProcessProbe {
       return ports;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`[agy-vitals] Win32ProcessProbe NetTCP query failed: ${message}\n`);
+      safeLogStderr("Win32ProcessProbe NetTCP query failed", message);
       // Record empty cooldown entry so failing/timed-out probes do not re-trigger on every 2.5s poll.
       this.lastPortCache = {
         pidSet: cleanPidSet,

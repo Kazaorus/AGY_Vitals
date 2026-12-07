@@ -27,6 +27,7 @@ import {
   validateRulePackSlug,
 } from "../../shared/index";
 import { type RenameFn, type SleepFn, writeJsonAtomic } from "../bridge/atomic-fs";
+import { safeLogStderr } from "../safe-stderr";
 
 export { MAX_RULE_PACK_JSON_BYTES };
 
@@ -288,7 +289,7 @@ export class RulePackStore {
       const stem = entry.name.slice(0, -".json".length);
       const stemCheck = validateRulePackSlug(stem, "pack");
       if (!stemCheck.ok) {
-        process.stderr.write(`[agy-vitals] Skipping invalid rule pack filename "${entry.name}".\n`);
+        safeLogStderr(`Skipping invalid rule pack filename "${entry.name}".`);
         continue;
       }
 
@@ -298,23 +299,22 @@ export class RulePackStore {
         const parsed: unknown = JSON.parse(rawText);
         const validated = validateRulePack(parsed, { allowEmptyRules: true });
         if (!validated.ok) {
-          process.stderr.write(
-            `[agy-vitals] Skipping invalid rule pack "${entry.name}": ${validated.issues[0]?.errorCode ?? "INVALID_INPUT"}.\n`,
+          safeLogStderr(
+            `Skipping invalid rule pack "${entry.name}"`,
+            `${validated.issues[0]?.errorCode ?? "INVALID_INPUT"}.`,
           );
           continue;
         }
         if (validated.value.id !== stemCheck.value) {
-          process.stderr.write(
-            `[agy-vitals] Skipping mismatched rule pack "${entry.name}" (id=${validated.value.id}).\n`,
+          safeLogStderr(
+            `Skipping mismatched rule pack "${entry.name}" (id=${validated.value.id}).`,
           );
           continue;
         }
         packs.push(validated.value);
       } catch (error: unknown) {
         const detail = error instanceof Error ? error.message : String(error);
-        process.stderr.write(
-          `[agy-vitals] Skipping unreadable rule pack "${entry.name}": ${detail}.\n`,
-        );
+        safeLogStderr(`Skipping unreadable rule pack "${entry.name}"`, `${detail}.`);
       }
     }
 

@@ -1083,4 +1083,132 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(mixedTelemetry.undeliveredCount).toBe(1);
     expect(mixedTelemetry.tasks.find((t) => t.taskStepIndex === 4)?.undeliveredCount).toBe(1);
   });
+
+  it("tracks BypassSandbox pending run_command entries, non-background resolvedStepIndices, and clears resolved steps on USER_INPUT rewind", async () => {
+    const brainRoot = await makeTempDir("agy-transcript-resolved-");
+    const brainDir = path.join(brainRoot, CONV_ID);
+    await fs.mkdir(path.join(brainDir, ".system_generated"), { recursive: true });
+
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-05T10:00:00Z",
+        content: "<USER_REQUEST>Run build and check</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-05T10:00:01Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"npm run build"',
+              toolSummary: '"Build bundle"',
+              BypassSandbox: '"true"',
+            },
+          },
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"git status"',
+              toolSummary: '"Check git status"',
+              BypassSandbox: false,
+            },
+          },
+        ],
+      }),
+      // Step 3 finishes as a synchronous non-background GENERIC DONE step
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-05T10:00:05Z",
+        content: "Command exited with code 0.",
+      }),
+    ]);
+
+    const midTelemetry = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      brainRoot,
+      state,
+    });
+    expect(midTelemetry.resolvedStepIndices).toEqual([3]);
+    expect(midTelemetry.pendingRunCommands).toEqual([
+      {
+        stepIndex: 4,
+        title: "Check git status",
+        commandLine: "git status",
+      },
+    ]);
+
+    // Step 4 still unconsumed? Let's verify pendingRunCommands preserves BypassSandbox when unconsumed
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-05T10:00:10Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"curl https://example.com"',
+              toolSummary: '"Fetch external API"',
+              BypassSandbox: true,
+            },
+          },
+        ],
+      }),
+    ]);
+
+    const pendingTelemetry = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      brainRoot,
+      state,
+    });
+    expect(pendingTelemetry.pendingRunCommands).toEqual([
+      {
+        stepIndex: 4,
+        title: "Check git status",
+        commandLine: "git status",
+      },
+      {
+        stepIndex: 6,
+        title: "Fetch external API",
+        commandLine: "curl https://example.com",
+        bypassSandbox: true,
+      },
+    ]);
+
+    // USER_INPUT rewind to step 3 clears resolvedStepIndices >= 3 and pendingRunCommands >= 3
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 3,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-05T10:01:00Z",
+        content: "<USER_REQUEST>Rewind to step 3</USER_REQUEST>",
+      }),
+    ]);
+    const afterRewind = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      brainRoot,
+      state,
+    });
+    expect(afterRewind.resolvedStepIndices).toBeUndefined();
+    expect(afterRewind.pendingRunCommands).toBeUndefined();
+  });
 });

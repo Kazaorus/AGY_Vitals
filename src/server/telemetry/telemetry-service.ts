@@ -22,6 +22,7 @@ import {
   type SessionCatalogEntry,
   type SessionFocusSource,
   type SurfaceType,
+  TELEMETRY_IDLE_PAUSE_MS,
   type TelemetrySnapshot,
   type UiPrefs,
   type UiPrefsPatch,
@@ -50,6 +51,7 @@ import {
   type ToggleRuleInput,
   type ToggleRuleResult,
 } from "../rules/index";
+import { safeLogStderr } from "../safe-stderr";
 import { resolveDefaultBrainRoot, scanSessionCatalog } from "./brain-scanner";
 import { readLogTailWindow } from "./log-tailer";
 import { fuseTelemetryState } from "./state-fusion";
@@ -70,6 +72,7 @@ export interface TelemetryServiceOptions {
   enableChokidar?: boolean;
   reconcileIntervalMs?: number;
   silentThresholdMs?: number;
+  idlePauseMs?: number;
   osProbe?: IOsProcessProbe;
   processKiller?: IProcessKiller;
   escalationManager?: EscalationManager;
@@ -228,12 +231,17 @@ export class TelemetryService {
   private readonly historyLedger: HistoryLedger;
   private readonly rulePackStore: RulePackStore;
   private readonly explicitSilentThresholdMs?: number;
+  private readonly idlePauseMs: number;
   private readonly nowFn?: () => number;
 
   private latestSnapshot: TelemetrySnapshot | null = null;
   private cachedSessionCatalog: SessionCatalogEntry[] = [];
   private cachedSessionCatalogAtMs = 0;
   private startPromise: Promise<void> | null = null;
+  private pausePromise: Promise<void> | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private lastActivityMs = 0;
+  private activeOperationCount = 0;
   private closePromise: Promise<void> | null = null;
   private bridgePollChain: Promise<void> = Promise.resolve();
   private closed = false;
@@ -244,6 +252,7 @@ export class TelemetryService {
       ? path.resolve(options.brainRoot)
       : resolveDefaultBrainRoot(env);
     this.explicitSilentThresholdMs = options.silentThresholdMs;
+    this.idlePauseMs = options.idlePauseMs ?? TELEMETRY_IDLE_PAUSE_MS;
     this.nowFn = options.nowFn;
 
     this.stateBridge = new StateBridge({ dataDir: options.dataDir });
@@ -305,28 +314,164 @@ export class TelemetryService {
   }
 
   /**
+   * Returns whether background telemetry watching is currently active or starting.
+   */
+  isTelemetryActive(): boolean {
+    return !this.closed && this.telemetryWatcher.isActive();
+  }
+
+  private currentNowMs(): number {
+    return this.nowFn ? this.nowFn() : Date.now();
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdlePause(): void {
+    this.clearIdleTimer();
+    if (
+      this.closed ||
+      !Number.isFinite(this.idlePauseMs) ||
+      this.idlePauseMs <= 0 ||
+      (this.startPromise === null && !this.telemetryWatcher.isActive())
+    ) {
+      return;
+    }
+
+    const elapsedMs = Math.max(0, this.currentNowMs() - this.lastActivityMs);
+    const remainingMs = Math.max(1, this.idlePauseMs - elapsedMs);
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.closed) {
+        return;
+      }
+      if (this.activeOperationCount > 0) {
+        this.scheduleIdlePause();
+        return;
+      }
+      const nowElapsedMs = Math.max(0, this.currentNowMs() - this.lastActivityMs);
+      if (nowElapsedMs < this.idlePauseMs) {
+        this.scheduleIdlePause();
+        return;
+      }
+      void this.pauseForIdle();
+    }, remainingMs);
+    this.idleTimer.unref();
+  }
+
+  private recordActivity(): void {
+    this.lastActivityMs = this.currentNowMs();
+    this.scheduleIdlePause();
+  }
+
+  private touchActivityIfActive(): void {
+    if (this.telemetryWatcher.isActive() || this.startPromise !== null) {
+      this.recordActivity();
+    }
+  }
+
+  private async pauseForIdle(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    if (this.pausePromise) {
+      return this.pausePromise;
+    }
+    this.clearIdleTimer();
+
+    const run = (async () => {
+      const pendingStart = this.startPromise;
+      this.startPromise = null;
+      if (pendingStart) {
+        try {
+          await pendingStart;
+        } catch {
+          // Ignore startup failure when transitioning to idle pause.
+        }
+      }
+      if (this.closed) {
+        return;
+      }
+      if (
+        this.activeOperationCount > 0 ||
+        (Number.isFinite(this.idlePauseMs) &&
+          this.idlePauseMs > 0 &&
+          this.currentNowMs() - this.lastActivityMs < this.idlePauseMs)
+      ) {
+        if (this.telemetryWatcher.isActive() || this.startPromise !== null) {
+          this.scheduleIdlePause();
+        }
+        return;
+      }
+      this.clearIdleTimer();
+      await this.telemetryWatcher.pause();
+    })().finally(() => {
+      if (this.pausePromise === run) {
+        this.pausePromise = null;
+      }
+    });
+
+    this.pausePromise = run;
+    return run;
+  }
+
+  /**
    * Starts the underlying narrow-scope Chokidar watcher and periodic `fs.stat` reconciliation loop.
    */
   async start(): Promise<void> {
     if (this.closed) {
       return;
     }
+    this.recordActivity();
     if (this.startPromise) {
       return this.startPromise;
     }
+    if (!this.pausePromise && this.telemetryWatcher.isActive()) {
+      return;
+    }
 
-    this.startPromise = this.telemetryWatcher.start().catch((error: unknown) => {
-      this.startPromise = null;
-      throw error;
-    });
-    return this.startPromise;
+    const run = (async () => {
+      if (this.pausePromise) {
+        await this.pausePromise.catch(() => undefined);
+      }
+      if (this.closed) {
+        return;
+      }
+      await this.telemetryWatcher.start();
+      if (!this.closed && this.telemetryWatcher.isActive() && this.pausePromise === null) {
+        this.scheduleIdlePause();
+      }
+    })()
+      .catch((error: unknown) => {
+        if (this.startPromise === run) {
+          this.startPromise = null;
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (this.startPromise === run) {
+          this.startPromise = null;
+        }
+      });
+
+    this.startPromise = run;
+    return run;
   }
 
   private async ensureStarted(): Promise<void> {
-    if (!this.closed && !this.startPromise) {
-      await this.start();
-    } else if (this.startPromise) {
+    if (this.closed) {
+      return;
+    }
+    if (this.startPromise) {
       await this.startPromise;
+      return;
+    }
+    if (!this.telemetryWatcher.isActive() || this.pausePromise !== null) {
+      await this.start();
     }
   }
 
@@ -401,16 +546,14 @@ export class TelemetryService {
           const ingestPromise = this.historyLedger
             .ingestBridgeEvents(pollResult.newEvents)
             .catch((error: unknown) => {
-              process.stderr.write(
-                `[agy-vitals] HistoryLedger bridge ingest warning: ${String(error)}\n`,
-              );
+              safeLogStderr("HistoryLedger bridge ingest warning", String(error));
             });
           if (awaitIngest) {
             await ingestPromise;
           }
         }
       } catch (error: unknown) {
-        process.stderr.write(`[agy-vitals] StateBridge poll warning: ${String(error)}\n`);
+        safeLogStderr("StateBridge poll warning", String(error));
       }
     });
     this.bridgePollChain = run.catch(() => undefined);
@@ -422,137 +565,150 @@ export class TelemetryService {
    * fuses dual-source state, and atomically persists `< 32 KB` `health-snap.json`.
    */
   async getSnapshot(options: GetTelemetrySnapshotOptions = {}): Promise<TelemetrySnapshot> {
-    if (!this.closed) {
-      await this.ensureStarted();
-    }
-
-    await this.pollAndIngestBridgeEvents(false);
-
-    let uiPrefs: UiPrefs;
+    this.activeOperationCount += 1;
     try {
-      uiPrefs = await this.stateBridge.readUiPrefs();
-    } catch {
-      uiPrefs = buildFallbackUiPrefs();
-    }
-    const effectiveUiPrefs: UiPrefs =
-      this.explicitSilentThresholdMs !== undefined
-        ? { ...uiPrefs, silenceThresholdMs: this.explicitSilentThresholdMs }
-        : uiPrefs;
-
-    const snapshotCapturedAtMs = this.nowFn ? this.nowFn() : Date.now();
-    const lsConversations = await this.conversationClient.listConversations({
-      pageSize: MAX_ACTIVE_SESSIONS,
-      forceProbe: options.forceProbeLs,
-    });
-
-    const lsRunningIds = new Set<string>(
-      lsConversations
-        .filter((record) => record.runState === "RUN_STATE_RUNNING")
-        .map((record) => record.id),
-    );
-
-    const pinnedIds =
-      options.conversationId && options.conversationId.trim().length > 0
-        ? new Set<string>([options.conversationId.trim()])
-        : undefined;
-
-    const fsSessions = await this.telemetryWatcher.reconcileNow(
-      lsRunningIds,
-      this.explicitSilentThresholdMs === undefined
-        ? effectiveUiPrefs.silenceThresholdMs
-        : undefined,
-      pinnedIds,
-    );
-    const enrichedLs = await this.enrichChildConversations(
-      lsConversations,
-      fsSessions,
-      options.conversationId,
-    );
-
-    const activeSessionIds = new Set<string>(fsSessions.map((s) => s.conversationId));
-    const knownSubagentIds = new Set<string>();
-    for (const session of fsSessions) {
-      for (const sub of session.subagents) {
-        knownSubagentIds.add(sub.conversationId);
+      if (!this.closed) {
+        this.recordActivity();
+        await this.ensureStarted();
       }
-    }
-    for (const record of enrichedLs) {
-      if (record.parentConversationId) {
-        knownSubagentIds.add(record.id);
-      }
-    }
 
-    const nowMs = this.nowFn ? this.nowFn() : Date.now();
-    const shouldRefreshCatalog =
-      options.forceProbeLs === true ||
-      this.cachedSessionCatalog.length === 0 ||
-      nowMs - this.cachedSessionCatalogAtMs >= SESSION_CATALOG_CACHE_TTL_MS ||
-      (options.conversationId !== undefined &&
-        !this.cachedSessionCatalog.some((e) => e.conversationId === options.conversationId));
-    if (shouldRefreshCatalog) {
+      await this.pollAndIngestBridgeEvents(false);
+
+      let uiPrefs: UiPrefs;
       try {
-        this.cachedSessionCatalog = await scanSessionCatalog({
-          brainRoot: this.brainRoot,
-          activeSessionIds,
-          excludeSubagentIds: knownSubagentIds,
-        });
-        this.cachedSessionCatalogAtMs = nowMs;
+        uiPrefs = await this.stateBridge.readUiPrefs();
       } catch {
-        // Keep previous catalog cache fail-open.
+        uiPrefs = buildFallbackUiPrefs();
       }
-    }
+      const effectiveUiPrefs: UiPrefs =
+        this.explicitSilentThresholdMs !== undefined
+          ? { ...uiPrefs, silenceThresholdMs: this.explicitSilentThresholdMs }
+          : uiPrefs;
 
-    const conversationStatus = this.conversationClient.getStatus();
-    const recentEvents = this.stateBridge.getRecentEvents();
-    const fused = fuseTelemetryState({
-      fsSessions,
-      lsConversations: enrichedLs,
-      conversationStatus,
-      hookEvents: recentEvents,
-      focusedConversationId: options.conversationId,
-      focusSource: options.focusSource,
-      sessionCatalog: this.cachedSessionCatalog,
-      brainRoot: this.brainRoot,
-      ...(this.nowFn ? { generatedAt: new Date(this.nowFn()).toISOString() } : {}),
-    });
-
-    const diagnosed = await this.probeCoordinator.diagnoseSnapshot({
-      snapshot: fused,
-      hookEvents: recentEvents,
-      uiPrefs: effectiveUiPrefs,
-    });
-
-    try {
-      diagnosed.snapshot.escalation = await this.escalationManager.evaluateSnapshot(
-        diagnosed.snapshot,
-        effectiveUiPrefs,
-      );
-    } catch (error: unknown) {
-      process.stderr.write(`[agy-vitals] Escalation evaluation warning: ${String(error)}\n`);
-    }
-
-    diagnosed.snapshot.uiPrefs = uiPrefs;
-    this.latestSnapshot = diagnosed.snapshot;
-    void this.historyLedger
-      .ingestSnapshotTasks(diagnosed.snapshot.tasks, snapshotCapturedAtMs)
-      .catch((error: unknown) => {
-        process.stderr.write(`[agy-vitals] HistoryLedger task ingest warning: ${String(error)}\n`);
+      const snapshotCapturedAtMs = this.nowFn ? this.nowFn() : Date.now();
+      const lsConversations = await this.conversationClient.listConversations({
+        pageSize: MAX_ACTIVE_SESSIONS,
+        forceProbe: options.forceProbeLs,
       });
 
-    try {
-      const compactHealth = buildCompactHealthSnapshot(diagnosed.snapshot, diagnosed.unreadAlerts);
-      await this.stateBridge.writeHealthSnapshot(compactHealth);
-    } catch (error: unknown) {
-      process.stderr.write(`[agy-vitals] Health snapshot write warning: ${String(error)}\n`);
-    }
+      const lsRunningIds = new Set<string>(
+        lsConversations
+          .filter((record) => record.runState === "RUN_STATE_RUNNING")
+          .map((record) => record.id),
+      );
 
-    return diagnosed.snapshot;
+      const pinnedIds =
+        options.conversationId && options.conversationId.trim().length > 0
+          ? new Set<string>([options.conversationId.trim()])
+          : undefined;
+
+      const fsSessions = await this.telemetryWatcher.reconcileNow(
+        lsRunningIds,
+        this.explicitSilentThresholdMs === undefined
+          ? effectiveUiPrefs.silenceThresholdMs
+          : undefined,
+        pinnedIds,
+      );
+      const enrichedLs = await this.enrichChildConversations(
+        lsConversations,
+        fsSessions,
+        options.conversationId,
+      );
+
+      const activeSessionIds = new Set<string>(fsSessions.map((s) => s.conversationId));
+      const knownSubagentIds = new Set<string>();
+      for (const session of fsSessions) {
+        for (const sub of session.subagents) {
+          knownSubagentIds.add(sub.conversationId);
+        }
+      }
+      for (const record of enrichedLs) {
+        if (record.parentConversationId) {
+          knownSubagentIds.add(record.id);
+        }
+      }
+
+      const nowMs = this.nowFn ? this.nowFn() : Date.now();
+      const shouldRefreshCatalog =
+        options.forceProbeLs === true ||
+        this.cachedSessionCatalog.length === 0 ||
+        nowMs - this.cachedSessionCatalogAtMs >= SESSION_CATALOG_CACHE_TTL_MS ||
+        (options.conversationId !== undefined &&
+          !this.cachedSessionCatalog.some((e) => e.conversationId === options.conversationId));
+      if (shouldRefreshCatalog) {
+        try {
+          this.cachedSessionCatalog = await scanSessionCatalog({
+            brainRoot: this.brainRoot,
+            activeSessionIds,
+            excludeSubagentIds: knownSubagentIds,
+          });
+          this.cachedSessionCatalogAtMs = nowMs;
+        } catch {
+          // Keep previous catalog cache fail-open.
+        }
+      }
+
+      const conversationStatus = this.conversationClient.getStatus();
+      const recentEvents = this.stateBridge.getRecentEvents();
+      const fused = fuseTelemetryState({
+        fsSessions,
+        lsConversations: enrichedLs,
+        conversationStatus,
+        hookEvents: recentEvents,
+        focusedConversationId: options.conversationId,
+        focusSource: options.focusSource,
+        sessionCatalog: this.cachedSessionCatalog,
+        brainRoot: this.brainRoot,
+        ...(this.nowFn ? { generatedAt: new Date(this.nowFn()).toISOString() } : {}),
+      });
+
+      const diagnosed = await this.probeCoordinator.diagnoseSnapshot({
+        snapshot: fused,
+        hookEvents: recentEvents,
+        uiPrefs: effectiveUiPrefs,
+      });
+
+      try {
+        diagnosed.snapshot.escalation = await this.escalationManager.evaluateSnapshot(
+          diagnosed.snapshot,
+          effectiveUiPrefs,
+        );
+      } catch (error: unknown) {
+        safeLogStderr("Escalation evaluation warning", String(error));
+      }
+
+      diagnosed.snapshot.uiPrefs = uiPrefs;
+      this.latestSnapshot = diagnosed.snapshot;
+      void this.historyLedger
+        .ingestSnapshotTasks(diagnosed.snapshot.tasks, snapshotCapturedAtMs)
+        .catch((error: unknown) => {
+          safeLogStderr("HistoryLedger task ingest warning", String(error));
+        });
+
+      try {
+        const compactHealth = buildCompactHealthSnapshot(
+          diagnosed.snapshot,
+          diagnosed.unreadAlerts,
+        );
+        await this.stateBridge.writeHealthSnapshot(compactHealth);
+      } catch (error: unknown) {
+        safeLogStderr("Health snapshot write warning", String(error));
+      }
+
+      return diagnosed.snapshot;
+    } finally {
+      this.activeOperationCount = Math.max(0, this.activeOperationCount - 1);
+      if (!this.closed) {
+        this.recordActivity();
+      }
+    }
   }
 
   /**
    * Reads normalized UI and diagnostics preferences from `${PLUGIN_DATA}/ui-prefs.json`.
    */
   getUiPrefs(): Promise<UiPrefs> {
+    this.touchActivityIfActive();
     return this.stateBridge.readUiPrefs();
   }
 
@@ -564,6 +720,7 @@ export class TelemetryService {
     patch: UiPrefsPatch,
     options?: { resetToDefaults?: boolean },
   ): Promise<UiPrefs> {
+    this.touchActivityIfActive();
     const updated = await this.stateBridge.writeUiPrefs(patch, options);
     if (this.explicitSilentThresholdMs === undefined) {
       this.telemetryWatcher.setSilentThresholdMs(updated.silenceThresholdMs);
@@ -578,6 +735,7 @@ export class TelemetryService {
    * Reads a bounded `< 64 KB` log tail window strictly contained inside `brainRoot`.
    */
   readLogTail(request: LogTailRequest): Promise<LogTailResponse> {
+    this.touchActivityIfActive();
     return readLogTailWindow({
       brainRoot: this.brainRoot,
       request,
@@ -588,6 +746,7 @@ export class TelemetryService {
    * Executes the 5-guard process tree termination flow against authoritative server snapshot state.
    */
   async killProcessTree(request: RescueKillTreeRequest): Promise<RescueKillTreeResult> {
+    this.touchActivityIfActive();
     let snapshot = this.latestSnapshot;
     if (!snapshot) {
       snapshot = await this.getSnapshot({ conversationId: request.conversationId });
@@ -604,7 +763,7 @@ export class TelemetryService {
     try {
       await this.historyLedger.recordRescueOutcome(request, task, result);
     } catch (error: unknown) {
-      process.stderr.write(`[agy-vitals] HistoryLedger rescue outcome warning: ${String(error)}\n`);
+      safeLogStderr("HistoryLedger rescue outcome warning", String(error));
     }
     return result;
   }
@@ -617,6 +776,7 @@ export class TelemetryService {
     request: AnalyticsQueryRequest = {},
     metaConversationId?: string,
   ): Promise<AnalyticsQueryResult> {
+    this.touchActivityIfActive();
     // Poll incremental PreToolUse bridge events so manual refresh in InsightsView reflects
     // newly emitted hook events even while background `vitals_list_tasks` polling is paused.
     if (!this.closed) {
@@ -702,6 +862,7 @@ export class TelemetryService {
    * `${PLUGIN_DATA}/rescue-audit.jsonl` untouched.
    */
   clearAnalytics(): Promise<AnalyticsClearResult> {
+    this.touchActivityIfActive();
     return this.historyLedger.clear();
   }
 
@@ -719,6 +880,7 @@ export class TelemetryService {
    * Lists built-in read-only rules, persisted custom rule packs, conflicts, and strict governance state.
    */
   async listRules(): Promise<RulesListSnapshot> {
+    this.touchActivityIfActive();
     const strictMode = await this.readGovernanceStrictMode();
     return this.rulePackStore.listRulesSnapshot(strictMode);
   }
@@ -727,6 +889,7 @@ export class TelemetryService {
    * Validates and atomically persists a declarative rule pack, returning overwrite preview when needed.
    */
   saveRulePack(input: SaveRulePackInput): Promise<SaveRulePackResult> {
+    this.touchActivityIfActive();
     return this.rulePackStore.saveRulePack(input);
   }
 
@@ -734,6 +897,7 @@ export class TelemetryService {
    * Inserts or updates a single rule inside the personal `local-custom` rule pack.
    */
   saveLocalRule(input: SaveLocalRuleInput): Promise<SaveLocalRuleResult> {
+    this.touchActivityIfActive();
     return this.rulePackStore.saveLocalRule(input);
   }
 
@@ -741,6 +905,7 @@ export class TelemetryService {
    * Enables or disables a custom rule pack or single rule and recompiles `active-rules.json`.
    */
   toggleRule(input: ToggleRuleInput): Promise<ToggleRuleResult> {
+    this.touchActivityIfActive();
     return this.rulePackStore.toggleRule(input);
   }
 
@@ -748,6 +913,7 @@ export class TelemetryService {
    * Deletes a custom rule pack or single rule and recompiles `active-rules.json`.
    */
   deleteRule(input: DeleteRuleInput): Promise<DeleteRuleResult> {
+    this.touchActivityIfActive();
     return this.rulePackStore.deleteRule(input);
   }
 
@@ -755,6 +921,7 @@ export class TelemetryService {
    * Runs a zero-side-effect Dry-Run evaluation of a sample command against persisted packs and optional draft rule.
    */
   async testRules(input: TestRulesInput): Promise<TestRulesResult> {
+    this.touchActivityIfActive();
     const strictMode = input.strictMode ?? (await this.readGovernanceStrictMode());
     return this.rulePackStore.testRules({
       ...input,
@@ -766,6 +933,7 @@ export class TelemetryService {
    * Persists a frontend Auto-Escalate outcome (`"sent"` or `"cancelled"`) to `escalate-state.json`.
    */
   async recordEscalation(request: RecordEscalationRequest): Promise<RecordEscalationResult> {
+    this.touchActivityIfActive();
     let uiPrefs: UiPrefs;
     try {
       uiPrefs = await this.stateBridge.readUiPrefs();
@@ -779,6 +947,7 @@ export class TelemetryService {
    * Resets persisted Auto-Escalate circuit breaker state for one session or all sessions.
    */
   resetEscalation(conversationId?: string): Promise<ResetEscalationResult> {
+    this.touchActivityIfActive();
     return this.escalationManager.resetEscalation(conversationId);
   }
 
@@ -789,6 +958,7 @@ export class TelemetryService {
     request?: ModelDiagnosticsRequest,
     metaConversationId?: string,
   ): Promise<ModelDiagnosticsEnvelope> {
+    this.touchActivityIfActive();
     const targetConversationId = request?.conversationId?.trim() || metaConversationId?.trim();
     const snapshot = await this.getSnapshot({
       surface: "inline",
@@ -806,11 +976,20 @@ export class TelemetryService {
    * Bypasses retry cooldown to probe ConversationService connectivity and returns a fresh snapshot.
    */
   async retryConversation(options: GetTelemetrySnapshotOptions = {}): Promise<TelemetrySnapshot> {
-    if (!this.closed) {
-      await this.ensureStarted();
+    this.activeOperationCount += 1;
+    try {
+      if (!this.closed) {
+        this.recordActivity();
+        await this.ensureStarted();
+      }
+      await this.conversationClient.retryConnection();
+      return await this.getSnapshot(options);
+    } finally {
+      this.activeOperationCount = Math.max(0, this.activeOperationCount - 1);
+      if (!this.closed) {
+        this.recordActivity();
+      }
     }
-    await this.conversationClient.retryConnection();
-    return this.getSnapshot(options);
   }
 
   /**
@@ -822,7 +1001,15 @@ export class TelemetryService {
     }
 
     this.closed = true;
+    this.clearIdleTimer();
     this.closePromise = (async () => {
+      if (this.pausePromise) {
+        try {
+          await this.pausePromise;
+        } catch {
+          // Ignore pause failures while tearing down.
+        }
+      }
       if (this.startPromise) {
         try {
           await this.startPromise;

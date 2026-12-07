@@ -48,6 +48,12 @@ function makeSession(overrides: Partial<FsSessionTelemetry> = {}): FsSessionTele
     tasks: overrides.tasks ?? [],
     subagents: overrides.subagents ?? [],
     hasPendingApproval: overrides.hasPendingApproval ?? false,
+    ...(overrides.resolvedStepIndices !== undefined
+      ? { resolvedStepIndices: overrides.resolvedStepIndices }
+      : {}),
+    ...(overrides.pendingRunCommands !== undefined
+      ? { pendingRunCommands: overrides.pendingRunCommands }
+      : {}),
   };
 }
 
@@ -620,5 +626,355 @@ describe("fuseTelemetryState", () => {
     expect(pinnedSnapshot.focusedConversationId).toBe("conv-demo");
     expect(pinnedSnapshot.focusSource).toBe("pinned");
     expect(pinnedSnapshot.sessions.map((s) => s.conversationId)).toEqual(["conv-demo"]);
+  });
+
+  it("synthesizes NEEDS_APPROVAL tasks for dangling run_command PreToolUse across ask, bypassSandbox, and waitMsBeforeAsync thresholds", () => {
+    const baseSession = makeSession({
+      conversationId: "conv-dangling",
+      pendingRunCommands: [
+        {
+          stepIndex: 12,
+          title: "Transcript bypass command",
+          commandLine: "npm run deploy-check",
+          bypassSandbox: true,
+        },
+      ],
+    });
+
+    const preTs = "2026-12-05T10:00:00.000Z";
+    const baseEvents: BridgeEvent[] = [
+      // ask -> 0ms immediate
+      {
+        schemaVersion: 1,
+        ts: preTs,
+        hookEventName: "PreToolUse",
+        conversationId: "conv-dangling",
+        stepIdx: 10,
+        toolCallId: "tc-ask",
+        toolName: "run_command",
+        commandPreview: "Start-Process worker.exe",
+        decision: "ask",
+      },
+      // bypassSandbox: true in hook -> 2,000ms
+      {
+        schemaVersion: 1,
+        ts: preTs,
+        hookEventName: "PreToolUse",
+        conversationId: "conv-dangling",
+        stepIdx: 11,
+        toolCallId: "tc-bypass-hook",
+        toolName: "run_command",
+        commandPreview: "curl https://api.example.com",
+        decision: "allow",
+        bypassSandbox: true,
+      },
+      // bypassSandbox: true via transcript pendingRunCommands -> 2,000ms
+      {
+        schemaVersion: 1,
+        ts: preTs,
+        hookEventName: "PreToolUse",
+        conversationId: "conv-dangling",
+        stepIdx: 12,
+        toolCallId: "tc-bypass-transcript",
+        toolName: "run_command",
+        commandPreview: "npm run deploy-check",
+        decision: "allow",
+      },
+      // WaitMsBeforeAsync: 500 -> max(8000, min(500, 10000) + 4000) = 8,000ms
+      {
+        schemaVersion: 1,
+        ts: preTs,
+        hookEventName: "PreToolUse",
+        conversationId: "conv-dangling",
+        stepIdx: 13,
+        toolCallId: "tc-fast-bg",
+        toolName: "run_command",
+        commandPreview: "npm run dev",
+        decision: "allow",
+        waitMsBeforeAsync: 500,
+      },
+      // WaitMsBeforeAsync: 10000 -> max(8000, min(10000, 10000) + 4000) = 14,000ms
+      {
+        schemaVersion: 1,
+        ts: preTs,
+        hookEventName: "PreToolUse",
+        conversationId: "conv-dangling",
+        stepIdx: 14,
+        toolCallId: "tc-sync-10s",
+        toolName: "run_command",
+        commandPreview: "npm test",
+        decision: "allow",
+        waitMsBeforeAsync: 10_000,
+      },
+    ];
+
+    // t = +0ms: only decision="ask" triggers immediately
+    const snap0 = fuseTelemetryState({
+      fsSessions: [baseSession],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      hookEvents: baseEvents,
+      generatedAt: "2026-12-05T10:00:00.000Z",
+    });
+    expect(snap0.tasks.map((t) => t.taskStepIndex)).toEqual([10]);
+    expect(snap0.tasks[0]?.status).toBe("pending");
+    expect(snap0.tasks[0]?.isApprovalPending).toBe(true);
+    expect(snap0.sessions[0]?.hasPendingApproval).toBe(true);
+
+    // t = +2,000ms: step 11 (hook bypass) and step 12 (transcript bypass) also trigger
+    const snap2s = fuseTelemetryState({
+      fsSessions: [baseSession],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      hookEvents: baseEvents,
+      generatedAt: "2026-12-05T10:00:02.000Z",
+    });
+    expect(snap2s.tasks.map((t) => t.taskStepIndex).sort((a, b) => a - b)).toEqual([10, 11, 12]);
+    expect(snap2s.tasks.find((t) => t.taskStepIndex === 12)?.title).toBe(
+      "Transcript bypass command",
+    );
+
+    // t = +6,100ms (normal Windows background startup window): step 13 (500ms) and step 14 (10s) must NOT false-positive
+    const snap6100ms = fuseTelemetryState({
+      fsSessions: [baseSession],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      hookEvents: baseEvents,
+      generatedAt: "2026-12-05T10:00:06.100Z",
+    });
+    expect(snap6100ms.tasks.map((t) => t.taskStepIndex).sort((a, b) => a - b)).toEqual([
+      10, 11, 12,
+    ]);
+
+    // t = +8,000ms: step 13 (waitMs=500 -> 8s) triggers, step 14 (waitMs=10s -> 14s) does NOT
+    const snap8s = fuseTelemetryState({
+      fsSessions: [baseSession],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      hookEvents: baseEvents,
+      generatedAt: "2026-12-05T10:00:08.000Z",
+    });
+    expect(snap8s.tasks.map((t) => t.taskStepIndex).sort((a, b) => a - b)).toEqual([
+      10, 11, 12, 13,
+    ]);
+
+    // t = +10,200ms (normal 10s sync command still returning): step 14 must NOT false-positive
+    const snap10s = fuseTelemetryState({
+      fsSessions: [baseSession],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      hookEvents: baseEvents,
+      generatedAt: "2026-12-05T10:00:10.200Z",
+    });
+    expect(snap10s.tasks.find((t) => t.taskStepIndex === 14)).toBeUndefined();
+
+    // t = +14,000ms: step 14 triggers
+    const snap14s = fuseTelemetryState({
+      fsSessions: [baseSession],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      hookEvents: baseEvents,
+      generatedAt: "2026-12-05T10:00:14.000Z",
+    });
+    expect(snap14s.tasks.map((t) => t.taskStepIndex).sort((a, b) => a - b)).toEqual([
+      10, 11, 12, 13, 14,
+    ]);
+  });
+
+  it("clears dangling PreToolUse on PostToolUse, SessionStart/PreInvocation, real task, resolvedStepIndices, deny, and 30m TTL without clearing parallel sibling PreToolUse", () => {
+    const preTs = "2026-12-05T10:00:00.000Z";
+    const session = makeSession({
+      conversationId: "conv-clear",
+      tasks: [
+        makeTask({
+          conversationId: "conv-clear",
+          taskStepIndex: 23,
+          status: "running",
+        }),
+      ],
+      resolvedStepIndices: [24],
+    });
+
+    const events: BridgeEvent[] = [
+      // 20: cleared by matching PostToolUse (toolCallId)
+      {
+        schemaVersion: 1,
+        ts: preTs,
+        hookEventName: "PreToolUse",
+        conversationId: "conv-clear",
+        stepIdx: 20,
+        toolCallId: "tc-20",
+        toolName: "run_command",
+        decision: "ask",
+      },
+      {
+        schemaVersion: 1,
+        ts: "2026-12-05T10:00:01.000Z",
+        hookEventName: "PostToolUse",
+        conversationId: "conv-clear",
+        toolCallId: "tc-20",
+        toolName: "run_command",
+      },
+      // 21: cleared by matching PostToolUse (same stepIdx, ts >= pre.ts)
+      {
+        schemaVersion: 1,
+        ts: preTs,
+        hookEventName: "PreToolUse",
+        conversationId: "conv-clear",
+        stepIdx: 21,
+        toolName: "run_command",
+        decision: "ask",
+      },
+      {
+        schemaVersion: 1,
+        ts: "2026-12-05T10:00:02.000Z",
+        hookEventName: "PostToolUse",
+        conversationId: "conv-clear",
+        stepIdx: 21,
+        toolName: "run_command",
+      },
+      // 22: cleared by subsequent PreInvocation (after pre.ts)
+      {
+        schemaVersion: 1,
+        ts: preTs,
+        hookEventName: "PreToolUse",
+        conversationId: "conv-clear",
+        stepIdx: 22,
+        toolName: "run_command",
+        decision: "ask",
+      },
+      // 23: cleared by existing task in fsSession.tasks
+      {
+        schemaVersion: 1,
+        ts: preTs,
+        hookEventName: "PreToolUse",
+        conversationId: "conv-clear",
+        stepIdx: 23,
+        toolName: "run_command",
+        decision: "ask",
+      },
+      // 24: cleared solely by resolvedStepIndices (placed after PreInvocation at +5s)
+      {
+        schemaVersion: 1,
+        ts: "2026-12-05T10:00:06.800Z",
+        hookEventName: "PreToolUse",
+        conversationId: "conv-clear",
+        stepIdx: 24,
+        toolName: "run_command",
+        decision: "ask",
+      },
+      // 25: ignored because decision === "deny"
+      {
+        schemaVersion: 1,
+        ts: preTs,
+        hookEventName: "PreToolUse",
+        conversationId: "conv-clear",
+        stepIdx: 25,
+        toolName: "run_command",
+        decision: "deny",
+      },
+      // PreInvocation at +5s clears 22, NOT 26/27 which happen after it
+      {
+        schemaVersion: 1,
+        ts: "2026-12-05T10:00:05.000Z",
+        hookEventName: "PreInvocation",
+        conversationId: "conv-clear",
+      },
+      // 26 & 27: parallel sibling PreToolUse calls in the same turn (must BOTH survive!)
+      {
+        schemaVersion: 1,
+        ts: "2026-12-05T10:00:06.000Z",
+        hookEventName: "PreToolUse",
+        conversationId: "conv-clear",
+        stepIdx: 26,
+        toolCallId: "tc-26",
+        toolName: "run_command",
+        commandPreview: "npm run lint",
+        decision: "force_ask",
+      },
+      {
+        schemaVersion: 1,
+        ts: "2026-12-05T10:00:06.500Z",
+        hookEventName: "PreToolUse",
+        conversationId: "conv-clear",
+        stepIdx: 27,
+        toolCallId: "tc-27",
+        toolName: "run_command",
+        commandPreview: "npm test",
+        decision: "ask",
+      },
+    ];
+
+    const snap = fuseTelemetryState({
+      fsSessions: [session],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      hookEvents: events,
+      generatedAt: "2026-12-05T10:00:15.000Z",
+    });
+
+    // Only real task 23 plus parallel dangling siblings 26 and 27 should exist.
+    expect(snap.tasks.map((t) => t.taskStepIndex).sort((a, b) => a - b)).toEqual([23, 26, 27]);
+    expect(snap.tasks.find((t) => t.taskStepIndex === 26)?.isApprovalPending).toBe(true);
+    expect(snap.tasks.find((t) => t.taskStepIndex === 27)?.isApprovalPending).toBe(true);
+
+    // Beyond 30m TTL (1,800,000 ms), dangling PreToolUse expires automatically.
+    const expiredSnap = fuseTelemetryState({
+      fsSessions: [session],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      hookEvents: events,
+      generatedAt: "2026-12-05T10:31:00.000Z",
+    });
+    expect(expiredSnap.tasks.map((t) => t.taskStepIndex)).toEqual([23]);
+    expect(expiredSnap.sessions[0]?.hasPendingApproval).toBeUndefined();
+  });
+
+  it("discovers registered subagents without brain subdirectories yet when they have dangling PreToolUse and propagates lineage approval", () => {
+    const rootSession = makeSession({
+      conversationId: "root-conv-1",
+      sessionTitle: "Parent Root",
+      subagents: [
+        {
+          conversationId: "sub-early-1",
+          typeName: "worker",
+          role: "Early Subagent",
+          state: "SUBAGENT_STATE_ALIVE",
+          workspaceUris: ["file:///f:/neiproj/agy-vitals"],
+        },
+      ],
+    });
+
+    const snapshot = fuseTelemetryState({
+      fsSessions: [rootSession],
+      lsConversations: [],
+      conversationStatus: FS_ONLY_STATUS,
+      hookEvents: [
+        {
+          schemaVersion: 1,
+          ts: "2026-12-05T10:00:00.000Z",
+          hookEventName: "PreToolUse",
+          conversationId: "sub-early-1",
+          stepIdx: 3,
+          toolCallId: "tc-sub-3",
+          toolName: "run_command",
+          commandPreview: "npm run migrate",
+          decision: "allow",
+          bypassSandbox: true,
+        },
+      ],
+      generatedAt: "2026-12-05T10:00:03.000Z",
+    });
+
+    const subSession = snapshot.sessions.find((s) => s.conversationId === "sub-early-1");
+    expect(subSession).toBeDefined();
+    expect(subSession?.parentConversationId).toBe("root-conv-1");
+    expect(subSession?.hasPendingApproval).toBe(true);
+    expect(subSession?.tasks).toHaveLength(1);
+    expect(subSession?.tasks[0]?.taskKey).toBe("sub-early-1/task-3");
+    expect(subSession?.tasks[0]?.status).toBe("pending");
+    expect(subSession?.tasks[0]?.isApprovalPending).toBe(true);
+    expect(subSession?.tasks[0]?.parentConversationId).toBe("root-conv-1");
+    expect(snapshot.focusedSessionIds).toContain("sub-early-1");
   });
 });

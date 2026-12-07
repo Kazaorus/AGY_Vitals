@@ -1010,7 +1010,8 @@ describe("Phase 9 Analytics & HistoryLedger E2E (FS-Only Mode)", () => {
     const currentAnalytics = currentAnalyticsRes.structuredContent as AnalyticsQueryResult;
     expect(currentAnalytics.scope).toBe("current");
     expect(currentAnalytics.resolvedConversationId).toBe(CONV_ID);
-    expect(currentAnalytics.kpi.totalTasks).toBe(4);
+    // Transient pending approval-gate tasks are excluded from HistoryLedger persistence.
+    expect(currentAnalytics.kpi.totalTasks).toBe(3);
     expect(currentAnalytics.kpi.doneCount).toBe(1);
     expect(currentAnalytics.kpi.failedCount).toBe(2);
     expect(currentAnalytics.kpi.governanceBlocksTotal).toBe(2);
@@ -1029,7 +1030,7 @@ describe("Phase 9 Analytics & HistoryLedger E2E (FS-Only Mode)", () => {
     );
     const allAnalytics = allAnalyticsRes.structuredContent as AnalyticsQueryResult;
     expect(allAnalytics.scope).toBe("all");
-    expect(allAnalytics.kpi.totalTasks).toBe(5);
+    expect(allAnalytics.kpi.totalTasks).toBe(4);
     expect(allAnalytics.kpi.doneCount).toBe(2);
     expect(allAnalytics.kpi.failedCount).toBe(2);
 

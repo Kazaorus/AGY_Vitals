@@ -9,6 +9,7 @@ import {
   redactLogForCopy,
 } from "../../shared/index";
 import { type RenameFn, type SleepFn, writeTextAtomic } from "../bridge/atomic-fs";
+import { safeLogStderr } from "../safe-stderr";
 
 export interface RescueAuditLogOptions {
   dataDir: string;
@@ -73,7 +74,7 @@ export class RescueAuditLog {
         await this.rotateIfNeeded();
         return true;
       } catch (error: unknown) {
-        process.stderr.write(`[agy-vitals] RescueAuditLog write warning: ${String(error)}\n`);
+        safeLogStderr("RescueAuditLog write warning", String(error));
         return false;
       }
     });

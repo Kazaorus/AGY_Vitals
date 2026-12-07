@@ -6,11 +6,18 @@ import {
   type ConversationRecord,
   type ConversationRunState,
   type ConversationServiceStatus,
+  DANGLING_PRETOOL_BYPASS_GRACE_MS,
+  DANGLING_PRETOOL_DEFAULT_WAIT_MS,
+  DANGLING_PRETOOL_MAX_AGE_MS,
+  DANGLING_PRETOOL_MAX_WAIT_MS,
+  DANGLING_PRETOOL_MIN_WAIT_MS,
+  DANGLING_PRETOOL_WAIT_BUFFER_MS,
   type DualSourceDiscrepancy,
   type DualSourceStatus,
   type FsSessionTelemetry,
   type FsTaskTelemetry,
   MAX_ACTIVE_SESSIONS,
+  type PendingRunCommandSummary,
   type SessionCatalogEntry,
   type SessionFocusSource,
   type SubagentSummary,
@@ -285,6 +292,117 @@ function correlateHookEventsForSession(
   return results;
 }
 
+function synthesizeDanglingApprovalTasks(
+  conversationId: string,
+  fsSession: FsSessionTelemetry,
+  sessionEvents: readonly BridgeEvent[],
+  nowMs: number,
+): FsTaskTelemetry[] {
+  if (sessionEvents.length === 0 || nowMs <= 0) {
+    return [];
+  }
+
+  const latestPreByStep = new Map<number, BridgeEvent>();
+  for (const event of sessionEvents) {
+    if (
+      event.hookEventName === "PreToolUse" &&
+      event.toolName === "run_command" &&
+      typeof event.stepIdx === "number" &&
+      Number.isFinite(event.stepIdx)
+    ) {
+      latestPreByStep.set(event.stepIdx, event);
+    }
+  }
+  if (latestPreByStep.size === 0) {
+    return [];
+  }
+
+  const existingTaskSteps = new Set<number>(fsSession.tasks.map((task) => task.taskStepIndex));
+  const resolvedSteps = new Set<number>(fsSession.resolvedStepIndices ?? []);
+  const pendingByStep = new Map<number, PendingRunCommandSummary>();
+  for (const pending of fsSession.pendingRunCommands ?? []) {
+    pendingByStep.set(pending.stepIndex, pending);
+  }
+
+  const synthesized: FsTaskTelemetry[] = [];
+
+  for (const [stepIdx, pre] of latestPreByStep.entries()) {
+    if (pre.decision === "deny") {
+      continue;
+    }
+
+    const preTsMs = parseTimestampMs(pre.ts);
+    if (preTsMs <= 0 || nowMs < preTsMs || nowMs - preTsMs > DANGLING_PRETOOL_MAX_AGE_MS) {
+      continue;
+    }
+
+    if (existingTaskSteps.has(stepIdx) || resolvedSteps.has(stepIdx)) {
+      continue;
+    }
+
+    let clearedByLaterEvent = false;
+    for (const ev of sessionEvents) {
+      const evTsMs = parseTimestampMs(ev.ts);
+      if (ev.hookEventName === "PostToolUse") {
+        const matchesToolCall =
+          ev.toolCallId !== undefined &&
+          pre.toolCallId !== undefined &&
+          ev.toolCallId === pre.toolCallId;
+        const matchesStep = ev.stepIdx === stepIdx && evTsMs >= preTsMs;
+        if (matchesToolCall || matchesStep) {
+          clearedByLaterEvent = true;
+          break;
+        }
+      } else if (
+        (ev.hookEventName === "SessionStart" || ev.hookEventName === "PreInvocation") &&
+        evTsMs > preTsMs
+      ) {
+        clearedByLaterEvent = true;
+        break;
+      }
+    }
+    if (clearedByLaterEvent) {
+      continue;
+    }
+
+    const transcriptPending = pendingByStep.get(stepIdx);
+    const thresholdMs =
+      pre.decision === "ask" || pre.decision === "force_ask"
+        ? 0
+        : pre.bypassSandbox === true || transcriptPending?.bypassSandbox === true
+          ? DANGLING_PRETOOL_BYPASS_GRACE_MS
+          : Math.max(
+              DANGLING_PRETOOL_MIN_WAIT_MS,
+              Math.min(
+                pre.waitMsBeforeAsync ?? DANGLING_PRETOOL_DEFAULT_WAIT_MS,
+                DANGLING_PRETOOL_MAX_WAIT_MS,
+              ) + DANGLING_PRETOOL_WAIT_BUFFER_MS,
+            );
+
+    if (nowMs - preTsMs < thresholdMs) {
+      continue;
+    }
+
+    synthesized.push({
+      taskKey: `${conversationId}/task-${stepIdx}`,
+      conversationId,
+      taskStepIndex: stepIdx,
+      taskKind: "shell",
+      title: transcriptPending?.title || pre.commandPreview || "run_command",
+      commandLine: pre.commandPreview ?? transcriptPending?.commandLine,
+      startedAt: pre.ts,
+      status: "pending",
+      isApprovalPending: true,
+      logExists: false,
+      logBytes: 0,
+      quietDurationMs: Math.max(0, nowMs - preTsMs),
+      recentBytesPerSec: 0,
+    });
+  }
+
+  return synthesized;
+}
+
 function getTaskSortGroup(task: TelemetryTask): number {
   if (task.dualSource.hasDiscrepancy) {
     return 0;
@@ -403,7 +521,38 @@ export function fuseTelemetryState(input: FuseTelemetryInput): TelemetrySnapshot
     }
   }
 
+  const nowMs = parseTimestampMs(generatedAt);
   const allConversationIds = new Set<string>([...fsById.keys(), ...lsById.keys()]);
+  const earlySubagentSynthesized = new Map<string, FsTaskTelemetry[]>();
+  for (const subagentId of parentBySubagentId.keys()) {
+    if (allConversationIds.has(subagentId)) {
+      continue;
+    }
+    const subEvents = eventsByConversation.get(subagentId);
+    if (!subEvents || subEvents.length === 0) {
+      continue;
+    }
+    const emptyFsSession: FsSessionTelemetry = {
+      conversationId: subagentId,
+      brainDir: "",
+      lastActivityAt: generatedAt,
+      undeliveredCount: 0,
+      tasks: [],
+      subagents: [],
+      hasPendingApproval: false,
+    };
+    const synthesized = synthesizeDanglingApprovalTasks(
+      subagentId,
+      emptyFsSession,
+      subEvents,
+      nowMs,
+    );
+    if (synthesized.length > 0) {
+      earlySubagentSynthesized.set(subagentId, synthesized);
+      allConversationIds.add(subagentId);
+    }
+  }
+
   const directWorkspaceByConv = new Map<string, string>();
   for (const conversationId of allConversationIds) {
     const fsSession = fsById.get(conversationId);
@@ -428,15 +577,47 @@ export function fuseTelemetryState(input: FuseTelemetryInput): TelemetrySnapshot
 
   for (const conversationId of allConversationIds) {
     const lsRecord = lsById.get(conversationId);
-    const fsSession: FsSessionTelemetry = fsById.get(conversationId) ?? {
+    const earlyTasks = earlySubagentSynthesized.get(conversationId);
+    let earlyLatestTs: string | undefined;
+    if (earlyTasks && earlyTasks.length > 0) {
+      let bestMs = 0;
+      for (const task of earlyTasks) {
+        const ms = parseTimestampMs(task.startedAt);
+        if (ms > bestMs) {
+          bestMs = ms;
+          earlyLatestTs = task.startedAt;
+        }
+      }
+    }
+
+    const baseFsSession: FsSessionTelemetry = fsById.get(conversationId) ?? {
       conversationId,
       brainDir: "",
-      lastActivityAt: lsRecord?.updateTime ?? lsRecord?.createTime ?? generatedAt,
+      lastActivityAt: lsRecord?.updateTime ?? lsRecord?.createTime ?? earlyLatestTs ?? generatedAt,
       undeliveredCount: 0,
       tasks: [],
       subagents: [],
       hasPendingApproval: false,
     };
+
+    const sessionEvents = eventsByConversation.get(conversationId) ?? [];
+    const synthesizedTasks =
+      earlyTasks ??
+      synthesizeDanglingApprovalTasks(conversationId, baseFsSession, sessionEvents, nowMs);
+    const sessionTasks =
+      synthesizedTasks.length > 0
+        ? [...baseFsSession.tasks, ...synthesizedTasks]
+        : baseFsSession.tasks;
+    const sessionHasPendingApproval =
+      baseFsSession.hasPendingApproval || synthesizedTasks.length > 0;
+    const fsSession: FsSessionTelemetry =
+      synthesizedTasks.length > 0
+        ? {
+            ...baseFsSession,
+            tasks: sessionTasks,
+            hasPendingApproval: sessionHasPendingApproval,
+          }
+        : baseFsSession;
 
     const lsRunState = lsRecord?.runState;
     const parentConversationId =
@@ -459,10 +640,7 @@ export function fuseTelemetryState(input: FuseTelemetryInput): TelemetrySnapshot
       (rootConversationId ? directWorkspaceByConv.get(rootConversationId) : undefined);
     const sessionHasActiveTasks = fsSession.tasks.some((task) => isTaskActive(task.status));
 
-    const hookCorrelations = correlateHookEventsForSession(
-      fsSession.tasks,
-      eventsByConversation.get(conversationId) ?? [],
-    );
+    const hookCorrelations = correlateHookEventsForSession(fsSession.tasks, sessionEvents);
 
     const lastActivityMs = Math.max(
       parseTimestampMs(fsSession.lastActivityAt),

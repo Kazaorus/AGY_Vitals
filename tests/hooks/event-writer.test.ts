@@ -226,6 +226,164 @@ describe("buildMinimalBridgeEvent", () => {
     expect(postIgnoredRule?.matchedRuleId).toBeUndefined();
     expect(isBridgeEvent(postIgnoredRule)).toBe(true);
   });
+
+  it("extracts PreToolUse bypassSandbox and waitMsBeforeAsync while rejecting invalid values and preserving backward compatibility", () => {
+    const bypassBool = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-approval",
+        stepIdx: 3,
+        toolName: "run_command",
+        toolInput: {
+          CommandLine: "npm run build",
+          BypassSandbox: true,
+          WaitMsBeforeAsync: 5000,
+        },
+      },
+      "PreToolUse",
+    );
+    expect(bypassBool?.bypassSandbox).toBe(true);
+    expect(bypassBool?.waitMsBeforeAsync).toBe(5000);
+    expect(isBridgeEvent(bypassBool)).toBe(true);
+
+    const bypassStr = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-approval",
+        stepIdx: 4,
+        toolCall: {
+          id: "call-str",
+          name: "run_command",
+          args: {
+            CommandLine: "git status",
+            bypassSandbox: "true",
+            waitMsBeforeAsync: "10000",
+          },
+        },
+      },
+      "PreToolUse",
+    );
+    expect(bypassStr?.bypassSandbox).toBe(true);
+    expect(bypassStr?.waitMsBeforeAsync).toBe(10000);
+    expect(isBridgeEvent(bypassStr)).toBe(true);
+
+    const topLevelFallback = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-approval",
+        stepIdx: 5,
+        toolName: "run_command",
+        bypass_sandbox: "True",
+        wait_ms_before_async: "500",
+      },
+      "PreToolUse",
+    );
+    expect(topLevelFallback?.bypassSandbox).toBe(true);
+    expect(topLevelFallback?.waitMsBeforeAsync).toBe(500);
+    expect(isBridgeEvent(topLevelFallback)).toBe(true);
+
+    const falseAndInvalid = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-approval",
+        stepIdx: 6,
+        toolName: "run_command",
+        toolInput: {
+          CommandLine: "echo hi",
+          BypassSandbox: false,
+          WaitMsBeforeAsync: -100,
+        },
+      },
+      "PreToolUse",
+    );
+    expect(falseAndInvalid?.bypassSandbox).toBeUndefined();
+    expect(falseAndInvalid?.waitMsBeforeAsync).toBeUndefined();
+    expect(isBridgeEvent(falseAndInvalid)).toBe(true);
+
+    const nonNumericAndInfinity = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-approval",
+        stepIdx: 7,
+        toolName: "run_command",
+        toolInput: {
+          CommandLine: "echo hi",
+          BypassSandbox: "false",
+          WaitMsBeforeAsync: "5000ms",
+        },
+      },
+      "PreToolUse",
+    );
+    expect(nonNumericAndInfinity?.bypassSandbox).toBeUndefined();
+    expect(nonNumericAndInfinity?.waitMsBeforeAsync).toBeUndefined();
+
+    const infWait = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-approval",
+        stepIdx: 8,
+        toolName: "run_command",
+        toolInput: {
+          WaitMsBeforeAsync: Number.POSITIVE_INFINITY,
+        },
+      },
+      "PreToolUse",
+    );
+    expect(infWait?.waitMsBeforeAsync).toBeUndefined();
+
+    const postIgnored = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PostToolUse",
+        conversationId: "conv-approval",
+        stepIdx: 9,
+        toolName: "run_command",
+        toolInput: {
+          BypassSandbox: true,
+          WaitMsBeforeAsync: 5000,
+        },
+      },
+      "PostToolUse",
+    );
+    expect(postIgnored?.bypassSandbox).toBeUndefined();
+    expect(postIgnored?.waitMsBeforeAsync).toBeUndefined();
+    expect(isBridgeEvent(postIgnored)).toBe(true);
+
+    // isBridgeEvent backward compatibility & runtime validation
+    expect(
+      isBridgeEvent({
+        schemaVersion: 1,
+        ts: "2026-12-05T10:00:00.000Z",
+        hookEventName: "PreToolUse",
+        conversationId: "conv-legacy",
+        stepIdx: 1,
+        toolName: "run_command",
+      }),
+    ).toBe(true);
+    expect(
+      isBridgeEvent({
+        schemaVersion: 1,
+        ts: "2026-12-05T10:00:00.000Z",
+        hookEventName: "PreToolUse",
+        bypassSandbox: "yes",
+      }),
+    ).toBe(false);
+    expect(
+      isBridgeEvent({
+        schemaVersion: 1,
+        ts: "2026-12-05T10:00:00.000Z",
+        hookEventName: "PreToolUse",
+        waitMsBeforeAsync: -1,
+      }),
+    ).toBe(false);
+    expect(
+      isBridgeEvent({
+        schemaVersion: 1,
+        ts: "2026-12-05T10:00:00.000Z",
+        hookEventName: "PreToolUse",
+        waitMsBeforeAsync: "5000",
+      }),
+    ).toBe(false);
+  });
 });
 
 describe("appendBridgeEventSync 4 KiB budget & fail-open", () => {

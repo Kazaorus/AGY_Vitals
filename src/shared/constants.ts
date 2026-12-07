@@ -5,7 +5,7 @@
 
 export const PLUGIN_NAME = "agy-vitals";
 export const PLUGIN_DISPLAY_NAME = "AGY Vitals";
-export const PLUGIN_VERSION = "2.0.0";
+export const PLUGIN_VERSION = "2.0.1";
 
 export const MCP_SERVER_KEY = "core";
 export const MCP_SERVER_FULL_NAME = "agy-vitals_core";
@@ -255,3 +255,14 @@ export const MAX_RULES_PAYLOAD_BYTES = 262_144;
 export const MAX_RULE_PACK_JSON_BYTES = 131_072;
 export const MAX_RULE_CONFLICTS = 100;
 export const MAX_REGEX_QUANTIFIER_BOUND = 100;
+
+// Quick 261205-tb6: Dangling PreToolUse approval detection thresholds (single numeric literals for tree-shaking)
+export const DANGLING_PRETOOL_BYPASS_GRACE_MS = 2_000;
+export const DANGLING_PRETOOL_WAIT_BUFFER_MS = 4_000;
+export const DANGLING_PRETOOL_MIN_WAIT_MS = 8_000;
+export const DANGLING_PRETOOL_DEFAULT_WAIT_MS = 5_000;
+export const DANGLING_PRETOOL_MAX_WAIT_MS = 10_000;
+export const DANGLING_PRETOOL_MAX_AGE_MS = 1_800_000;
+
+// Quick 261205-wdv: Telemetry idle auto-pause threshold (single numeric literal for tree-shaking)
+export const TELEMETRY_IDLE_PAUSE_MS = 60_000;

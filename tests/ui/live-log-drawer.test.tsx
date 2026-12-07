@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseAnsiLine, type TelemetryTask } from "../../src/shared";
 import { AnsiLogLine } from "../../src/ui/components/AnsiLogLine";
@@ -494,5 +494,39 @@ describe("LiveLogDrawer pagination, Auto-Follow, redaction copy, and Backstops",
       "Copied JSON",
     );
     expect(screen.queryByRole("button", { name: "Open Raw Log" })).toBeNull();
+  });
+
+  it("disambiguates subagent task-N header badge with 4-char conversation prefix and taskKey tooltip", () => {
+    const { rerender, props } = renderDrawer({
+      task: makeTask({
+        taskKey: "root-1111/task-5",
+        conversationId: "root-1111",
+        taskStepIndex: 5,
+        parentConversationId: undefined,
+      }),
+    });
+
+    const rootLeaf = screen.getByText("task-5");
+    const rootBadge = rootLeaf.closest("span[title]") as HTMLElement;
+    expect(rootBadge.getAttribute("title")).toBe("root-1111/task-5");
+    expect(rootBadge.textContent).toBe("task-5");
+
+    rerender(
+      <LiveLogDrawer
+        {...props}
+        task={makeTask({
+          taskKey: "9b8c7d6e-sub/task-5",
+          conversationId: "9b8c7d6e-sub",
+          parentConversationId: "root-1111",
+          taskStepIndex: 5,
+        })}
+      />,
+    );
+
+    const subLeaf = screen.getByText("task-5");
+    const subBadge = subLeaf.closest("span[title]") as HTMLElement;
+    expect(subBadge.getAttribute("title")).toBe("9b8c7d6e-sub/task-5");
+    expect(subBadge.textContent).toBe("9b8c/task-5");
+    expect(within(subBadge).getByText("9b8c/").getAttribute("aria-hidden")).toBe("true");
   });
 });

@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { MCP_SERVER_FULL_NAME, PLUGIN_VERSION } from "../../shared/index";
 import type { ServerRuntimeConfig } from "../cli";
+import { safeLogStderr } from "../safe-stderr";
 import { TelemetryService } from "../telemetry/telemetry-service";
 import { registerVitalsTools } from "./register-tools";
 import { registerUiResource } from "./resource-provider";
@@ -46,9 +47,9 @@ export function createVitalsServer(
       enableChokidar: options.enableChokidar,
     });
 
-  if (options.autoStartTelemetry !== false) {
+  if (options.autoStartTelemetry === true) {
     void telemetryService.start().catch((error: unknown) => {
-      process.stderr.write(`[agy-vitals] Telemetry startup warning: ${String(error)}\n`);
+      safeLogStderr("Telemetry startup warning", String(error));
     });
   }
 

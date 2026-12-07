@@ -1070,6 +1070,379 @@ describe("Phase 6 Rescue Actions (TaskActionBar, KillConfirmBar, Open Raw Log, W
     expect(writeTextMock).toHaveBeenCalledTimes(2);
   });
 
+  it("enforces 15s cooldown and Resend Wakeup in KillConfirmBar receipt even after task transitions to Failed across snapshot refreshes, and cleans up on Dismiss Receipt", async () => {
+    vi.useFakeTimers();
+    const initialTask = makeDeadlockTask();
+    const clearedResult: RescueKillTreeResult = {
+      ok: true,
+      status: "killed",
+      taskKey: initialTask.taskKey,
+      conversationId: initialTask.conversationId,
+      platform: "win32",
+      summary: "Terminated process tree.",
+      pidResults: [{ pid: 18420, name: "node.exe", status: "killed", exitCode: 0 }],
+      auditLogged: true,
+      executedAt: "2026-11-28T10:03:00.000Z",
+    };
+
+    const onKillProcessTree = vi.fn().mockResolvedValue(clearedResult);
+    const onSendWakeupMessage = vi.fn().mockResolvedValue({ ok: true });
+
+    const makeHostSnapshot = (task: TelemetryTask) =>
+      makeSnapshot([task], {
+        focusSource: "host",
+        focusedConversationId: task.conversationId,
+        focusedSessionIds: [task.conversationId],
+      });
+
+    const { rerender } = render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeHostSnapshot(initialTask)}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onKillProcessTree={onKillProcessTree}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Terminate Process Tree" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm Kill Tree" }));
+    });
+
+    const receiptBar = screen.getByTestId("kill-receipt-bar");
+    expect(within(receiptBar).getByRole("button", { name: "Wakeup Session" })).toBeTruthy();
+
+    // Task transitions to terminal Failed (wakeupNeeded: false) on the next 2.5s snapshot poll.
+    const failedTask = makeDeadlockTask({
+      status: "failed",
+      health: makeDeadlockHealth({
+        healthState: "FAILED",
+        wakeupNeeded: false,
+        wakeupReason: undefined,
+        processTree: undefined,
+        listeningPorts: [],
+      }),
+    });
+
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeHostSnapshot(failedTask)}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onKillProcessTree={onKillProcessTree}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    // Click Wakeup Session inside green receipt -> receipt stays open, button enters 15s cooldown.
+    const receiptWakeupBtn = within(screen.getByTestId("kill-receipt-bar")).getByRole("button", {
+      name: "Wakeup Session",
+    }) as HTMLButtonElement;
+    expect(receiptWakeupBtn.getAttribute("data-wakeup-state")).toBe("ready");
+
+    await act(async () => {
+      fireEvent.click(receiptWakeupBtn);
+    });
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(1);
+
+    const cooldownBtn = within(screen.getByTestId("kill-receipt-bar")).getByRole("button", {
+      name: /Wakeup Sent \(retry in 15s\)/,
+    }) as HTMLButtonElement;
+    expect(cooldownBtn.disabled).toBe(true);
+    expect(cooldownBtn.getAttribute("data-wakeup-state")).toBe("cooldown");
+
+    // Push multiple Failed snapshot refreshes at 2.5s and 5s -> cooldown must NOT be wiped.
+    act(() => {
+      vi.advanceTimersByTime(2_500);
+    });
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeHostSnapshot(
+          makeDeadlockTask({
+            status: "failed",
+            health: makeDeadlockHealth({
+              healthState: "FAILED",
+              wakeupNeeded: false,
+              wakeupReason: undefined,
+              processTree: undefined,
+              listeningPorts: [],
+              evaluatedAt: "2026-11-28T10:03:02.500Z",
+            }),
+          }),
+        )}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onKillProcessTree={onKillProcessTree}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    const midCooldownBtn = within(screen.getByTestId("kill-receipt-bar")).getByRole("button", {
+      name: /Wakeup Sent \(retry in 13s\)/,
+    }) as HTMLButtonElement;
+    expect(midCooldownBtn.disabled).toBe(true);
+    expect(midCooldownBtn.getAttribute("data-wakeup-state")).toBe("cooldown");
+
+    await act(async () => {
+      fireEvent.click(midCooldownBtn);
+    });
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      vi.advanceTimersByTime(2_500);
+    });
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeHostSnapshot(
+          makeDeadlockTask({
+            status: "failed",
+            health: makeDeadlockHealth({
+              healthState: "FAILED",
+              wakeupNeeded: false,
+              wakeupReason: undefined,
+              processTree: undefined,
+              listeningPorts: [],
+              evaluatedAt: "2026-11-28T10:03:05.000Z",
+            }),
+          }),
+        )}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onKillProcessTree={onKillProcessTree}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    const tenSecBtn = within(screen.getByTestId("kill-receipt-bar")).getByRole("button", {
+      name: /Wakeup Sent \(retry in 10s\)/,
+    }) as HTMLButtonElement;
+    expect(tenSecBtn.disabled).toBe(true);
+    expect(tenSecBtn.getAttribute("data-wakeup-state")).toBe("cooldown");
+
+    // Advance remaining 10s -> receipt button unlocks as Resend Wakeup.
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    const resendBtn = within(screen.getByTestId("kill-receipt-bar")).getByRole("button", {
+      name: "Resend Wakeup",
+    }) as HTMLButtonElement;
+    expect(resendBtn.disabled).toBe(false);
+    expect(resendBtn.getAttribute("data-wakeup-state")).toBe("resend");
+
+    // Clicking Resend Wakeup sends a second wakeup and re-enters 15s cooldown.
+    await act(async () => {
+      fireEvent.click(resendBtn);
+    });
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(2);
+    const secondCooldownBtn = within(screen.getByTestId("kill-receipt-bar")).getByRole("button", {
+      name: /Wakeup Sent \(retry in 15s\)/,
+    }) as HTMLButtonElement;
+    expect(secondCooldownBtn.disabled).toBe(true);
+    expect(secondCooldownBtn.getAttribute("data-wakeup-state")).toBe("cooldown");
+
+    // Dismiss Receipt closes receipt and cleans up wakeupSentAtByTaskId for Failed task.
+    fireEvent.click(
+      within(screen.getByTestId("kill-receipt-bar")).getByRole("button", {
+        name: "Dismiss Receipt",
+      }),
+    );
+    expect(screen.queryByTestId("kill-receipt-bar")).toBeNull();
+
+    // Re-entering a fresh incident (wakeupNeeded: true) renders ready Wakeup Session instead of Resend Wakeup or cooldown.
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeHostSnapshot(initialTask)}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onKillProcessTree={onKillProcessTree}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+    const freshActionBtn = within(screen.getByTestId("task-action-bar")).getByRole("button", {
+      name: "Wakeup Session",
+    }) as HTMLButtonElement;
+    expect(freshActionBtn.getAttribute("data-wakeup-state")).toBe("ready");
+    expect(freshActionBtn.disabled).toBe(false);
+  });
+
+  it("blocks duplicate in-flight wakeup requests on rapid double-clicks inside KillConfirmBar", async () => {
+    const task = makeDeadlockTask();
+    const clearedResult: RescueKillTreeResult = {
+      ok: true,
+      status: "killed",
+      taskKey: task.taskKey,
+      conversationId: task.conversationId,
+      platform: "win32",
+      summary: "Terminated process tree.",
+      pidResults: [{ pid: 18420, name: "node.exe", status: "killed", exitCode: 0 }],
+      auditLogged: true,
+      executedAt: "2026-11-28T10:03:00.000Z",
+    };
+
+    let resolveWakeup!: (value: { ok: boolean }) => void;
+    const pendingWakeup = new Promise<{ ok: boolean }>((resolve) => {
+      resolveWakeup = resolve;
+    });
+    const onKillProcessTree = vi.fn().mockResolvedValue(clearedResult);
+    const onSendWakeupMessage = vi.fn().mockImplementation(() => pendingWakeup);
+
+    render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task], {
+          focusSource: "host",
+          focusedConversationId: task.conversationId,
+          focusedSessionIds: [task.conversationId],
+        })}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onKillProcessTree={onKillProcessTree}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Terminate Process Tree" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm Kill Tree" }));
+    });
+
+    const receiptBtn = within(screen.getByTestId("kill-receipt-bar")).getByRole("button", {
+      name: "Wakeup Session",
+    }) as HTMLButtonElement;
+
+    await act(async () => {
+      fireEvent.click(receiptBtn);
+      fireEvent.click(receiptBtn);
+    });
+
+    expect(receiptBtn.disabled).toBe(true);
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveWakeup({ ok: true });
+      await pendingWakeup;
+    });
+
+    const cooldownBtn = within(screen.getByTestId("kill-receipt-bar")).getByRole("button", {
+      name: /Wakeup Sent \(retry in 15s\)/,
+    }) as HTMLButtonElement;
+    expect(cooldownBtn.disabled).toBe(true);
+    expect(cooldownBtn.getAttribute("data-wakeup-state")).toBe("cooldown");
+  });
+
+  it("synchronizes 15s cooldown and Resend Wakeup between KillConfirmBar receipt and inline TaskActionBar when wakeupNeeded remains true", async () => {
+    vi.useFakeTimers();
+    const task = makeDeadlockTask();
+    const clearedResult: RescueKillTreeResult = {
+      ok: true,
+      status: "killed",
+      taskKey: task.taskKey,
+      conversationId: task.conversationId,
+      platform: "win32",
+      summary: "Terminated process tree.",
+      pidResults: [{ pid: 18420, name: "node.exe", status: "killed", exitCode: 0 }],
+      auditLogged: true,
+      executedAt: "2026-11-28T10:03:00.000Z",
+    };
+
+    const onKillProcessTree = vi.fn().mockResolvedValue(clearedResult);
+    const onSendWakeupMessage = vi.fn().mockResolvedValue({ ok: true });
+
+    render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={makeSnapshot([task], {
+          focusSource: "host",
+          focusedConversationId: task.conversationId,
+          focusedSessionIds: [task.conversationId],
+        })}
+        loading={false}
+        errorCode={null}
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={vi.fn()}
+        capabilities={AUX_CAPABILITIES}
+        onKillProcessTree={onKillProcessTree}
+        onSendWakeupMessage={onSendWakeupMessage}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Terminate Process Tree" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm Kill Tree" }));
+    });
+
+    const receiptBar = screen.getByTestId("kill-receipt-bar");
+    const actionBar = screen.getByTestId("task-action-bar");
+
+    await act(async () => {
+      fireEvent.click(within(receiptBar).getByRole("button", { name: "Wakeup Session" }));
+    });
+    expect(onSendWakeupMessage).toHaveBeenCalledTimes(1);
+
+    const receiptCooldown = within(receiptBar).getByRole("button", {
+      name: /Wakeup Sent \(retry in 15s\)/,
+    }) as HTMLButtonElement;
+    const actionCooldown = within(actionBar).getByRole("button", {
+      name: /Wakeup Sent \(retry in 15s\)/,
+    }) as HTMLButtonElement;
+    expect(receiptCooldown.disabled).toBe(true);
+    expect(receiptCooldown.getAttribute("data-wakeup-state")).toBe("cooldown");
+    expect(actionCooldown.disabled).toBe(true);
+    expect(actionCooldown.getAttribute("data-wakeup-state")).toBe("cooldown");
+
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    const receiptResend = within(receiptBar).getByRole("button", {
+      name: "Resend Wakeup",
+    }) as HTMLButtonElement;
+    const actionResend = within(actionBar).getByRole("button", {
+      name: "Resend Wakeup",
+    }) as HTMLButtonElement;
+    expect(receiptResend.disabled).toBe(false);
+    expect(receiptResend.getAttribute("data-wakeup-state")).toBe("resend");
+    expect(actionResend.disabled).toBe(false);
+    expect(actionResend.getAttribute("data-wakeup-state")).toBe("resend");
+  });
+
   it("renders AttachedContextPillBar single-line controls, stale badge, collapsible monospaced preview, and callbacks", () => {
     const onChangeGranularity = vi.fn();
     const onRefresh = vi.fn();

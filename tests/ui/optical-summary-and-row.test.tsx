@@ -374,4 +374,36 @@ describe("TaskCapsuleRow graded optical dots, non-nested DOM, and Tier 2 subrow 
     expect(within(subrow).getByText("Wakeup Needed")).toBeTruthy();
     expect(within(subrow).getByText("LS: RUNNING / FS: Completed")).toBeTruthy();
   });
+
+  it("disambiguates subagent task-N badges with a 4-char conversation prefix and taskKey title while preserving exact task-N text queries", () => {
+    const rootTask = makeTask({
+      taskKey: "root-9999-aaaa/task-3",
+      conversationId: "root-9999-aaaa",
+      taskStepIndex: 3,
+      parentConversationId: undefined,
+    });
+    const { unmount } = render(
+      <TaskCapsuleRow task={rootTask} selected={false} onSelect={vi.fn()} />,
+    );
+
+    const rootLeaf = screen.getByText("task-3");
+    const rootBadge = rootLeaf.closest("span[title]") as HTMLElement;
+    expect(rootBadge.getAttribute("title")).toBe("root-9999-aaaa/task-3");
+    expect(rootBadge.textContent).toBe("task-3");
+    unmount();
+
+    const subTask = makeTask({
+      taskKey: "4f6f2d0a-70d5-44ce/task-3",
+      conversationId: "4f6f2d0a-70d5-44ce",
+      parentConversationId: "root-9999-aaaa",
+      taskStepIndex: 3,
+    });
+    render(<TaskCapsuleRow task={subTask} selected={false} onSelect={vi.fn()} />);
+
+    const subLeaf = screen.getByText("task-3");
+    const subBadge = subLeaf.closest("span[title]") as HTMLElement;
+    expect(subBadge.getAttribute("title")).toBe("4f6f2d0a-70d5-44ce/task-3");
+    expect(subBadge.textContent).toBe("4f6f/task-3");
+    expect(within(subBadge).getByText("4f6f/").getAttribute("aria-hidden")).toBe("true");
+  });
 });

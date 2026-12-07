@@ -315,6 +315,7 @@ export function TelemetryWorkspace({
   const attachFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const attachRequestSeqRef = useRef(0);
+  const wakeupInFlightTaskIdsRef = useRef<Set<string>>(new Set());
   const attachedContextRef = useRef<AttachedContextPillState | null>(attachedContext);
   attachedContextRef.current = attachedContext;
 
@@ -427,7 +428,7 @@ export function TelemetryWorkspace({
       let changed = false;
       const next: Record<string, number> = {};
       for (const [taskId, sentAt] of Object.entries(prev)) {
-        if (wakeupNeededIds.has(taskId)) {
+        if (wakeupNeededIds.has(taskId) || killReceipts[taskId]?.ok === true) {
           next[taskId] = sentAt;
         } else {
           changed = true;
@@ -435,7 +436,7 @@ export function TelemetryWorkspace({
       }
       return changed ? next : prev;
     });
-  }, [snapshot, allTasksSorted]);
+  }, [snapshot, allTasksSorted, killReceipts]);
 
   const activePinnedRoot = useMemo(() => {
     if (!pinnedSessionId || !fullForest) {
@@ -825,10 +826,14 @@ export function TelemetryWorkspace({
       });
 
       if (allowDirectWakeup && onSendWakeupMessage) {
+        if (wakeupInFlightTaskIdsRef.current.has(compositeId)) {
+          return;
+        }
         const lastSentAt = wakeupSentAtByTaskId[compositeId];
         if (lastSentAt !== undefined && lastSentAt + MANUAL_WAKEUP_COOLDOWN_MS > Date.now()) {
           return;
         }
+        wakeupInFlightTaskIdsRef.current.add(compositeId);
         setWakeupBusyTaskId(compositeId);
         try {
           const res = await onSendWakeupMessage(prompt);
@@ -860,6 +865,7 @@ export function TelemetryWorkspace({
           );
           return;
         } finally {
+          wakeupInFlightTaskIdsRef.current.delete(compositeId);
           setWakeupBusyTaskId((prev) => (prev === compositeId ? null : prev));
         }
       }
@@ -1707,6 +1713,10 @@ export function TelemetryWorkspace({
               executing={executingKillTaskId === compositeId}
               receipt={receipt}
               canSendMessage={canDirectWakeup}
+              wakeupFeedback={wakeupFeedback?.taskId === compositeId ? wakeupFeedback.kind : null}
+              wakeupBusy={wakeupBusyTaskId === compositeId}
+              wakeupCooldownSeconds={wakeupCooldownSeconds}
+              wakeupPreviouslySent={wakeupPreviouslySent}
               onConfirmKill={(target, pids) => {
                 void handleConfirmKill(target, pids);
               }}

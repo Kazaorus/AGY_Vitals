@@ -26,7 +26,11 @@ import type { I18nTranslator } from "../../shared/i18n";
 import { copyTextWithFallback } from "../bridge/clipboard";
 import { useI18n } from "../i18n/I18nProvider";
 import { AnsiLogLine } from "./AnsiLogLine";
-import { formatBytes, getEffectiveTaskStatusPresentation } from "./TaskCapsuleRow";
+import {
+  formatBytes,
+  getEffectiveTaskStatusPresentation,
+  getSubagentTaskBadgePrefix,
+} from "./TaskCapsuleRow";
 
 export type ClipboardFallbackKind = "log" | "json" | "markdown" | "wakeup" | "context";
 
@@ -249,6 +253,7 @@ export function LiveLogDrawer({
     }
   }, [autoFollow, lineCount]);
   const statusPresentation = getEffectiveTaskStatusPresentation(task, t);
+  const subagentPrefix = getSubagentTaskBadgePrefix(task);
   const byteRangeHint = formatByteRangeHint(startOffset, endOffset, totalBytes, hasEarlier, t);
   const healthSummaryText = task.health ? formatDrawerHealthSummary(task.health, t) : null;
 
@@ -340,8 +345,20 @@ export function LiveLogDrawer({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-1 bg-surface-2 px-4 py-2">
         <div className="flex min-w-[min(100%,260px)] flex-1 basis-[280px] flex-col gap-1 overflow-hidden">
           <div className="flex min-w-0 items-center gap-2 overflow-hidden">
-            <span className="shrink-0 whitespace-nowrap rounded border border-line-1 bg-surface-1 px-2 py-1 font-mono text-xs font-semibold leading-none text-fg-2">
-              task-{task.taskStepIndex}
+            <span
+              title={task.taskKey}
+              className="inline-flex shrink-0 items-center whitespace-nowrap rounded border border-line-1 bg-surface-1 px-2 py-1 font-mono text-xs font-semibold leading-none text-fg-2"
+            >
+              {subagentPrefix ? (
+                <>
+                  <span className="text-fg-3" aria-hidden="true">
+                    {subagentPrefix}/
+                  </span>
+                  <span className="shrink-0">task-{task.taskStepIndex}</span>
+                </>
+              ) : (
+                `task-${task.taskStepIndex}`
+              )}
             </span>
             <h3 className="min-w-0 truncate text-lg font-semibold text-fg-1" title={task.title}>
               {task.title}

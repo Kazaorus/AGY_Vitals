@@ -1,7 +1,7 @@
 import { BRIDGE_EVENT_MAX_LINE_BYTES, EVENTS_LOG_FILENAME } from "../shared/constants";
 import { redactLogForCopy } from "../shared/redaction";
 import type { BridgeEvent, BridgeEventDecision } from "../shared/types";
-import { fs, path, readNum, readObj, readStr, trimNonEmpty } from "./hook-utils";
+import { fs, path, readBool, readNum, readObj, readStr, trimNonEmpty } from "./hook-utils";
 
 const MAX_COMMAND_PREVIEW_CHARS = 512;
 const MAX_ERROR_PREVIEW_CHARS = 256;
@@ -85,6 +85,22 @@ export function buildMinimalBridgeEvent(
   }
   if (hookEventName === "PreToolUse") {
     event.decision = decisionOverride ?? "allow";
+    const bypassSandbox = readBool(
+      [toolInput, parsedStdin],
+      ["BypassSandbox", "bypassSandbox", "bypass_sandbox"],
+    );
+    if (bypassSandbox === true) {
+      event.bypassSandbox = true;
+    }
+    const waitMsBeforeAsync = readNum(
+      [toolInput, parsedStdin],
+      ["WaitMsBeforeAsync", "waitMsBeforeAsync", "wait_ms_before_async"],
+      false,
+      true,
+    );
+    if (waitMsBeforeAsync !== undefined) {
+      event.waitMsBeforeAsync = waitMsBeforeAsync;
+    }
   }
   if (exitCode !== undefined) {
     event.exitCode = exitCode;

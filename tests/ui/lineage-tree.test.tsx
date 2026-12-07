@@ -10,6 +10,7 @@ import {
   type TelemetryTask,
 } from "../../src/shared";
 import { LineageTree } from "../../src/ui/components/LineageTree";
+import { TaskCapsuleRow } from "../../src/ui/components/TaskCapsuleRow";
 
 afterEach(() => {
   cleanup();
@@ -467,5 +468,70 @@ describe("LineageTree and SubagentNodeRow", () => {
     if (rootContainer) {
       expect(within(rootContainer as HTMLElement).getByText("Protected Wakeup Done")).toBeTruthy();
     }
+  });
+
+  it("renders dangling NEEDS_APPROVAL run_command tasks under collapsed subagent with amber tint, short prefix badge, and ancestor force-expansion", () => {
+    const root = makeSession({
+      conversationId: "root-main",
+      workspaceName: "agy-vitals",
+      title: "Main Session",
+      subagents: [
+        makeSubagent({
+          conversationId: "a1b2c3d4-sub",
+          role: "Builder Subagent",
+          state: "SUBAGENT_STATE_KILLED",
+        }),
+      ],
+    });
+    const subRunning = makeSession({
+      conversationId: "a1b2c3d4-sub",
+      parentConversationId: "root-main",
+      hasPendingApproval: true,
+      tasks: [
+        makeTask({
+          conversationId: "a1b2c3d4-sub",
+          parentConversationId: "root-main",
+          taskKey: "a1b2c3d4-sub/task-3",
+          taskStepIndex: 3,
+          title: "npm run migrate",
+          commandLine: "npm run migrate",
+          status: "pending",
+          isApprovalPending: true,
+          logExists: false,
+          logBytes: 0,
+          health: makeHealth("NEEDS_APPROVAL", {
+            rootCause: "APPROVAL_GATE",
+            probeConfidence: "none",
+          }),
+        }),
+      ],
+    });
+
+    const forest = buildLineageForest(makeSnapshot([root, subRunning]));
+    const { container } = render(
+      <LineageTree
+        roots={forest.roots}
+        activeHealthFilter="all"
+        collapseTerminalDefault={true}
+        renderTaskRow={(task) => (
+          <TaskCapsuleRow task={task} selected={false} onSelect={() => {}} />
+        )}
+      />,
+    );
+
+    // Ancestor subagent button is force-expanded and shows pending approval count (1)
+    const subBtn = screen.getByRole("button", { name: /Builder Subagent/i });
+    expect(subBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getAllByText("Approval Needed (1)").length).toBe(2);
+
+    // Capsule row has amber NEEDS_APPROVAL styling and short prefix "a1b2/task-3" with full taskKey tooltip
+    const taskRow = container.querySelector('[data-task-id="a1b2c3d4-sub::a1b2c3d4-sub/task-3"]');
+    expect(taskRow?.getAttribute("data-health-state")).toBe("NEEDS_APPROVAL");
+    expect(taskRow?.className).toContain("border-status-warn");
+
+    const stepLeaf = screen.getByText("task-3");
+    const stepBadge = stepLeaf.closest("span[title]") as HTMLElement;
+    expect(stepBadge.getAttribute("title")).toBe("a1b2c3d4-sub/task-3");
+    expect(stepBadge.textContent).toBe("a1b2/task-3");
   });
 });

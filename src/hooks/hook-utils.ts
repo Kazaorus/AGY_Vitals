@@ -53,10 +53,38 @@ export function readStr(
   return undefined;
 }
 
+export function readBool(
+  objs: readonly (Record<string, unknown> | null)[],
+  keys: readonly string[],
+): boolean | undefined {
+  for (const obj of objs) {
+    if (!obj) {
+      continue;
+    }
+    for (const key of keys) {
+      const val = obj[key];
+      if (typeof val === "boolean") {
+        return val;
+      }
+      if (typeof val === "string") {
+        const lower = val.trim().toLowerCase();
+        if (lower === "true") {
+          return true;
+        }
+        if (lower === "false") {
+          return false;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
 export function readNum(
   objs: readonly (Record<string, unknown> | null)[],
   keys: readonly string[],
   integerOnly?: boolean,
+  allowNumericString?: boolean,
 ): number | undefined {
   for (const obj of objs) {
     if (!obj) {
@@ -64,12 +92,14 @@ export function readNum(
     }
     for (const key of keys) {
       const val = obj[key];
-      if (
-        typeof val === "number" &&
-        Number.isFinite(val) &&
-        (integerOnly ? Number.isInteger(val) : val >= 0)
-      ) {
-        return val;
+      const parsed =
+        typeof val === "number"
+          ? val
+          : allowNumericString && typeof val === "string" && val.trim().length > 0
+            ? Number(val.trim())
+            : Number.NaN;
+      if (Number.isFinite(parsed) && (integerOnly ? Number.isInteger(parsed) : parsed >= 0)) {
+        return parsed;
       }
     }
   }

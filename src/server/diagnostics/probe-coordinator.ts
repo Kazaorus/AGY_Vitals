@@ -12,6 +12,7 @@ import {
   type UiPrefs,
 } from "../../shared/index";
 import type { IOsProcessProbe } from "../probe/index";
+import { safeLogStderr } from "../safe-stderr";
 import {
   buildHealthUnreadAlerts,
   type HealthEvaluationContext,
@@ -213,9 +214,7 @@ export class OsProbeCoordinator {
         ports = await this.osProbe.listListeningPorts(Array.from(combinedPortProbePids));
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        process.stderr.write(
-          `[agy-vitals] OsProbeCoordinator port probe fail-open warning: ${message}\n`,
-        );
+        safeLogStderr("OsProbeCoordinator port probe fail-open warning", message);
         ports = [];
       }
 

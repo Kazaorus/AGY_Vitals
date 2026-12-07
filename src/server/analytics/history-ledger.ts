@@ -38,6 +38,7 @@ import {
   type TelemetryTaskStatus,
 } from "../../shared/index";
 import { type RenameFn, type SleepFn, writeJsonAtomic, writeTextAtomic } from "../bridge/atomic-fs";
+import { safeLogStderr } from "../safe-stderr";
 
 /**
  * Configuration options for {@link HistoryLedger}.
@@ -298,9 +299,7 @@ export class HistoryLedger {
         return;
       }
       void this.flush().catch((error: unknown) => {
-        process.stderr.write(
-          `[agy-vitals] HistoryLedger debounced flush warning: ${String(error)}\n`,
-        );
+        safeLogStderr("HistoryLedger debounced flush warning", String(error));
       });
     }, this.flushDebounceMs);
     this.flushTimer.unref?.();
@@ -341,7 +340,7 @@ export class HistoryLedger {
       }
     } catch (error: unknown) {
       if (!isEnoent(error)) {
-        process.stderr.write(`[agy-vitals] HistoryLedger meta load warning: ${String(error)}\n`);
+        safeLogStderr("HistoryLedger meta load warning", String(error));
       }
     }
 
@@ -380,7 +379,7 @@ export class HistoryLedger {
       }
     } catch (error: unknown) {
       if (!isEnoent(error)) {
-        process.stderr.write(`[agy-vitals] HistoryLedger history load warning: ${String(error)}\n`);
+        safeLogStderr("HistoryLedger history load warning", String(error));
       }
     }
 
@@ -408,9 +407,7 @@ export class HistoryLedger {
       }
     } catch (error: unknown) {
       if (!isEnoent(error)) {
-        process.stderr.write(
-          `[agy-vitals] HistoryLedger events backfill warning: ${String(error)}\n`,
-        );
+        safeLogStderr("HistoryLedger events backfill warning", String(error));
       }
     }
 
@@ -433,9 +430,7 @@ export class HistoryLedger {
       }
     } catch (error: unknown) {
       if (!isEnoent(error)) {
-        process.stderr.write(
-          `[agy-vitals] HistoryLedger audit backfill warning: ${String(error)}\n`,
-        );
+        safeLogStderr("HistoryLedger audit backfill warning", String(error));
       }
     }
 
@@ -758,6 +753,9 @@ export class HistoryLedger {
 
       for (const task of tasks) {
         if (!task.conversationId || !task.taskKey) {
+          continue;
+        }
+        if (task.status === "pending" && task.isApprovalPending === true) {
           continue;
         }
         const finalHealthState = deriveHealthStateFromTask(task);

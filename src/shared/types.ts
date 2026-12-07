@@ -431,6 +431,13 @@ export interface FsTaskTelemetry {
   undeliveredCount?: number;
 }
 
+export interface PendingRunCommandSummary {
+  stepIndex: number;
+  title?: string;
+  commandLine?: string;
+  bypassSandbox?: boolean;
+}
+
 export interface FsSessionTelemetry {
   conversationId: string;
   brainDir: string;
@@ -443,6 +450,8 @@ export interface FsSessionTelemetry {
   tasks: FsTaskTelemetry[];
   subagents: SubagentSummary[];
   hasPendingApproval: boolean;
+  resolvedStepIndices?: number[];
+  pendingRunCommands?: PendingRunCommandSummary[];
 }
 
 export type TelemetryTask = FsTaskTelemetry & {
@@ -570,6 +579,8 @@ export interface BridgeEvent {
   decision?: BridgeEventDecision;
   matchedRuleId?: string;
   matchedRuleIds?: readonly string[];
+  bypassSandbox?: boolean;
+  waitMsBeforeAsync?: number;
   exitCode?: number;
   durationMs?: number;
   error?: string;
@@ -1621,6 +1632,8 @@ export function isBridgeEvent(value: unknown): value is BridgeEvent {
   const exitCodeValid =
     value.exitCode === undefined ||
     (typeof value.exitCode === "number" && Number.isInteger(value.exitCode));
+  const bypassSandboxValid =
+    value.bypassSandbox === undefined || typeof value.bypassSandbox === "boolean";
 
   return (
     value.schemaVersion === 1 &&
@@ -1635,6 +1648,8 @@ export function isBridgeEvent(value: unknown): value is BridgeEvent {
     decisionValid &&
     isOptionalString(value.matchedRuleId) &&
     (value.matchedRuleIds === undefined || isStringArray(value.matchedRuleIds)) &&
+    bypassSandboxValid &&
+    isOptionalFiniteNonNegativeNumber(value.waitMsBeforeAsync) &&
     exitCodeValid &&
     isOptionalFiniteNonNegativeNumber(value.durationMs) &&
     isOptionalString(value.error)

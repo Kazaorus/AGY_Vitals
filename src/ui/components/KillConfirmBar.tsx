@@ -7,6 +7,7 @@ import {
 } from "../../shared";
 import type { I18nKey, I18nTranslator } from "../../shared/i18n";
 import { useI18n } from "../i18n/I18nProvider";
+import type { WakeupActionFeedback } from "./TaskActionBar";
 
 export interface KillConfirmBarProps {
   task: TelemetryTask;
@@ -14,6 +15,10 @@ export interface KillConfirmBarProps {
   executing: boolean;
   receipt: RescueKillTreeResult | null;
   canSendMessage: boolean;
+  wakeupFeedback?: WakeupActionFeedback;
+  wakeupBusy?: boolean;
+  wakeupCooldownSeconds?: number;
+  wakeupPreviouslySent?: boolean;
   onConfirmKill: (task: TelemetryTask, targetPids: number[]) => void;
   onKeepProcess: () => void;
   onDismissReceipt: () => void;
@@ -106,6 +111,10 @@ export function KillConfirmBar({
   executing,
   receipt,
   canSendMessage,
+  wakeupFeedback = null,
+  wakeupBusy = false,
+  wakeupCooldownSeconds = 0,
+  wakeupPreviouslySent = false,
   onConfirmKill,
   onKeepProcess,
   onDismissReceipt,
@@ -116,6 +125,36 @@ export function KillConfirmBar({
   if (!confirming && !receipt) {
     return null;
   }
+
+  const isCooldownActive = canSendMessage && wakeupCooldownSeconds > 0;
+  const isResendReady = canSendMessage && !isCooldownActive && wakeupPreviouslySent;
+  const wakeupState = !canSendMessage
+    ? "copy"
+    : isCooldownActive
+      ? "cooldown"
+      : isResendReady
+        ? "resend"
+        : "ready";
+  const wakeupLabel = !canSendMessage
+    ? wakeupFeedback === "copied"
+      ? t("action.copiedWakeupPrompt")
+      : t("action.copyWakeupPrompt")
+    : isCooldownActive
+      ? t("action.wakeupCooldownLabel", { seconds: wakeupCooldownSeconds })
+      : isResendReady
+        ? t("action.resendWakeup")
+        : t("action.wakeupSession");
+  const wakeupTitle = !canSendMessage
+    ? wakeupFeedback === "copied"
+      ? t("action.copiedWakeupPrompt")
+      : t("action.copyWakeupPrompt")
+    : isCooldownActive
+      ? t("action.wakeupCooldownTitle", { seconds: wakeupCooldownSeconds })
+      : isResendReady
+        ? t("action.resendWakeupTitle")
+        : wakeupFeedback === "sent"
+          ? t("action.wakeupSent")
+          : t("action.wakeupSession");
 
   const processTree = task.health?.processTree;
   const targetPids = collectKillTargetPids(processTree);
@@ -261,16 +300,23 @@ export function KillConfirmBar({
               <button
                 type="button"
                 onClick={() => onWakeup(task)}
-                className="inline-flex h-8 items-center gap-2 rounded bg-accent px-4 text-sm font-normal text-fg-inverse transition-opacity hover:opacity-90"
+                disabled={wakeupBusy || isCooldownActive}
+                data-wakeup-state={wakeupState}
+                title={wakeupTitle}
+                className={`inline-flex h-8 items-center gap-2 rounded px-4 text-sm font-normal transition-opacity ${
+                  wakeupFeedback !== null || isCooldownActive
+                    ? "border border-status-ok-border bg-surface-1 text-status-ok disabled:cursor-not-allowed disabled:opacity-75"
+                    : "bg-accent text-fg-inverse hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                }`}
               >
-                {canSendMessage ? (
+                {wakeupFeedback !== null || isCooldownActive ? (
+                  <Check size={16} aria-hidden="true" />
+                ) : canSendMessage ? (
                   <Send size={16} aria-hidden="true" />
                 ) : (
                   <Copy size={16} aria-hidden="true" />
                 )}
-                <span>
-                  {canSendMessage ? t("action.wakeupSession") : t("action.copyWakeupPrompt")}
-                </span>
+                <span>{wakeupLabel}</span>
               </button>
             ) : null}
 
