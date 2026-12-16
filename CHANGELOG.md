@@ -4,6 +4,13 @@ All notable changes to **AGY Vitals** (`agy-vitals`) are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.2] - 2026-12-16
+
+### Fixed
+
+- **Telemetry Snapshot `512 KiB` Payload Overflow (`TELEMETRY_TOOL_ERROR` Lockout)**: Added `src/server/mcp/telemetry-budget.ts` (`fitTelemetrySnapshotUnderBudget`) and wired it into both `vitals_list_tasks` and `vitals_retry_conversation`. Outbound MCP response copies now deduplicate `sessions[].tasks` to `[]` (eliminating ~50% redundant serialization while `buildLineageForest()` losslessly re-attaches tasks from top-level `snapshot.tasks` and `isTelemetrySnapshot()` remains 100% valid), cap oversized outbound `commandLine` / `rootCommandLineRedacted` (`512` chars) and `title` (`200` chars) without mutating internal `TelemetryService` state, and progressively trim extreme snapshots across 4 priority stages (compact strings + strip optional `subagent.workspaceUris` -> trim unreferenced empty historical `subagents` by `spawnStepIndex` -> binary-trim non-focused then focused terminal `DONE`/`FAILED` tasks & `sessionCatalog` while always protecting active/alert/`NEEDS_APPROVAL`/`wakeupNeeded` tasks -> severity fallback), keeping `summary` totals accurate and responses strictly `< 524,288 B`.
+- **Actionable Telemetry Tool Error Surfacing**: Added `extractTelemetryToolError()` in `src/ui/bridge/use-mcp-app.ts` (`refreshTelemetry`, `retryConversation`, `readLogTail`) so server `isError` responses are no longer swallowed into generic `TELEMETRY_TOOL_ERROR`. Budget overflows map to `TELEMETRY_PAYLOAD_TOO_LARGE` with a dedicated bilingual banner (`workspace.error.payloadTooLarge` in `en.ts` / `zh-CN.ts`, `657` paired keys), other server errors surface with local Windows/POSIX paths redacted to `<PATH>` (`<= 120` chars), and `workspace.error.fetchFailed` now accurately guides users to check **Antigravity Plugins Manager** as well as `agy-vitals_core`.
+
 ## [2.0.1] - 2026-12-07
 
 ### Fixed

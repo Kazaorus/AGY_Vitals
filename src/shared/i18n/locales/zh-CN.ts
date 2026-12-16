@@ -117,7 +117,9 @@ export const zhCnMessages = {
   "workspace.clipboardFallback.message":
     "剪贴板写入被 iframe 沙盒拦截。请在下方选中脱敏文本并按 Ctrl+C 手动复制。",
   "workspace.error.fetchFailed":
-    '遥测拉取失败（{errorCode}）。请确认 Antigravity MCP Servers 中的 "agy-vitals_core" 正在运行，然后点击「刷新遥测」重试。',
+    '遥测拉取失败（{errorCode}）。请确认 Antigravity 插件管理器中已启用「AGY Vitals」（且 "agy-vitals_core" 正在运行），然后点击「刷新遥测」重试。',
+  "workspace.error.payloadTooLarge":
+    "遥测快照超过载荷预算（{errorCode}）。请点击「刷新遥测」以压缩模式重试。",
   "workspace.refreshTelemetry": "刷新遥测",
   "workspace.emptyFocused.title": "当前会话暂无任务",
   "workspace.emptyFocused.body":

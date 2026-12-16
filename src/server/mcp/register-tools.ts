@@ -43,6 +43,7 @@ import type { ServerRuntimeConfig } from "../cli";
 import { buildHostDiagnosticsReport } from "../diagnostics/host-diagnostics";
 import { MAX_RULE_PACK_JSON_BYTES } from "../rules/index";
 import { TelemetryService } from "../telemetry/telemetry-service";
+import { fitTelemetrySnapshotUnderBudget } from "./telemetry-budget";
 
 const MAX_ENTRYPOINT_PAYLOAD_BYTES = 64 * 1024;
 const MAX_TELEMETRY_SNAPSHOT_BYTES = 512 * 1024;
@@ -905,12 +906,13 @@ export function registerVitalsTools(
         forceProbeLs: args?.forceProbeLs,
       });
 
-      const response = {
-        content: [{ type: "text" as const, text: formatTelemetryText(snapshot) }],
-        structuredContent: toStructuredRecord(snapshot),
-      };
-      assertPayloadUnderBudget(response, MCP_TOOL_NAMES.LIST_TASKS, MAX_TELEMETRY_SNAPSHOT_BYTES);
-      return response;
+      const { content, structuredContent } = fitTelemetrySnapshotUnderBudget({
+        snapshot,
+        formatText: formatTelemetryText,
+        toolName: MCP_TOOL_NAMES.LIST_TASKS,
+        budgetBytes: MAX_TELEMETRY_SNAPSHOT_BYTES,
+      });
+      return { content, structuredContent };
     },
   );
 
@@ -968,16 +970,13 @@ export function registerVitalsTools(
         conversationId,
       });
 
-      const response = {
-        content: [{ type: "text" as const, text: formatTelemetryText(snapshot) }],
-        structuredContent: toStructuredRecord(snapshot),
-      };
-      assertPayloadUnderBudget(
-        response,
-        MCP_TOOL_NAMES.RETRY_CONVERSATION,
-        MAX_TELEMETRY_SNAPSHOT_BYTES,
-      );
-      return response;
+      const { content, structuredContent } = fitTelemetrySnapshotUnderBudget({
+        snapshot,
+        formatText: formatTelemetryText,
+        toolName: MCP_TOOL_NAMES.RETRY_CONVERSATION,
+        budgetBytes: MAX_TELEMETRY_SNAPSHOT_BYTES,
+      });
+      return { content, structuredContent };
     },
   );
 

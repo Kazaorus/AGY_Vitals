@@ -120,7 +120,7 @@ AGY Vitals ships a single self-contained `ui://agy-vitals/app.html` (`~933 KB`, 
 
 ### 6. Bilingual UI & Extensible i18n (`v2.0.0`)
 
-- **English & Simplified Chinese (`zh-CN`)**: `656` statically verified paired translation keys with zero external i18n runtime dependencies, physically isolated from `dist/hooks/entry.cjs` to protect hook size and cold-start speed.
+- **English & Simplified Chinese (`zh-CN`)**: `657` statically verified paired translation keys with zero external i18n runtime dependencies, physically isolated from `dist/hooks/entry.cjs` to protect hook size and cold-start speed.
 - **Auto-Detection & Cross-Surface Sync**: Automatically maps `hostContext.locale` (`zh-*` → `zh-CN`, fallback `en`), lets you pick `Auto` / `English` / `简体中文` in **Settings**, and syncs across open iframes via `ui-prefs.json` (`TelemetrySnapshot.uiPrefs`). Extensible via `registerLocalePack()`.
 - **Stable English Wire Formats**: Wakeup prompts, diagnostic reports, context pills, and model tool payloads remain in deterministic English for consistent LLM parsing regardless of UI language.
 
@@ -205,7 +205,7 @@ flowchart TD
 
 ### Option 1: Install from GitHub Release (Zero `node_modules`)
 
-1. Download the latest `agy-vitals-v*.zip` archive (e.g. `agy-vitals-v2.0.1.zip`) from [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases).
+1. Download the latest `agy-vitals-v*.zip` archive (e.g. `agy-vitals-v2.0.2.zip`) from [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases).
 2. Extract the archive directly into:
    - **Windows**: `%USERPROFILE%\.gemini\config\plugins\agy-vitals\`
    - **macOS / Linux**: `~/.gemini/config/plugins/agy-vitals/`

@@ -122,7 +122,9 @@ export const enMessages = {
   "workspace.clipboardFallback.message":
     "Clipboard write blocked by iframe sandbox. Select the redacted text below and press Ctrl+C to copy manually.",
   "workspace.error.fetchFailed":
-    'Telemetry fetch failed ({errorCode}). Verify "agy-vitals_core" is running in Antigravity MCP Servers, then click "Refresh Telemetry" to retry.',
+    'Telemetry fetch failed ({errorCode}). Verify "AGY Vitals" is enabled in Antigravity Plugins Manager (or "agy-vitals_core" is running), then click "Refresh Telemetry" to retry.',
+  "workspace.error.payloadTooLarge":
+    'Telemetry snapshot exceeded payload budget ({errorCode}). Click "Refresh Telemetry" to retry with compacted telemetry.',
   "workspace.refreshTelemetry": "Refresh Telemetry",
   "workspace.emptyFocused.title": "No Current Session Tasks",
   "workspace.emptyFocused.body":

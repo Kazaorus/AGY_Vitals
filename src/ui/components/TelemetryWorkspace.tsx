@@ -2101,7 +2101,11 @@ export function TelemetryWorkspace({
       >
         <div className="flex min-w-0 flex-1 items-start gap-2">
           <AlertTriangle className="mt-1 h-4 w-4 shrink-0 text-status-err" aria-hidden="true" />
-          <span className="min-w-0">{t("workspace.error.fetchFailed", { errorCode })}</span>
+          <span className="min-w-0">
+            {errorCode === "TELEMETRY_PAYLOAD_TOO_LARGE"
+              ? t("workspace.error.payloadTooLarge", { errorCode })
+              : t("workspace.error.fetchFailed", { errorCode })}
+          </span>
         </div>
         <button
           type="button"

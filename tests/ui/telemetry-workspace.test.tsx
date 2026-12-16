@@ -2280,3 +2280,165 @@ describe("TelemetryWorkspace states, discrepancy sorting, and multi-surface layo
     expect(result.current.rulesErrorOperation).toBe("fetch");
   });
 });
+
+describe("Telemetry error surfacing and payload budget banner", () => {
+  it("renders dedicated payloadTooLarge guidance for TELEMETRY_PAYLOAD_TOO_LARGE and updated Plugins Manager guidance for fetchFailed", () => {
+    const onRefresh = vi.fn();
+    const { rerender } = render(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={null}
+        loading={false}
+        errorCode="TELEMETRY_PAYLOAD_TOO_LARGE"
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    const payloadAlert = screen.getByRole("alert");
+    expect(payloadAlert.textContent).toContain(
+      "Telemetry snapshot exceeded payload budget (TELEMETRY_PAYLOAD_TOO_LARGE).",
+    );
+    expect(payloadAlert.textContent).not.toContain("Antigravity Plugins Manager");
+
+    rerender(
+      <TelemetryWorkspace
+        surface="aux_pane"
+        hostContext={makeHostContext()}
+        snapshot={null}
+        loading={false}
+        errorCode="TELEMETRY_TOOL_ERROR"
+        selectedTaskId={null}
+        onSelectTask={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    const fetchAlert = screen.getByRole("alert");
+    expect(fetchAlert.textContent).toContain("Telemetry fetch failed (TELEMETRY_TOOL_ERROR).");
+    expect(fetchAlert.textContent).toContain("Antigravity Plugins Manager");
+    expect(fetchAlert.textContent).toContain("agy-vitals_core");
+  });
+
+  it("extracts TELEMETRY_PAYLOAD_TOO_LARGE, sanitized path errors, and fallbacks from tool isError results in useMcpApp", async () => {
+    vi.useFakeTimers();
+
+    let nextListResult: { isError?: boolean; content: Array<{ type: string; text: string }> } = {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Tool vitals_list_tasks payload (828102 bytes) exceeds 524288 byte budget",
+        },
+      ],
+    };
+    let nextRetryResult: { isError?: boolean; content: Array<{ type: string; text: string }> } = {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Tool vitals_retry_conversation payload (600123 bytes) exceeds 524288 byte budget",
+        },
+      ],
+    };
+    let nextLogTailResult: { isError?: boolean; content: Array<{ type: string; text: string }> } = {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "ENOENT reading /Users/alice/brain/task.log during tail read",
+        },
+      ],
+    };
+
+    const callServerToolMock = vi.fn(async ({ name }: { name: string }) => {
+      if (name === MCP_TOOL_NAMES.LIST_TASKS) {
+        return nextListResult;
+      }
+      if (name === MCP_TOOL_NAMES.RETRY_CONVERSATION) {
+        return nextRetryResult;
+      }
+      if (name === MCP_TOOL_NAMES.READ_LOG_TAIL) {
+        return nextLogTailResult;
+      }
+      return { content: [], structuredContent: {} };
+    });
+
+    const mockApp = {
+      ontoolinput: undefined,
+      ontoolresult: undefined,
+      ontoolcancelled: undefined,
+      onhostcontextchanged: undefined,
+      onerror: undefined,
+      connect: vi.fn(async () => {}),
+      getHostCapabilities: vi.fn(() => ({ serverTools: { listChanged: false } })),
+      getHostContext: vi.fn(() => ({ theme: "dark", displayMode: "inline", platform: "win32" })),
+      callServerTool: callServerToolMock,
+    } as unknown as App;
+
+    const { result } = renderHook(() =>
+      useMcpApp({
+        appFactory: () => mockApp,
+        initialSurface: "aux_pane",
+        enablePolling: false,
+      }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.telemetryErrorCode).toBe("TELEMETRY_PAYLOAD_TOO_LARGE");
+
+    // Non-budget error with Windows absolute path gets redacted to <PATH> and <= 120 chars.
+    nextListResult = {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Failed reading C:\\Users\\Alice\\brain\\conv-1\\transcript.jsonl during scan",
+        },
+      ],
+    };
+    await act(async () => {
+      await result.current.refreshTelemetry({ manual: true });
+    });
+    expect(result.current.telemetryErrorCode).toBe("Failed reading <PATH> during scan");
+
+    // Empty error content falls back to TELEMETRY_TOOL_ERROR.
+    nextListResult = { isError: true, content: [] };
+    await act(async () => {
+      await result.current.refreshTelemetry({ manual: true });
+    });
+    expect(result.current.telemetryErrorCode).toBe("TELEMETRY_TOOL_ERROR");
+
+    // retryConversation maps budget error to TELEMETRY_PAYLOAD_TOO_LARGE and empty content to RETRY_CONVERSATION_ERROR.
+    await act(async () => {
+      await result.current.retryConversation();
+    });
+    expect(result.current.telemetryErrorCode).toBe("TELEMETRY_PAYLOAD_TOO_LARGE");
+
+    nextRetryResult = { isError: true, content: [] };
+    await act(async () => {
+      await result.current.retryConversation();
+    });
+    expect(result.current.telemetryErrorCode).toBe("RETRY_CONVERSATION_ERROR");
+
+    // readLogTail propagates sanitized server error text and falls back to LOG_TAIL_TOOL_ERROR when empty.
+    await expect(
+      result.current.readLogTail(
+        { logPath: "/Users/alice/brain/task.log", mode: "tail" },
+        "conv-1/task-1",
+      ),
+    ).rejects.toThrow("ENOENT reading <PATH> during tail read");
+
+    nextLogTailResult = { isError: true, content: [] };
+    await expect(
+      result.current.readLogTail(
+        { logPath: "/Users/alice/brain/task.log", mode: "tail" },
+        "conv-1/task-1",
+      ),
+    ).rejects.toThrow("LOG_TAIL_TOOL_ERROR");
+  });
+});

@@ -448,16 +448,49 @@ function extractErrorCode(error: unknown): string {
   return "BRIDGE_ERROR";
 }
 
-function extractToolResultErrorText(
-  result: { content?: ReadonlyArray<{ type?: string; text?: string }> },
-  fallback: string,
-): string {
+function extractRawToolResultErrorText(result: {
+  content?: ReadonlyArray<{ type?: string; text?: string }>;
+}): string {
   const firstText = result.content?.find(
     (entry) =>
       entry.type === "text" && typeof entry.text === "string" && entry.text.trim().length > 0,
   )?.text;
-  if (firstText) {
-    return firstText.trim().slice(0, 120);
+  return firstText ? firstText.trim() : "";
+}
+
+function sanitizeTelemetryErrorText(rawText: string): string {
+  const redacted = rawText
+    .replace(/[A-Za-z]:\\[^\s"'`]+/g, "<PATH>")
+    .replace(/[A-Za-z]:\/[^\s"'`]+/g, "<PATH>")
+    .replace(/\/Users\/[^\s"'`]+/g, "<PATH>")
+    .replace(/\/home\/[^\s"'`]+/g, "<PATH>")
+    .replace(/\s+/g, " ")
+    .trim();
+  return redacted.slice(0, 120);
+}
+
+function extractTelemetryToolError(
+  result: { content?: ReadonlyArray<{ type?: string; text?: string }> },
+  fallback: string,
+): string {
+  const raw = extractRawToolResultErrorText(result);
+  if (!raw) {
+    return fallback;
+  }
+  if (/exceeds\s+\d+\s+byte\s+budget/i.test(raw)) {
+    return "TELEMETRY_PAYLOAD_TOO_LARGE";
+  }
+  const sanitized = sanitizeTelemetryErrorText(raw);
+  return sanitized.length > 0 ? sanitized : fallback;
+}
+
+function extractToolResultErrorText(
+  result: { content?: ReadonlyArray<{ type?: string; text?: string }> },
+  fallback: string,
+): string {
+  const raw = extractRawToolResultErrorText(result);
+  if (raw) {
+    return raw.slice(0, 120);
   }
   return fallback;
 }
@@ -1123,7 +1156,7 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
               },
             });
             if (result.isError) {
-              throw new Error("TELEMETRY_TOOL_ERROR");
+              throw new Error(extractTelemetryToolError(result, "TELEMETRY_TOOL_ERROR"));
             }
             if (isTelemetrySnapshot(result.structuredContent)) {
               return result.structuredContent;
@@ -1216,7 +1249,7 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
             },
           });
           if (result.isError) {
-            throw new Error("LOG_TAIL_TOOL_ERROR");
+            throw new Error(extractTelemetryToolError(result, "LOG_TAIL_TOOL_ERROR"));
           }
           if (isLogTailResponse(result.structuredContent)) {
             return result.structuredContent;
@@ -1255,7 +1288,7 @@ export function useMcpApp(options?: UseMcpAppOptions): UseMcpAppResult {
             },
           });
           if (result.isError) {
-            throw new Error("RETRY_CONVERSATION_ERROR");
+            throw new Error(extractTelemetryToolError(result, "RETRY_CONVERSATION_ERROR"));
           }
           if (isTelemetrySnapshot(result.structuredContent)) {
             return result.structuredContent;

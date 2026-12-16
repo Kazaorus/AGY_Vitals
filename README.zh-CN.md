@@ -120,7 +120,7 @@ AGY Vitals 将全部前端打包为单一自包含 `ui://agy-vitals/app.html`（
 
 ### 6. 中英文双语界面与可扩展 i18n（`v2.0.0`）
 
-- **完整中英文覆盖**：`656` 组经静态类型校验 100% 对齐的双语词条，零外部 i18n 运行时依赖，并与 `dist/hooks/entry.cjs` 物理隔离以守护 Hook 体积与冷启动性能。
+- **完整中英文覆盖**：`657` 组经静态类型校验 100% 对齐的双语词条，零外部 i18n 运行时依赖，并与 `dist/hooks/entry.cjs` 物理隔离以守护 Hook 体积与冷启动性能。
 - **自动识别与跨面板同步**：自动读取 `hostContext.locale`（`zh-*` → `zh-CN`，其余回退 `en`），支持在 **设置** 中手动切换 `自动` / `English` / `简体中文`，并通过 `ui-prefs.json`（`TelemetrySnapshot.uiPrefs`）在多个打开的 iframe 间实时同步；底层提供 `registerLocalePack()` 便于扩展新语言包。
 - **稳定英文协议输出**：唤醒提示词、脱敏诊断报告、上下文药丸与模型诊断工具载荷始终保持稳定的英文结构化格式，确保模型解析一致性。
 
@@ -205,7 +205,7 @@ flowchart TD
 
 ### 方式一：从 GitHub Release 直接安装（零 `node_modules`）
 
-1. 前往 [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases) 下载最新版 `agy-vitals-v*.zip`（例如 `agy-vitals-v2.0.1.zip`）。
+1. 前往 [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases) 下载最新版 `agy-vitals-v*.zip`（例如 `agy-vitals-v2.0.2.zip`）。
 2. 解压至插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\agy-vitals\`
    - **macOS / Linux**：`~/.gemini/config/plugins/agy-vitals/`

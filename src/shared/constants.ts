@@ -5,7 +5,7 @@
 
 export const PLUGIN_NAME = "agy-vitals";
 export const PLUGIN_DISPLAY_NAME = "AGY Vitals";
-export const PLUGIN_VERSION = "2.0.1";
+export const PLUGIN_VERSION = "2.0.2";
 
 export const MCP_SERVER_KEY = "core";
 export const MCP_SERVER_FULL_NAME = "agy-vitals_core";
