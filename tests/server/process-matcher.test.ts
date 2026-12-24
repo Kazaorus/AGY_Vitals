@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildExcludedPidSet,
   buildProcessTreeDigest,
+  classifyOpaqueBoundary,
   matchTasksToProcesses,
   type ProcessMatchTaskInput,
   stripAntigravityPowerShellPreamble,
@@ -562,5 +563,99 @@ describe("ProcessMatcher", () => {
     expect(simB?.ambiguousTie).toBe(true);
     expect(simA?.confidence).toBe("low");
     expect(simB?.confidence).toBe("low");
+  });
+
+  it("Test 6: classifies opaque proxy boundaries without lowering confidence and excludes WSL2 host processes (PREC-01, D-01)", () => {
+    expect(classifyOpaqueBoundary([{ name: "wsl.exe" }])).toBe("wsl_vm");
+    expect(classifyOpaqueBoundary([{ name: "WSLHost.exe" }])).toBe("wsl_vm");
+    expect(classifyOpaqueBoundary([{ name: "ssh.exe" }])).toBe("remote_ssh");
+    expect(classifyOpaqueBoundary([{ name: "plink.exe" }])).toBe("remote_ssh");
+    expect(classifyOpaqueBoundary([{ name: "docker.exe" }])).toBe("container_proxy");
+    expect(classifyOpaqueBoundary([{ name: "podman.exe" }])).toBe("container_proxy");
+    expect(classifyOpaqueBoundary([{ name: "kubectl.exe" }])).toBe("container_proxy");
+    expect(classifyOpaqueBoundary([{ name: "adb.exe" }])).toBe("container_proxy");
+    expect(classifyOpaqueBoundary([{ name: "node.exe" }], "node app.js")).toBe("none");
+
+    // Fallback to leading command tokens when process list is empty
+    expect(classifyOpaqueBoundary([], "wsl -d Ubuntu -- bash -lc 'npm test'")).toBe("wsl_vm");
+    expect(classifyOpaqueBoundary([], "ssh user@host 'ls -la'")).toBe("remote_ssh");
+    expect(classifyOpaqueBoundary([], "plink -ssh user@host uptime")).toBe("remote_ssh");
+    expect(classifyOpaqueBoundary([], "docker exec -it app sh")).toBe("container_proxy");
+
+    // Precedence: wsl_vm > remote_ssh > container_proxy
+    expect(classifyOpaqueBoundary([{ name: "docker.exe" }, { name: "wsl.exe" }])).toBe("wsl_vm");
+    expect(classifyOpaqueBoundary([{ name: "docker.exe" }, { name: "ssh.exe" }])).toBe(
+      "remote_ssh",
+    );
+
+    const t0 = Date.parse("2026-11-27T10:00:00.000Z");
+    const processes: OsProcessSample[] = [
+      makeSample({
+        pid: 37156,
+        parentPid: 4,
+        name: "language_server.exe",
+        creationTimeMs: t0 - 60_000,
+      }),
+      makeSample({
+        pid: 70001,
+        parentPid: 4,
+        name: "vmmem",
+        commandLine: "vmmem",
+        creationTimeMs: t0,
+      }),
+      makeSample({
+        pid: 70002,
+        parentPid: 4,
+        name: "vmmemWSL",
+        commandLine: "vmmemWSL",
+        creationTimeMs: t0,
+      }),
+      makeSample({
+        pid: 70003,
+        parentPid: 4,
+        name: "wslservice.exe",
+        commandLine: "wslservice.exe",
+        creationTimeMs: t0,
+      }),
+      makeSample({
+        pid: 71001,
+        parentPid: 37156,
+        name: "wsl.exe",
+        commandLine: "wsl.exe -d Ubuntu -- pytest tests/",
+        creationTimeMs: t0,
+        creationDateIso: new Date(t0).toISOString(),
+      }),
+    ];
+
+    const excluded = buildExcludedPidSet(processes, 45740);
+    expect(excluded.has(70001)).toBe(true);
+    expect(excluded.has(70002)).toBe(true);
+    expect(excluded.has(70003)).toBe(true);
+
+    const matches = matchTasksToProcesses(
+      [
+        makeTask({
+          taskCompositeId: "conv-wsl::task-1",
+          commandLine: "wsl.exe -d Ubuntu -- pytest tests/",
+          startedAt: new Date(t0).toISOString(),
+        }),
+        makeTask({
+          taskCompositeId: "conv-wsl::task-vmmem",
+          commandLine: "vmmemWSL",
+          startedAt: new Date(t0).toISOString(),
+        }),
+      ],
+      processes,
+    );
+
+    const wslMatch = matches.get("conv-wsl::task-1");
+    expect(wslMatch?.rootPid).toBe(71001);
+    expect(wslMatch?.boundaryKind).toBe("wsl_vm");
+    // probeConfidence remains decoupled from boundaryKind
+    expect(wslMatch?.confidence).toBe("high");
+
+    const vmmemMatch = matches.get("conv-wsl::task-vmmem");
+    expect(vmmemMatch?.confidence).toBe("none");
+    expect(vmmemMatch?.rootPid).toBeUndefined();
   });
 });

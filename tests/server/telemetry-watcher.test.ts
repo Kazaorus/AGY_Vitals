@@ -220,4 +220,48 @@ describe("TelemetryWatcher", () => {
     expect(snapshots[0]?.sessionTitle).toBe("Official Sidebar Title");
     expect(onChange.mock.calls.length).toBeGreaterThan(callsAfterStart);
   });
+
+  it("records transcriptUpdatedAtMs strictly from transcript.jsonl mtime and ignores task log writes (D-09)", async () => {
+    const brainRoot = await makeTempDir("agy-watcher-mtime-");
+    const convId = "conv-mtime-1";
+    const sysGen = path.join(brainRoot, convId, ".system_generated");
+    const transcriptPath = path.join(sysGen, "logs", "transcript.jsonl");
+    const taskLogPath = path.join(sysGen, "tasks", "task-7.log");
+
+    await fs.mkdir(path.join(sysGen, "logs"), { recursive: true });
+    await fs.mkdir(path.join(sysGen, "tasks"), { recursive: true });
+    await fs.writeFile(transcriptPath, "", "utf8");
+    await fs.writeFile(taskLogPath, "initial\n", "utf8");
+
+    const tTranscript = new Date("2026-12-01T10:00:00.000Z");
+    const tTaskNewer = new Date("2026-12-01T12:00:00.000Z");
+    await fs.utimes(transcriptPath, tTranscript, tTranscript);
+    await fs.utimes(taskLogPath, tTaskNewer, tTaskNewer);
+
+    const watcher = new TelemetryWatcher({
+      brainRoot,
+      enableChokidar: false,
+      reconcileIntervalMs: 60_000,
+    });
+    activeWatchers.push(watcher);
+
+    await watcher.start();
+    const snap1 = watcher.getSessionSnapshots()[0];
+    expect(snap1?.transcriptUpdatedAtMs).toBe(tTranscript.getTime());
+
+    // Write newer bytes to task log only — transcriptUpdatedAtMs must remain pinned to transcript.jsonl
+    await fs.appendFile(taskLogPath, "more output\n", "utf8");
+    const tTaskNewest = new Date("2026-12-01T14:00:00.000Z");
+    await fs.utimes(taskLogPath, tTaskNewest, tTaskNewest);
+
+    const snap2 = (await watcher.reconcileNow())[0];
+    expect(snap2?.transcriptUpdatedAtMs).toBe(tTranscript.getTime());
+
+    // Advance transcript.jsonl mtime — transcriptUpdatedAtMs must update to match
+    const tTranscriptNew = new Date("2026-12-01T15:00:00.000Z");
+    await fs.utimes(transcriptPath, tTranscriptNew, tTranscriptNew);
+
+    const snap3 = (await watcher.reconcileNow())[0];
+    expect(snap3?.transcriptUpdatedAtMs).toBe(tTranscriptNew.getTime());
+  });
 });

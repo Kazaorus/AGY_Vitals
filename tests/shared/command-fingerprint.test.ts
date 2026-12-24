@@ -229,6 +229,82 @@ describe("normalizeCommandFingerprint (D-07)", () => {
     const quotedPosix = normalizeCommandFingerprint('cd "/Users/Alice Smith" && ls "/home/alice"');
     expect(quotedPosix.sampleCommandRedacted).toBe('cd "/Users/<USER>" && ls "/home/<USER>"');
   });
+
+  it("folds closed, empty, and truncated PowerShell here-strings and POSIX heredocs into <HEREDOC> (Bug D, LDGR-03)", () => {
+    const psSingleClosed = normalizeCommandFingerprint(
+      "$code = @'\nprint('line1')\nprint('line2')\n'@\npython -c $code",
+    );
+    expect(psSingleClosed.executable).not.toMatch(/[;\s]/);
+    expect(psSingleClosed.executable).not.toContain("<truncated");
+    expect(psSingleClosed.sampleCommandRedacted).toContain("<HEREDOC>");
+    expect(psSingleClosed.sampleCommandRedacted).toContain("python -c $code");
+    expect(psSingleClosed.sampleCommandRedacted).not.toContain("line1");
+
+    const psEmpty = normalizeCommandFingerprint("@'\n'@\necho hi");
+    expect(psEmpty.sampleCommandRedacted).toBe("<HEREDOC>; echo hi");
+    expect(psEmpty.sampleCommandRedacted).toContain("echo hi");
+
+    const psDoubleTruncated = normalizeCommandFingerprint(
+      'Set-Content a.txt @"\nfirst line\nsecond',
+    );
+    expect(psDoubleTruncated.executable).toBe("set-content");
+    expect(psDoubleTruncated.sampleCommandRedacted).toContain("<HEREDOC>");
+    expect(psDoubleTruncated.sampleCommandRedacted).not.toContain("first line");
+
+    const posixHeredoc = normalizeCommandFingerprint(
+      "cat <<'EOF' > out.txt\nhello\nworld\nEOF\necho done",
+    );
+    expect(posixHeredoc.executable).toBe("cat");
+    expect(posixHeredoc.sampleCommandRedacted).toBe("cat <HEREDOC> > out.txt; echo done");
+    expect(posixHeredoc.sampleCommandRedacted).not.toContain("hello");
+
+    const posixTabIndented = normalizeCommandFingerprint("cat <<-EOF\n\tbody\n\tEOF\necho hi");
+    expect(posixTabIndented.executable).toBe("cat");
+    expect(posixTabIndented.sampleCommandRedacted).toBe("cat <HEREDOC>; echo hi");
+    expect(posixTabIndented.sampleCommandRedacted).not.toContain("body");
+
+    const posixTruncated = normalizeCommandFingerprint("python - <<PY\nimport sys\nprint(1)");
+    expect(posixTruncated.executable).toBe("python");
+    expect(posixTruncated.sampleCommandRedacted).toBe("python - <HEREDOC>");
+
+    // Idempotency: normalizing an already-normalized output preserves clean single-token executable
+    const secondPass = normalizeCommandFingerprint(posixHeredoc.fingerprint);
+    expect(secondPass.executable).toBe("cat");
+    expect(secondPass.executable).not.toMatch(/[;\s]/);
+  });
+
+  it("WR-04: does not fold bitwise << inside quoted inline scripts or trailing user@/foo @ strings", () => {
+    const pyShift = normalizeCommandFingerprint('python -c "x = a << mask\nprint(x)"');
+    expect(pyShift.executable).toBe("python");
+    expect(pyShift.sampleCommandRedacted).not.toContain("<HEREDOC>");
+    expect(pyShift.sampleCommandRedacted).toContain("print(x)");
+
+    const nodeShift = normalizeCommandFingerprint(
+      'node -e "const y = 1 << shift;\nconsole.log(y)"',
+    );
+    expect(nodeShift.executable).toBe("node");
+    expect(nodeShift.sampleCommandRedacted).not.toContain("<HEREDOC>");
+    expect(nodeShift.sampleCommandRedacted).toContain("console.log(y)");
+
+    const quotedDoubleUserAt = normalizeCommandFingerprint('echo "user@"\necho done');
+    expect(quotedDoubleUserAt.sampleCommandRedacted).not.toContain("<HEREDOC>");
+    expect(quotedDoubleUserAt.sampleCommandRedacted).toContain("echo done");
+
+    const quotedSingleUserAt = normalizeCommandFingerprint("echo 'user@'\necho done");
+    expect(quotedSingleUserAt.sampleCommandRedacted).not.toContain("<HEREDOC>");
+    expect(quotedSingleUserAt.sampleCommandRedacted).toContain("echo done");
+
+    const quotedSpaceAt = normalizeCommandFingerprint('echo "foo @"\necho done');
+    expect(quotedSpaceAt.sampleCommandRedacted).not.toContain("<HEREDOC>");
+    expect(quotedSpaceAt.sampleCommandRedacted).toContain("echo done");
+  });
+
+  it("never leaves <truncated or semicolons in executable", () => {
+    const truncated = normalizeCommandFingerprint("<truncated_command>");
+    expect(truncated.executable).toBe("<SCRIPT>");
+    expect(truncated.executable).not.toContain("<truncated");
+    expect(truncated.executable).not.toMatch(/[;\s]/);
+  });
 });
 
 describe("inferGovernanceRuleIds", () => {

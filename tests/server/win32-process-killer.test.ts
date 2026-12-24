@@ -136,6 +136,9 @@ describe("Win32ProcessKiller five-guard security engine", () => {
       "language_server_windows_x64.exe",
       "agy.exe",
       "code.exe",
+      "vmmem",
+      "vmmemWSL",
+      "wslservice.exe",
     ]) {
       expect(isCriticalOrHostProcessName(critical), critical).toBe(true);
     }
@@ -343,6 +346,55 @@ describe("Win32ProcessKiller five-guard security engine", () => {
       task: makeEligibleTask(),
     });
     expect(resDesc.guardCode).toBe("GUARD_DESCENDANT_BLOCKLISTED");
+
+    // Guard 1: Direct target and /T descendant blocklist for WSL2 VM/service processes (D-01)
+    for (const wslName of ["vmmem", "vmmemWSL", "wslservice.exe"]) {
+      const killerWslDirect = new Win32ProcessKiller({
+        dataDir,
+        selfPid: 9000,
+        execFileRunner: makeRunner({
+          targets: [
+            {
+              ProcessId: 4000,
+              ParentProcessId: 100,
+              Name: wslName,
+              CreationDateIso: "2026-11-28T10:00:00.000Z",
+            },
+          ],
+          ancestors: [{ ProcessId: 9000, ParentProcessId: 8000, Name: "node.exe" }],
+          descendants: [],
+        }),
+      });
+      const resWslDirect = await killerWslDirect.killTree({
+        request: { taskKey: "conv-1/task-9", conversationId: "conv-1", targetPids: [4000] },
+        task: makeEligibleTask(),
+      });
+      expect(resWslDirect.ok, `direct ${wslName}`).toBe(false);
+      expect(resWslDirect.guardCode, `direct ${wslName}`).toBe("GUARD_SYSTEM_OR_ANCESTOR_PID");
+
+      const killerWslDesc = new Win32ProcessKiller({
+        dataDir,
+        selfPid: 9000,
+        execFileRunner: makeRunner({
+          targets: [
+            {
+              ProcessId: 4000,
+              ParentProcessId: 100,
+              Name: "wsl.exe",
+              CreationDateIso: "2026-11-28T10:00:00.000Z",
+            },
+          ],
+          ancestors: [{ ProcessId: 9000, ParentProcessId: 8000, Name: "node.exe" }],
+          descendants: [{ ProcessId: 4060, ParentProcessId: 4000, Name: wslName }],
+        }),
+      });
+      const resWslDesc = await killerWslDesc.killTree({
+        request: { taskKey: "conv-1/task-9", conversationId: "conv-1", targetPids: [4000] },
+        task: makeEligibleTask(),
+      });
+      expect(resWslDesc.ok, `descendant ${wslName}`).toBe(false);
+      expect(resWslDesc.guardCode, `descendant ${wslName}`).toBe("GUARD_DESCENDANT_BLOCKLISTED");
+    }
 
     // Guard 3: CreationDate TOCTOU mismatch (PID recycled 2 minutes later)
     const killerToctou = new Win32ProcessKiller({

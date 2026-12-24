@@ -5,7 +5,7 @@
 
 export const PLUGIN_NAME = "agy-vitals";
 export const PLUGIN_DISPLAY_NAME = "AGY Vitals";
-export const PLUGIN_VERSION = "2.0.2";
+export const PLUGIN_VERSION = "2.1.0";
 
 export const MCP_SERVER_KEY = "core";
 export const MCP_SERVER_FULL_NAME = "agy-vitals_core";
@@ -266,3 +266,21 @@ export const DANGLING_PRETOOL_MAX_AGE_MS = 1_800_000;
 
 // Quick 261205-wdv: Telemetry idle auto-pause threshold (single numeric literal for tree-shaking)
 export const TELEMETRY_IDLE_PAUSE_MS = 60_000;
+
+// Phase 11: False-positive convergence, opaque boundary guard, and bounded log-tail hints (single numeric literals for tree-shaking)
+export const OPAQUE_BOUNDARY_DEADLOCK_MS = 600_000;
+export const OPAQUE_BOUNDARY_MAX_TIMEOUT_MS = 1_800_000;
+export const ZOMBIE_CONSECUTIVE_UNMATCHED_SAMPLES = 2;
+export const ZOMBIE_SESSION_ACTIVITY_GRACE_MS = 45_000;
+export const LOG_TAIL_HINT_MAX_TASKS = 8;
+export const LOG_TAIL_HINT_CHUNK_BYTES = 2_048;
+
+// Phase 12: On-demand WSL2 guest-side lightweight probe (single numeric literals for tree-shaking)
+export const WSL_GUEST_COOLDOWN_MS = 15_000;
+export const WSL_GUEST_TIMEOUT_MS = 4_000;
+export const WSL_GUEST_DISTRO_TTL_MS = 15_000;
+export const WSL_GUEST_MAX_BUFFER_BYTES = 2_097_152;
+export const WSL_GUEST_MAX_SCAN_PIDS = 512;
+export const WSL_GUEST_MAX_CMDLINE_BYTES = 512;
+export const WSL_GUEST_CONSECUTIVE_ZERO_SAMPLES = 2;
+export const WSL_GUEST_MAX_COMM_CHARS = 64;

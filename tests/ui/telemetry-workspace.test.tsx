@@ -1071,10 +1071,10 @@ describe("TelemetryWorkspace states, discrepancy sorting, and multi-surface layo
       "truncate",
     );
 
-    // Primary row uses basis-[200px] overflow-hidden on left group so narrow panes wrap metrics instead of overlapping.
+    // Primary row keeps basis-[200px] without overflow-hidden so the breathing-dot glow is never clipped (D-13).
     const leftGroup = zombieBtn.firstElementChild as HTMLElement;
     expect(leftGroup.className).toContain("basis-[200px]");
-    expect(leftGroup.className).toContain("overflow-hidden");
+    expect(leftGroup.className).not.toContain("overflow-hidden");
 
     // Health diagnostic subrow renders outside the primary <button> with human-readable root cause & Wakeup Needed.
     const subrow = within(zombieCard).getByTestId("task-diagnostic-subrow");

@@ -29,13 +29,13 @@ When running asynchronous background commands or multi-agent workflows in **Goog
 
 **AGY Vitals** solves these problems end-to-end using **100% official Antigravity 2.0 extension paths** (SEP-1865 MCP Apps, Lifecycle Hooks, `rules/AGENTS.md`, `skills/`, and `ConversationService`) — **zero Electron host patching, zero CDP DOM injection, zero external daemon, and zero `node_modules/` in the deployed plugin bundle**.
 
-> **What's New in `v2.0.0`:** Full **English / 简体中文 bilingual UI** (`656` paired keys), **SEP-1865 diagnostic context pills** (`app.updateModelContext()`), **cross-session Reliability Insights** (`HistoryLedger` + hang-pattern fingerprinting), and **declarative offline Custom Hygiene Rule Packs** with static ReDoS protection and a zero-write Dry-Run Tester ([read the Rule Packs Guide](docs/custom-rule-packs.md)). See [CHANGELOG.md](CHANGELOG.md) for the complete list.
+> **What's New in `v2.1.0`:** **Cross-boundary proxy false-positive convergence** (`wsl_vm` / `remote_ssh` / `container_proxy` guard + `NotificationTimeoutSeconds` grace + bounded `2 KB` log-tail classifier + `ZOMBIE_STALE` 2-sample/45s busy gate), **History Ledger & `<HEREDOC>` command fingerprint integrity fixes**, and an **on-demand read-only WSL2 Guest-side `/proc` probe** (zero daemon, zero new Settings switches, Linux 6.18 `anon_pipe_read` ready, safe `Kill Tree` excluding `vmmemWSL`). See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
 ---
 
 ## Multi-Surface Showcase
 
-AGY Vitals ships a single self-contained `ui://agy-vitals/app.html` (`~933 KB`, strict `default-src 'none'` CSP) with a responsive high-DPI 5-view header that adapts automatically to Antigravity's light/dark theme tokens across all three native surfaces:
+AGY Vitals ships a single self-contained `ui://agy-vitals/app.html` (`~952 KB`, strict `default-src 'none'` CSP) with a responsive high-DPI 5-view header that adapts automatically to Antigravity's light/dark theme tokens across all three native surfaces:
 
 | Surface                  | Entrypoint         | Primary Focus                                                                                                                                                                                                                                            |
 | ------------------------ | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -66,10 +66,12 @@ AGY Vitals ships a single self-contained `ui://agy-vitals/app.html` (`~933 KB`, 
 
 ## Key Features
 
-### 1. Six-State Optical Health Diagnostics & On-Demand Windows OS Probe
+### 1. Six-State Optical Health Diagnostics, Cross-Boundary Guard & On-Demand WSL2 Guest Probe
 
 - **Zero Polling When Active**: Running tasks producing log output trigger **zero** OS process queries.
 - **Batched Windows 11/10 CIM Probe**: Only when a shell task goes silent past the configurable threshold (`15s` default) does `Win32ProcessProbe` execute a single-flight batched PowerShell 5.1 `Get-CimInstance Win32_Process` query (UTF-8, `@(...)` array normalization, `BigInt` 100ns CPU + disk I/O + `OtherTransferCount` deltas — zero deprecated `wmic.exe`).
+- **Opaque Cross-Boundary Proxy Guard & Bounded Log-Tail Diagnostics (`v2.1.0`)**: Decouples `probeConfidence` from `boundaryKind` (`wsl_vm`, `remote_ssh`, `container_proxy`), blocks `vmmem`/`vmmemwsl`/`wslservice.exe` in both exclusion and Guard 1 kill lists, respects `NotificationTimeoutSeconds` (`[600s, 1800s]` fallback grace), inspects up to `8 × 2 KB` log tails on demand for silent candidates, and adds `ZOMBIE_STALE` 2-sample + `45s` same-session busy gating (`exitDeliveryPending`) to eliminate false positives during long builds or queued exit notifications.
+- **On-Demand Read-Only WSL2 Guest `/proc` Probe (`v2.1.0`)**: With zero external daemon and zero new Settings toggles (`role="switch" === 5`), automatically samples already-running WSL2 distros (`15s` cooldown, `4s` timeout, strict `-d` allowlist, never cold-starts stopped distros, static zero-interpolation `/bin/sh` `/proc` script) to distinguish active Linux CPU/I/O (`active_compute`), active TCP remote waits (`remote_wait`), and `/dev/null` non-interactive waits (`non_interactive_wait`) from confirmed `stdin` pipe/TTY deadlocks (`pipe_read`, Linux 6.18 `anon_pipe_read`, `n_tty_read`, `tty_read`, `do_poll`) — surfacing redacted guest evidence in `TaskCapsuleRow`, `LiveLogDrawer`, and `vitals_get_diagnostics` while allowing one-click Win32 `Kill Tree` without touching `vmmemWSL`.
 - **Two-Phase Orphan Grandchild Topology & Port Detection**: Traces detached orphan grandchildren (`GRANDCHILD_HANDLE_LEAK`) and runs secondary on-demand `Get-NetTCPConnection -State Listen` checks only for deadlocked/zombie trees to surface lingering ports (e.g. `:3000`, `:5173`).
 - **Cross-Platform Abstraction**: Pluggable `IOsProcessProbe` and `IProcessKiller` automatically fall back cleanly on Linux/macOS (`FallbackNoopProbe` / `FallbackNoopProcessKiller`).
 
@@ -84,7 +86,7 @@ AGY Vitals ships a single self-contained `ui://agy-vitals/app.html` (`~933 KB`, 
 
 ### 2. Source-Level Governance Hooks, Rules & Zero-Token Inline Alerts
 
-- **Sub-75ms Zero-Dependency CJS Hook (`dist/hooks/entry.cjs`, `19.2 KB < 20 KB`)**:
+- **Sub-75ms Zero-Dependency CJS Hook (`dist/hooks/entry.cjs`, `19.9 KB < 20 KB`)**:
   - `PreToolUse` (`run_command`): Runs a single-pass PowerShell 5.1 lexical scanner (ignoring quoted strings and here-strings) and evaluates **5 fixed tiers**: 4 locked built-in hard denies (`Start-Process`/`saps`/`start`, `cmd /c start`, `[Diagnostics.Process]::Start()`, `wscript.exe`) → custom `deny` rules → automatic `$env:PYTHONUNBUFFERED='1'; ` rewrite on safe single-line Python/Pytest commands → custom `warn` rules → allow. Short-circuits via `fs.existsSync()` when no custom `active-rules.json` is present.
   - `PostToolUse` (`run_command|invoke_subagent|manage_task`): Appends redacted execution metadata (including `matchedRuleId` and `warn` decisions) to `${PLUGIN_DATA}/events.jsonl` to boost PID attribution and feed analytics.
   - `Stop`: Strict 4-guard circuit breaker (`continuationActive` → `terminationReason` → `fullyIdle` → idempotent lock) with **zero forced continuation loops**.
@@ -120,7 +122,7 @@ AGY Vitals ships a single self-contained `ui://agy-vitals/app.html` (`~933 KB`, 
 
 ### 6. Bilingual UI & Extensible i18n (`v2.0.0`)
 
-- **English & Simplified Chinese (`zh-CN`)**: `657` statically verified paired translation keys with zero external i18n runtime dependencies, physically isolated from `dist/hooks/entry.cjs` to protect hook size and cold-start speed.
+- **English & Simplified Chinese (`zh-CN`)**: `673` statically verified paired translation keys with zero external i18n runtime dependencies, physically isolated from `dist/hooks/entry.cjs` to protect hook size and cold-start speed.
 - **Auto-Detection & Cross-Surface Sync**: Automatically maps `hostContext.locale` (`zh-*` → `zh-CN`, fallback `en`), lets you pick `Auto` / `English` / `简体中文` in **Settings**, and syncs across open iframes via `ui-prefs.json` (`TelemetrySnapshot.uiPrefs`). Extensible via `registerLocalePack()`.
 - **Stable English Wire Formats**: Wakeup prompts, diagnostic reports, context pills, and model tool payloads remain in deterministic English for consistent LLM parsing regardless of UI language.
 
@@ -145,7 +147,7 @@ flowchart TD
     AuxUI["Session Side Pane (aux_pane)"]
     GlobalUI["Global Sidebar Board (global)"]
     InlineUI["Inline Snapshot Card (inline)"]
-    Hooks["Lifecycle Hooks (entry.cjs 19.2 KB)"]
+    Hooks["Lifecycle Hooks (entry.cjs 19.9 KB)"]
     LS["ConversationService (Connect HTTP+JSON)"]
   end
 
@@ -153,7 +155,7 @@ flowchart TD
     ModelTools["4 Model-Visible Tools (incl. vitals_get_diagnostics < 50 KB)"]
     AppTools["18 App-Only Tools (telemetry, prefs, rescue, analytics, rules)"]
     TelSvc["TelemetryService + Chokidar Narrow Watcher + Byte-Offset Tailer"]
-    Diag["Win32ProcessProbe (On-Demand CIM) + 6-State HealthStateMachine"]
+    Diag["Win32ProcessProbe (CIM) + WslGuestProbe (/proc) + 6-State HealthStateMachine"]
     Killer["Win32ProcessKiller (5 Guards + TOCTOU + taskkill /T /F)"]
     EscMgr["EscalationManager (Grace + Fingerprint + Circuit Breaker)"]
     Ledger["HistoryLedger (Dual-Chain Atomic JSONL + Fingerprinter)"]
@@ -205,7 +207,7 @@ flowchart TD
 
 ### Option 1: Install from GitHub Release (Zero `node_modules`)
 
-1. Download the latest `agy-vitals-v*.zip` archive (e.g. `agy-vitals-v2.0.2.zip`) from [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases).
+1. Download the latest `agy-vitals-v*.zip` archive (e.g. `agy-vitals-v2.1.0.zip`) from [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases).
 2. Extract the archive directly into:
    - **Windows**: `%USERPROFILE%\.gemini\config\plugins\agy-vitals\`
    - **macOS / Linux**: `~/.gemini/config/plugins/agy-vitals/`
@@ -249,7 +251,7 @@ npm run deploy:uninstall
 ```bash
 npm run typecheck   # TypeScript 7.0 strict type checking
 npm run lint        # Biome 2 lint & formatting verification
-npm test            # Vitest 5 full suite (56 test files / 528 tests across shared, server, hooks, scripts, integration, UI)
+npm test            # Vitest 5 full suite (62 test files / 639 tests across shared, server, hooks, scripts, integration, UI)
 npm run build       # Builds server ESM, < 20 KB hook CJS, single-file UI HTML, and validates dist-plugin/ gates
 ```
 

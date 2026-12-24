@@ -918,4 +918,239 @@ describe("HistoryLedger", () => {
       await ledger.close();
     }
   });
+
+  it("freezes maxQuietDurationMs for already-terminal tasks without rewriting task-history.jsonl (T6, Bug A)", async () => {
+    const dataDir = await makeTempDir("agy-vitals-ledger-freeze-quiet-");
+    let nowMs = Date.parse("2026-12-23T10:00:00.000Z");
+    const ledger = new HistoryLedger({
+      dataDir,
+      nowFn: () => nowMs,
+    });
+
+    try {
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-1",
+            taskKey: "conv-1/task-2",
+            status: "completed",
+            finishedAt: "2026-12-23T10:00:10.000Z",
+            quietDurationMs: 4_000,
+          }),
+        ],
+        nowMs,
+      );
+      await ledger.flush();
+
+      const historyPath = path.join(dataDir, TASK_HISTORY_FILENAME);
+      const firstRaw = await fs.readFile(historyPath, "utf8");
+      const firstStat = await fs.stat(historyPath);
+
+      // Subsequent poll with inflated quietDurationMs must NOT update maxQuietDurationMs or rewrite disk.
+      nowMs += 300_000;
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-1",
+            taskKey: "conv-1/task-2",
+            status: "completed",
+            finishedAt: "2026-12-23T10:00:10.000Z",
+            quietDurationMs: 304_000,
+          }),
+        ],
+        nowMs,
+      );
+      await ledger.flush();
+
+      const secondRaw = await fs.readFile(historyPath, "utf8");
+      const secondStat = await fs.stat(historyPath);
+      expect(secondRaw).toBe(firstRaw);
+      expect(secondStat.mtimeMs).toBe(firstStat.mtimeMs);
+
+      const analytics = await ledger.query({ scope: "all", timeWindow: "all" });
+      expect(analytics.kpi.avgQuietDurationMs).toBe(4_000);
+    } finally {
+      await ledger.close();
+    }
+  });
+
+  it("WR-05: resumes updating maxQuietDurationMs when a terminal task restarts under the same taskKey", async () => {
+    const dataDir = await makeTempDir("agy-vitals-ledger-restart-quiet-");
+    let nowMs = Date.parse("2026-12-23T10:00:00.000Z");
+    const ledger = new HistoryLedger({
+      dataDir,
+      nowFn: () => nowMs,
+    });
+
+    try {
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-1",
+            taskKey: "conv-1/task-restart",
+            status: "completed",
+            finishedAt: "2026-12-23T10:00:10.000Z",
+            quietDurationMs: 4_000,
+          }),
+        ],
+        nowMs,
+      );
+      await ledger.flush();
+
+      // Same taskKey restarts into running state -> maxQuietDurationMs must unfreeze and update.
+      nowMs += 60_000;
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-1",
+            taskKey: "conv-1/task-restart",
+            status: "running",
+            quietDurationMs: 50_000,
+          }),
+        ],
+        nowMs,
+      );
+      await ledger.flush();
+
+      const historyPath = path.join(dataDir, TASK_HISTORY_FILENAME);
+      const restartedLine = JSON.parse((await fs.readFile(historyPath, "utf8")).trim()) as {
+        finalStatus: string;
+        maxQuietDurationMs: number;
+      };
+      expect(restartedLine.finalStatus).toBe("running");
+      expect(restartedLine.maxQuietDurationMs).toBe(50_000);
+
+      // Transitions back to completed with 60s -> captures 60s, then freezes on subsequent completed polls.
+      nowMs += 10_000;
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-1",
+            taskKey: "conv-1/task-restart",
+            status: "completed",
+            finishedAt: new Date(nowMs).toISOString(),
+            quietDurationMs: 60_000,
+          }),
+        ],
+        nowMs,
+      );
+      await ledger.flush();
+
+      nowMs += 120_000;
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-1",
+            taskKey: "conv-1/task-restart",
+            status: "completed",
+            finishedAt: new Date(nowMs - 120_000).toISOString(),
+            quietDurationMs: 180_000,
+          }),
+        ],
+        nowMs,
+      );
+      await ledger.flush();
+
+      const finalLine = JSON.parse((await fs.readFile(historyPath, "utf8")).trim()) as {
+        finalStatus: string;
+        maxQuietDurationMs: number;
+      };
+      expect(finalLine.finalStatus).toBe("completed");
+      expect(finalLine.maxQuietDurationMs).toBe(60_000);
+    } finally {
+      await ledger.close();
+    }
+  });
+
+  it("aligns rootCause by peak health severity in both upsert and disk merge paths (T7, Bug C)", async () => {
+    const dataDir = await makeTempDir("agy-vitals-ledger-peak-rootcause-");
+    let nowMs = Date.parse("2026-12-23T10:00:00.000Z");
+    const ledger = new HistoryLedger({
+      dataDir,
+      nowFn: () => nowMs,
+    });
+
+    try {
+      // Incremental upsert: SUSPECTED_DEADLOCK (STDIN_BLOCKED) -> ZOMBIE_STALE (PROCESS_EXITED_STALE_STATE)
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-1",
+            taskKey: "conv-1/task-7",
+            status: "silent",
+            quietDurationMs: 45_000,
+            health: {
+              healthState: "SUSPECTED_DEADLOCK",
+              rootCause: "STDIN_BLOCKED",
+              wakeupNeeded: true,
+              probeMode: "win32_cim",
+              probeConfidence: "high",
+              listeningPorts: [],
+              consecutiveZeroGrowth: 3,
+              evaluatedAt: new Date(nowMs).toISOString(),
+            },
+          }),
+        ],
+        nowMs,
+      );
+
+      nowMs += 10_000;
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-1",
+            taskKey: "conv-1/task-7",
+            status: "silent",
+            quietDurationMs: 55_000,
+            health: {
+              healthState: "ZOMBIE_STALE",
+              rootCause: "PROCESS_EXITED_STALE_STATE",
+              wakeupNeeded: true,
+              probeMode: "win32_cim",
+              probeConfidence: "high",
+              listeningPorts: [],
+              consecutiveZeroGrowth: 4,
+              evaluatedAt: new Date(nowMs).toISOString(),
+            },
+          }),
+        ],
+        nowMs,
+      );
+      await ledger.flush();
+
+      const historyPath = path.join(dataDir, TASK_HISTORY_FILENAME);
+      const rawLine = (await fs.readFile(historyPath, "utf8")).trim();
+      const parsed = JSON.parse(rawLine) as {
+        peakHealthState: string;
+        rootCause: string;
+      };
+      expect(parsed.peakHealthState).toBe("SUSPECTED_DEADLOCK");
+      expect(parsed.rootCause).toBe("STDIN_BLOCKED");
+
+      // Also exercise mergeTaskRecords() by appending a duplicate ZOMBIE_STALE line and reloading.
+      const lowerSeverityDuplicate = {
+        ...JSON.parse(rawLine),
+        lastSeenAt: new Date(nowMs + 5_000).toISOString(),
+        peakHealthState: "ZOMBIE_STALE",
+        rootCause: "PROCESS_EXITED_STALE_STATE",
+      };
+      await fs.writeFile(
+        historyPath,
+        `${rawLine}\n${JSON.stringify(lowerSeverityDuplicate)}\n`,
+        "utf8",
+      );
+
+      const reloaded = new HistoryLedger({ dataDir, nowFn: () => nowMs + 10_000 });
+      try {
+        const analytics = await reloaded.query({ scope: "all", timeWindow: "all" });
+        expect(analytics.rootCauseDistribution).toEqual([
+          { rootCause: "STDIN_BLOCKED", count: 1, percentage: 100 },
+        ]);
+      } finally {
+        await reloaded.close();
+      }
+    } finally {
+      await ledger.close();
+    }
+  });
 });

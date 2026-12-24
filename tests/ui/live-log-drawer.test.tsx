@@ -529,4 +529,122 @@ describe("LiveLogDrawer pagination, Auto-Follow, redaction copy, and Backstops",
     expect(subBadge.textContent).toBe("9b8c/task-5");
     expect(within(subBadge).getByText("9b8c/").getAttribute("aria-hidden")).toBe("true");
   });
+
+  it("renders lightweight info banners for opaque boundary (D-04) and exitDeliveryPending (D-10)", () => {
+    const { rerender, props } = renderDrawer({
+      task: makeTask({
+        status: "silent",
+        health: {
+          healthState: "SILENT_COMPUTING",
+          boundaryKind: "wsl_vm",
+          exitDeliveryPending: true,
+          wakeupNeeded: false,
+          probeMode: "win32_cim",
+          probeConfidence: "medium",
+          listeningPorts: [],
+          consecutiveZeroGrowth: 1,
+          evaluatedAt: "2026-12-23T01:00:00.000Z",
+        },
+      }),
+    });
+
+    const boundaryBanner = screen.getByTestId("drawer-boundary-hint");
+    expect(boundaryBanner.textContent).toBe("WSL2 proxy boundary (guest activity opaque)");
+    expect(boundaryBanner.className).toContain("bg-status-info-bg");
+    expect(boundaryBanner.className).toContain("text-status-info");
+
+    const pendingBanner = screen.getByTestId("drawer-exit-pending-hint");
+    expect(pendingBanner.textContent).toBe("Exit delivery pending (session busy)");
+    expect(pendingBanner.className).toContain("bg-status-info-bg");
+    expect(pendingBanner.className).toContain("text-status-info");
+
+    rerender(
+      <LiveLogDrawer
+        {...props}
+        task={makeTask({
+          status: "silent",
+          health: {
+            healthState: "SILENT_COMPUTING",
+            boundaryKind: "none",
+            exitDeliveryPending: false,
+            wakeupNeeded: false,
+            probeMode: "win32_cim",
+            probeConfidence: "high",
+            listeningPorts: [],
+            consecutiveZeroGrowth: 0,
+            evaluatedAt: "2026-12-23T01:00:00.000Z",
+          },
+        })}
+      />,
+    );
+
+    expect(screen.queryByTestId("drawer-boundary-hint")).toBeNull();
+    expect(screen.queryByTestId("drawer-exit-pending-hint")).toBeNull();
+  });
+
+  it("renders structured WSL2 guest evidence when probeStatus is ok and soft fallback otherwise (D-08)", () => {
+    const { props, rerender } = renderDrawer({
+      task: makeTask({
+        status: "silent",
+        health: {
+          healthState: "SILENT_COMPUTING",
+          boundaryKind: "wsl_vm",
+          wakeupNeeded: false,
+          probeMode: "win32_cim",
+          probeConfidence: "high",
+          listeningPorts: [],
+          consecutiveZeroGrowth: 0,
+          evaluatedAt: "2026-12-24T12:00:00.000Z",
+          wslGuest: {
+            probeStatus: "ok",
+            verdict: "remote_wait",
+            distro: "Ubuntu",
+            leafPid: 5123,
+            leafComm: "python3",
+            wchan: "do_poll",
+            stdinKind: "dev_null",
+            establishedTcpCount: 2,
+            sampledAt: "2026-12-24T12:00:00.000Z",
+            consecutiveZeroGrowth: 1,
+          },
+        },
+      }),
+    });
+
+    const okSummary = screen.getByText(/WSL2 Ubuntu/).textContent ?? "";
+    expect(okSummary).toContain("WSL2 Ubuntu");
+    expect(okSummary).toContain("python3 (PID 5123)");
+    expect(okSummary).toContain("wchan do_poll");
+    expect(okSummary).toContain("stdin dev_null");
+    expect(okSummary).toContain("2 TCP");
+
+    rerender(
+      <LiveLogDrawer
+        {...props}
+        task={makeTask({
+          status: "silent",
+          health: {
+            healthState: "SILENT_COMPUTING",
+            boundaryKind: "wsl_vm",
+            wakeupNeeded: false,
+            probeMode: "win32_cim",
+            probeConfidence: "medium",
+            listeningPorts: [],
+            consecutiveZeroGrowth: 1,
+            evaluatedAt: "2026-12-24T12:00:00.000Z",
+            wslGuest: {
+              probeStatus: "timeout",
+              verdict: "inconclusive",
+              sampledAt: "2026-12-24T12:00:00.000Z",
+              consecutiveZeroGrowth: 0,
+            },
+          },
+        })}
+      />,
+    );
+
+    expect(
+      screen.getByText(/WSL2 probe fallback \(timeout\); keeping cross-boundary guard/),
+    ).not.toBeNull();
+  });
 });

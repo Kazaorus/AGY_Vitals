@@ -55,7 +55,7 @@ export function SubagentNodeRow({
 
   const content = (
     <>
-      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+      <div className="flex min-w-0 flex-1 items-center gap-2">
         {collapsible ? (
           expanded ? (
             <ChevronDown size={16} className="shrink-0 text-fg-2" aria-hidden="true" />

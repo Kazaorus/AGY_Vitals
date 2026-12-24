@@ -280,12 +280,53 @@ export interface SubagentSummary {
 // Phase 3: Windows OS Process Probe & 6-State Health Diagnostics Contract
 // ---------------------------------------------------------------------------
 
+export type OpaqueBoundaryKind = "none" | "wsl_vm" | "remote_ssh" | "container_proxy";
+
+// ---------------------------------------------------------------------------
+// Phase 12: On-Demand WSL2 Guest-Side Lightweight Probe Contract (redacted)
+// ---------------------------------------------------------------------------
+
+export type WslGuestProbeStatus =
+  | "ok"
+  | "no_match"
+  | "ambiguous"
+  | "unavailable"
+  | "timeout"
+  | "error";
+
+export type WslGuestVerdict =
+  | "active_compute"
+  | "remote_wait"
+  | "non_interactive_wait"
+  | "stdin_blocked"
+  | "inconclusive";
+
+export type WslGuestStdinKind = "dev_null" | "pipe" | "tty" | "socket" | "other" | "unknown";
+
+/**
+ * Redacted WSL2 guest diagnostic digest safe for snapshot serialization, UI rendering,
+ * and model diagnostics. Raw Linux cmdline and filesystem paths are intentionally excluded.
+ */
+export interface WslGuestDiagnostics {
+  readonly probeStatus: WslGuestProbeStatus;
+  readonly verdict: WslGuestVerdict;
+  readonly distro?: string;
+  readonly leafPid?: number;
+  readonly leafComm?: string;
+  readonly wchan?: string;
+  readonly stdinKind?: WslGuestStdinKind;
+  readonly establishedTcpCount?: number;
+  readonly sampledAt: string;
+  readonly consecutiveZeroGrowth: number;
+}
 export type TaskKind = "shell" | "schedule" | "unknown";
 export type HealthState = (typeof HEALTH_STATES)[number];
 export type HealthRootCause =
   | "GRANDCHILD_HANDLE_LEAK"
   | "STDOUT_BUFFERING"
   | "STDIN_BLOCKED"
+  | "OPAQUE_PROXY_WAIT"
+  | "UNKNOWN_SILENT"
   | "APPROVAL_GATE"
   | "PROCESS_EXITED_STALE_STATE";
 export type WakeupReason =
@@ -327,6 +368,10 @@ export interface TaskHealthDiagnostics {
   probeMode: ProbeMode;
   probeConfidence: ProbeConfidence;
   probeExempt?: boolean;
+  boundaryKind?: OpaqueBoundaryKind;
+  exitDeliveryPending?: boolean;
+  opaqueTimeoutOnly?: boolean;
+  readonly wslGuest?: WslGuestDiagnostics;
   processTree?: ProcessTreeDigest;
   listeningPorts: ListeningPortInfo[];
   consecutiveZeroGrowth: number;
@@ -396,6 +441,7 @@ export interface ProcessMatchDimensions {
 export interface ProcessMatchResult {
   taskCompositeId: string;
   confidence: ProbeConfidence;
+  boundaryKind?: OpaqueBoundaryKind;
   score: number;
   ambiguousTie: boolean;
   rootPid?: number;
@@ -427,6 +473,7 @@ export interface FsTaskTelemetry {
   lastLogGrowthAt?: string;
   quietDurationMs: number;
   recentBytesPerSec: number;
+  notificationTimeoutSec?: number;
   isApprovalPending?: boolean;
   undeliveredCount?: number;
 }
@@ -445,6 +492,7 @@ export interface FsSessionTelemetry {
   annotationTitle?: string;
   sessionTitle?: string;
   lastUserViewTimeMs?: number;
+  transcriptUpdatedAtMs?: number;
   lastActivityAt: string;
   undeliveredCount: number;
   tasks: FsTaskTelemetry[];
@@ -581,6 +629,7 @@ export interface BridgeEvent {
   matchedRuleIds?: readonly string[];
   bypassSandbox?: boolean;
   waitMsBeforeAsync?: number;
+  notificationTimeoutSec?: number;
   exitCode?: number;
   durationMs?: number;
   error?: string;
@@ -947,6 +996,7 @@ export interface ModelDiagnosticsTaskSummary {
   logBytes: number;
   logExists: boolean;
   processTreeSummary?: ModelDiagnosticsProcessSummary;
+  readonly wslGuestSummary?: WslGuestDiagnostics;
   listeningPorts: number[];
   discrepancyLabel?: string;
   logTailLines?: string[];
@@ -1194,13 +1244,24 @@ export function isHealthState(value: unknown): value is HealthState {
 }
 
 /**
- * Runtime type guard for Phase 3 HealthRootCause literals.
+ * Runtime type guard for Phase 11 OpaqueBoundaryKind literals.
+ */
+export function isOpaqueBoundaryKind(value: unknown): value is OpaqueBoundaryKind {
+  return (
+    value === "none" || value === "wsl_vm" || value === "remote_ssh" || value === "container_proxy"
+  );
+}
+
+/**
+ * Runtime type guard for Phase 3/11 HealthRootCause literals.
  */
 export function isHealthRootCause(value: unknown): value is HealthRootCause {
   return (
     value === "GRANDCHILD_HANDLE_LEAK" ||
     value === "STDOUT_BUFFERING" ||
     value === "STDIN_BLOCKED" ||
+    value === "OPAQUE_PROXY_WAIT" ||
+    value === "UNKNOWN_SILENT" ||
     value === "APPROVAL_GATE" ||
     value === "PROCESS_EXITED_STALE_STATE"
   );
@@ -1283,6 +1344,90 @@ export function isProcessTreeDigest(value: unknown): value is ProcessTreeDigest 
   );
 }
 
+const WSL_GUEST_DISTRO_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+const WSL_GUEST_ISO_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function isWslGuestProbeStatus(value: unknown): value is WslGuestProbeStatus {
+  return (
+    value === "ok" ||
+    value === "no_match" ||
+    value === "ambiguous" ||
+    value === "unavailable" ||
+    value === "timeout" ||
+    value === "error"
+  );
+}
+
+function isWslGuestVerdict(value: unknown): value is WslGuestVerdict {
+  return (
+    value === "active_compute" ||
+    value === "remote_wait" ||
+    value === "non_interactive_wait" ||
+    value === "stdin_blocked" ||
+    value === "inconclusive"
+  );
+}
+
+function isWslGuestStdinKind(value: unknown): value is WslGuestStdinKind {
+  return (
+    value === "dev_null" ||
+    value === "pipe" ||
+    value === "tty" ||
+    value === "socket" ||
+    value === "other" ||
+    value === "unknown"
+  );
+}
+
+/**
+ * Runtime type guard for redacted Phase 12 WslGuestDiagnostics payloads.
+ */
+export function isWslGuestDiagnostics(value: unknown): value is WslGuestDiagnostics {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  const hasValidDistro =
+    value.distro === undefined ||
+    (typeof value.distro === "string" && WSL_GUEST_DISTRO_RE.test(value.distro));
+  const hasValidLeafPid = value.leafPid === undefined || isPositiveInteger(value.leafPid);
+  const hasValidLeafComm =
+    value.leafComm === undefined ||
+    (isNonEmptyString(value.leafComm) &&
+      value.leafComm.length <= 64 &&
+      !value.leafComm.includes("/") &&
+      !value.leafComm.includes("\\"));
+  const hasValidWchan =
+    value.wchan === undefined || (isNonEmptyString(value.wchan) && value.wchan.length <= 64);
+  const hasValidStdinKind = value.stdinKind === undefined || isWslGuestStdinKind(value.stdinKind);
+  const hasValidTcpCount =
+    value.establishedTcpCount === undefined ||
+    (typeof value.establishedTcpCount === "number" &&
+      Number.isInteger(value.establishedTcpCount) &&
+      value.establishedTcpCount >= 0);
+  const hasValidSampledAt =
+    isNonEmptyString(value.sampledAt) &&
+    WSL_GUEST_ISO_TIMESTAMP_RE.test(value.sampledAt) &&
+    !Number.isNaN(Date.parse(value.sampledAt));
+  const hasValidConsecutiveZeroGrowth =
+    typeof value.consecutiveZeroGrowth === "number" &&
+    Number.isInteger(value.consecutiveZeroGrowth) &&
+    value.consecutiveZeroGrowth >= 0;
+
+  return (
+    isWslGuestProbeStatus(value.probeStatus) &&
+    isWslGuestVerdict(value.verdict) &&
+    hasValidDistro &&
+    hasValidLeafPid &&
+    hasValidLeafComm &&
+    hasValidWchan &&
+    hasValidStdinKind &&
+    hasValidTcpCount &&
+    hasValidSampledAt &&
+    hasValidConsecutiveZeroGrowth
+  );
+}
+
 /**
  * Runtime type guard for TaskHealthDiagnostics attached to TelemetryTask.health.
  */
@@ -1298,6 +1443,10 @@ export function isTaskHealthDiagnostics(value: unknown): value is TaskHealthDiag
     isProbeMode(value.probeMode) &&
     isProbeConfidence(value.probeConfidence) &&
     (value.probeExempt === undefined || typeof value.probeExempt === "boolean") &&
+    (value.boundaryKind === undefined || isOpaqueBoundaryKind(value.boundaryKind)) &&
+    (value.exitDeliveryPending === undefined || typeof value.exitDeliveryPending === "boolean") &&
+    (value.opaqueTimeoutOnly === undefined || typeof value.opaqueTimeoutOnly === "boolean") &&
+    (value.wslGuest === undefined || isWslGuestDiagnostics(value.wslGuest)) &&
     (value.processTree === undefined || isProcessTreeDigest(value.processTree)) &&
     Array.isArray(value.listeningPorts) &&
     value.listeningPorts.every(isListeningPortInfo) &&
@@ -1650,6 +1799,7 @@ export function isBridgeEvent(value: unknown): value is BridgeEvent {
     (value.matchedRuleIds === undefined || isStringArray(value.matchedRuleIds)) &&
     bypassSandboxValid &&
     isOptionalFiniteNonNegativeNumber(value.waitMsBeforeAsync) &&
+    isOptionalFiniteNonNegativeNumber(value.notificationTimeoutSec) &&
     exitCodeValid &&
     isOptionalFiniteNonNegativeNumber(value.durationMs) &&
     isOptionalString(value.error)
@@ -2403,6 +2553,7 @@ function isModelDiagnosticsTaskSummary(value: unknown): value is ModelDiagnostic
     typeof value.logExists === "boolean" &&
     (value.processTreeSummary === undefined ||
       isModelDiagnosticsProcessSummary(value.processTreeSummary)) &&
+    (value.wslGuestSummary === undefined || isWslGuestDiagnostics(value.wslGuestSummary)) &&
     Array.isArray(value.listeningPorts) &&
     value.listeningPorts.every(isValidPort) &&
     isOptionalString(value.discrepancyLabel) &&

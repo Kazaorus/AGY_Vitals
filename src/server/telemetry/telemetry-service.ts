@@ -35,7 +35,12 @@ import {
   type ModelDiagnosticsEnvelope,
 } from "../diagnostics/model-diagnostics";
 import { OsProbeCoordinator } from "../diagnostics/probe-coordinator";
-import { createOsProcessProbe, type IOsProcessProbe } from "../probe/index";
+import {
+  createOsProcessProbe,
+  createWslGuestProbe,
+  type IOsProcessProbe,
+  type IWslGuestProbe,
+} from "../probe/index";
 import { createProcessKiller, EscalationManager, type IProcessKiller } from "../rescue/index";
 import {
   type DeleteRuleInput,
@@ -74,6 +79,7 @@ export interface TelemetryServiceOptions {
   silentThresholdMs?: number;
   idlePauseMs?: number;
   osProbe?: IOsProcessProbe;
+  wslGuestProbe?: IWslGuestProbe;
   processKiller?: IProcessKiller;
   escalationManager?: EscalationManager;
   historyLedger?: HistoryLedger;
@@ -273,8 +279,15 @@ export class TelemetryService {
         platform: options.platform,
         nowFn: options.nowFn,
       });
+    const wslGuestProbe =
+      options.wslGuestProbe ??
+      createWslGuestProbe({
+        platform: options.platform,
+        nowFn: options.nowFn,
+      });
     this.probeCoordinator = new OsProbeCoordinator({
       osProbe,
+      wslGuestProbe,
       selfPid: options.selfPid,
       nowFn: options.nowFn,
     });
@@ -662,10 +675,23 @@ export class TelemetryService {
         ...(this.nowFn ? { generatedAt: new Date(this.nowFn()).toISOString() } : {}),
       });
 
+      const transcriptUpdatedAtMsByConv = new Map<string, number>();
+      for (const session of fsSessions) {
+        if (
+          typeof session.transcriptUpdatedAtMs === "number" &&
+          Number.isFinite(session.transcriptUpdatedAtMs) &&
+          session.transcriptUpdatedAtMs > 0
+        ) {
+          transcriptUpdatedAtMsByConv.set(session.conversationId, session.transcriptUpdatedAtMs);
+        }
+      }
+
       const diagnosed = await this.probeCoordinator.diagnoseSnapshot({
         snapshot: fused,
         hookEvents: recentEvents,
         uiPrefs: effectiveUiPrefs,
+        transcriptUpdatedAtMsByConv,
+        brainRoot: this.brainRoot,
       });
 
       try {

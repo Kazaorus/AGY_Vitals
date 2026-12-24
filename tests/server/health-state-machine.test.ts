@@ -6,9 +6,11 @@ import {
   classifyDeadlockRootCause,
   type HealthEvaluationContext,
   HealthStateMachine,
+  hasStrongDeadlockLogEvidence,
   safeBigIntDelta,
   summarizeHealthCounts,
 } from "../../src/server/diagnostics/health-state-machine";
+import type { WslGuestTaskSample } from "../../src/server/probe/types";
 import { buildCompactHealthSnapshot } from "../../src/server/telemetry/telemetry-service";
 import {
   type BridgeEvent,
@@ -19,11 +21,13 @@ import {
   isHealthStateCounts,
   isHealthUnreadAlert,
   isTaskHealthDiagnostics,
+  OPAQUE_BOUNDARY_DEADLOCK_MS,
   type OsProcessSample,
   type ProcessMatchResult,
   type ProcessTreeCounters,
   type TelemetrySnapshot,
   type TelemetryTask,
+  type WslGuestStdinKind,
 } from "../../src/shared/index";
 
 const ORPHAN_FIXTURE_PATH = path.resolve(
@@ -415,13 +419,23 @@ describe("HealthStateMachine", () => {
     expect(resFresh.healthState).toBe("SILENT_COMPUTING");
     expect(resFresh.wakeupNeeded).toBe(false);
 
-    // D-06 past startup grace (> 5s) + quiet >= 15s + none match -> ZOMBIE_STALE
+    // D-06/PREC-03 past startup grace (> 5s) + quiet >= deadlockConfirmMs (30s) + 2 distinct unmatched samples -> ZOMBIE_STALE
     const zombieTask = makeTask({
       taskKey: "conv-1/task-zombie",
-      startedAt: new Date(nowMs - 25_000).toISOString(),
-      quietDurationMs: 20_000,
+      startedAt: new Date(nowMs - 35_000).toISOString(),
+      quietDurationMs: 30_000,
     });
-    const resZombie = fsm.evaluateTask(zombieTask, undefined, makeCtx({ nowMs }));
+    const resZombie1 = fsm.evaluateTask(
+      zombieTask,
+      undefined,
+      makeCtx({ nowMs, snapshotCapturedAtMs: nowMs }),
+    );
+    expect(resZombie1.healthState).toBe("SILENT_COMPUTING");
+    const resZombie = fsm.evaluateTask(
+      zombieTask,
+      undefined,
+      makeCtx({ nowMs: nowMs + 5_000, snapshotCapturedAtMs: nowMs + 5_000 }),
+    );
     expect(resZombie.healthState).toBe("ZOMBIE_STALE");
     expect(resZombie.rootCause).toBe("PROCESS_EXITED_STALE_STATE");
     expect(resZombie.wakeupNeeded).toBe(true);
@@ -526,10 +540,21 @@ describe("HealthStateMachine", () => {
         decision: "allow",
       },
     ];
+    const resHookCleared1 = fsm.evaluateTask(
+      hookApprovalTask,
+      undefined,
+      makeCtx({ nowMs, snapshotCapturedAtMs: nowMs, hookEvents: hookEventsCleared }),
+    );
+    expect(resHookCleared1.healthState).toBe("SILENT_COMPUTING");
+    // Advance past the 45s same-session main-loop busy grace after PostToolUse
     const resHookCleared = fsm.evaluateTask(
       hookApprovalTask,
       undefined,
-      makeCtx({ nowMs, hookEvents: hookEventsCleared }),
+      makeCtx({
+        nowMs: nowMs + 50_000,
+        snapshotCapturedAtMs: nowMs + 50_000,
+        hookEvents: hookEventsCleared,
+      }),
     );
     expect(resHookCleared.healthState).toBe("ZOMBIE_STALE");
 
@@ -722,10 +747,15 @@ describe("HealthStateMachine", () => {
 
     const zombieTask = makeTask({
       taskKey: "conv-1/task-zombie-alert",
-      startedAt: new Date(nowMs - 30_000).toISOString(),
-      quietDurationMs: 20_000,
+      startedAt: new Date(nowMs - 35_000).toISOString(),
+      quietDurationMs: 30_000,
     });
-    zombieTask.health = fsm.evaluateTask(zombieTask, undefined, makeCtx({ nowMs }));
+    fsm.evaluateTask(zombieTask, undefined, makeCtx({ nowMs, snapshotCapturedAtMs: nowMs }));
+    zombieTask.health = fsm.evaluateTask(
+      zombieTask,
+      undefined,
+      makeCtx({ nowMs: nowMs + 5_000, snapshotCapturedAtMs: nowMs + 5_000 }),
+    );
     expect(zombieTask.health.healthState).toBe("ZOMBIE_STALE");
     expect(zombieTask.health.wakeupReason).toBe("zombie_stale_detected");
 
@@ -969,18 +999,28 @@ describe("HealthStateMachine", () => {
       taskKey: "conv-child/task-1",
       conversationId: "conv-child",
       parentConversationId: "parent-conv-1",
-      startedAt: new Date(nowMs - 30_000).toISOString(),
-      quietDurationMs: 20_000,
+      startedAt: new Date(nowMs - 35_000).toISOString(),
+      quietDurationMs: 30_000,
     });
-    childTask.health = fsm.evaluateTask(childTask, undefined, makeCtx({ nowMs }));
+    fsm.evaluateTask(childTask, undefined, makeCtx({ nowMs, snapshotCapturedAtMs: nowMs }));
+    childTask.health = fsm.evaluateTask(
+      childTask,
+      undefined,
+      makeCtx({ nowMs: nowMs + 5_000, snapshotCapturedAtMs: nowMs + 5_000 }),
+    );
 
     const rootTask = makeTask({
       taskKey: "conv-root/task-1",
       conversationId: "conv-root",
-      startedAt: new Date(nowMs - 30_000).toISOString(),
-      quietDurationMs: 20_000,
+      startedAt: new Date(nowMs - 35_000).toISOString(),
+      quietDurationMs: 30_000,
     });
-    rootTask.health = fsm.evaluateTask(rootTask, undefined, makeCtx({ nowMs }));
+    fsm.evaluateTask(rootTask, undefined, makeCtx({ nowMs, snapshotCapturedAtMs: nowMs }));
+    rootTask.health = fsm.evaluateTask(
+      rootTask,
+      undefined,
+      makeCtx({ nowMs: nowMs + 5_000, snapshotCapturedAtMs: nowMs + 5_000 }),
+    );
 
     const alerts = buildHealthUnreadAlerts([childTask, rootTask]);
     expect(alerts).toHaveLength(2);
@@ -1030,5 +1070,1533 @@ describe("HealthStateMachine", () => {
     expect(compactChildAlert?.parentConversationId).toBe("parent-conv-1");
     expect(compactRootAlert).toBeDefined();
     expect(Object.hasOwn(compactRootAlert as object, "parentConversationId")).toBe(false);
+  });
+});
+
+describe("Phase 11 false-positive convergence (PREC-01..04)", () => {
+  it("T1: holds opaque WSL2/SSH zero-growth tasks in SILENT_COMPUTING until 600s and marks opaqueTimeoutOnly on timeout escalation", () => {
+    const fsm = new HealthStateMachine();
+    const baseMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const wslTask = makeTask({
+      taskKey: "conv-wsl/task-4056",
+      commandLine: "wsl.exe -d Ubuntu -- bash -c 'sleep 120 && echo done'",
+      quietDurationMs: 45_000,
+    });
+    const wslMatch = makeMatch(wslTask, {
+      rootPid: 4056,
+      boundaryKind: "wsl_vm",
+      counters: {
+        cpuTime100ns: 100n,
+        ioTransferBytes: 200n,
+        otherTransferBytes: 0n,
+        otherOperationCount: 0n,
+      },
+    });
+
+    // Baseline + 2 zero-growth samples at 45s -> stays SILENT_COMPUTING
+    fsm.evaluateTask(wslTask, wslMatch, makeCtx({ nowMs: baseMs, snapshotCapturedAtMs: baseMs }));
+    fsm.evaluateTask(
+      wslTask,
+      wslMatch,
+      makeCtx({ nowMs: baseMs + 5_000, snapshotCapturedAtMs: baseMs + 5_000 }),
+    );
+    const held = fsm.evaluateTask(
+      wslTask,
+      wslMatch,
+      makeCtx({ nowMs: baseMs + 10_000, snapshotCapturedAtMs: baseMs + 10_000 }),
+    );
+    expect(held.healthState).toBe("SILENT_COMPUTING");
+    expect(held.boundaryKind).toBe("wsl_vm");
+    expect(held.opaqueTimeoutOnly).toBeUndefined();
+
+    // At 600s pure opaque timeout -> SUSPECTED_DEADLOCK with opaqueTimeoutOnly: true & OPAQUE_PROXY_WAIT
+    const timedOutTask = { ...wslTask, quietDurationMs: 600_000 };
+    const escalated = fsm.evaluateTask(
+      timedOutTask,
+      wslMatch,
+      makeCtx({ nowMs: baseMs + 600_000, snapshotCapturedAtMs: baseMs + 600_000 }),
+    );
+    expect(escalated.healthState).toBe("SUSPECTED_DEADLOCK");
+    expect(escalated.rootCause).toBe("OPAQUE_PROXY_WAIT");
+    expect(escalated.opaqueTimeoutOnly).toBe(true);
+    expect(escalated.boundaryKind).toBe("wsl_vm");
+  });
+
+  it("T2: clamps dynamic notificationTimeoutSec between 600s and 1800s for opaque boundary tasks", () => {
+    const baseMs = Date.parse("2026-12-23T12:00:00.000Z");
+
+    const runScenario = (timeoutSec: number, quietMs: number) => {
+      const fsm = new HealthStateMachine();
+      const task = makeTask({
+        taskKey: `conv-t2/task-${timeoutSec}-${quietMs}`,
+        commandLine: "ssh -n user@host 'long-job'",
+        notificationTimeoutSec: timeoutSec,
+        quietDurationMs: quietMs,
+      });
+      const match = makeMatch(task, {
+        rootPid: 4158,
+        boundaryKind: "remote_ssh",
+        counters: {
+          cpuTime100ns: 10n,
+          ioTransferBytes: 20n,
+          otherTransferBytes: 0n,
+          otherOperationCount: 0n,
+        },
+      });
+      fsm.evaluateTask(task, match, makeCtx({ nowMs: baseMs, snapshotCapturedAtMs: baseMs }));
+      fsm.evaluateTask(
+        task,
+        match,
+        makeCtx({ nowMs: baseMs + 5_000, snapshotCapturedAtMs: baseMs + 5_000 }),
+      );
+      return fsm.evaluateTask(
+        task,
+        match,
+        makeCtx({ nowMs: baseMs + 10_000, snapshotCapturedAtMs: baseMs + 10_000 }),
+      );
+    };
+
+    // 300s clamps up to 600s
+    expect(runScenario(300, 599_000).healthState).toBe("SILENT_COMPUTING");
+    expect(runScenario(300, 600_000).healthState).toBe("SUSPECTED_DEADLOCK");
+    // 900s stays 900s
+    expect(runScenario(900, 899_000).healthState).toBe("SILENT_COMPUTING");
+    expect(runScenario(900, 900_000).healthState).toBe("SUSPECTED_DEADLOCK");
+    // 3600s clamps down to 1800s
+    expect(runScenario(3600, 1_799_000).healthState).toBe("SILENT_COMPUTING");
+    expect(runScenario(3600, 1_800_000).healthState).toBe("SUSPECTED_DEADLOCK");
+  });
+
+  it("T3: pierces opaque boundary guard on task-2118 'command not found' with opaqueTimeoutOnly: false, while ignoring ordinary ERROR:/FAILED lines", () => {
+    const baseMs = Date.parse("2026-12-23T12:00:00.000Z");
+
+    const runWithLog = (logTailHint: string) => {
+      const fsm = new HealthStateMachine();
+      const task = makeTask({
+        taskKey: "conv-2118/task-2118",
+        commandLine: "wsl.exe -d Ubuntu -- bash -c 'foocmd'",
+        quietDurationMs: 35_000,
+      });
+      const match = makeMatch(task, {
+        rootPid: 2118,
+        boundaryKind: "wsl_vm",
+        counters: {
+          cpuTime100ns: 10n,
+          ioTransferBytes: 0n,
+          otherTransferBytes: 0n,
+          otherOperationCount: 0n,
+        },
+      });
+      const hints = new Map([[getTaskCompositeId(task), logTailHint]]);
+      fsm.evaluateTask(
+        task,
+        match,
+        makeCtx({ nowMs: baseMs, snapshotCapturedAtMs: baseMs, logTailHintByTaskId: hints }),
+      );
+      fsm.evaluateTask(
+        task,
+        match,
+        makeCtx({
+          nowMs: baseMs + 5_000,
+          snapshotCapturedAtMs: baseMs + 5_000,
+          logTailHintByTaskId: hints,
+        }),
+      );
+      return fsm.evaluateTask(
+        task,
+        match,
+        makeCtx({
+          nowMs: baseMs + 10_000,
+          snapshotCapturedAtMs: baseMs + 10_000,
+          logTailHintByTaskId: hints,
+        }),
+      );
+    };
+
+    const pierced = runWithLog("bash: line 1: foocmd: command not found\n");
+    expect(pierced.healthState).toBe("SUSPECTED_DEADLOCK");
+    expect(pierced.opaqueTimeoutOnly).toBe(false);
+    expect(pierced.rootCause).toBe("OPAQUE_PROXY_WAIT");
+
+    const benign = runWithLog("ERROR: transient retry 1/3\nFAILED step will retry\n");
+    expect(benign.healthState).toBe("SILENT_COMPUTING");
+    expect(hasStrongDeadlockLogEvidence("ERROR: foo\nFAILED bar").matched).toBe(false);
+    expect(hasStrongDeadlockLogEvidence("Continue? [y/n]")).toEqual({
+      matched: true,
+      isInteractivePrompt: true,
+    });
+    expect(
+      hasStrongDeadlockLogEvidence("Are you sure you want to continue connecting (yes/no)?"),
+    ).toEqual({
+      matched: true,
+      isInteractivePrompt: true,
+    });
+  });
+
+  it("refactors classifyDeadlockRootCause() with non-interactive exemptions, Python -u fix, and OPAQUE_PROXY_WAIT/UNKNOWN_SILENT fallback", () => {
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "python -u worker.py",
+      }),
+    ).toBe("UNKNOWN_SILENT");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "PYTHONUNBUFFERED=1 python worker.py",
+        boundaryKind: "wsl_vm",
+      }),
+    ).toBe("OPAQUE_PROXY_WAIT");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "ssh -o BatchMode=yes user@host 'sleep 10'",
+        boundaryKind: "remote_ssh",
+      }),
+    ).toBe("OPAQUE_PROXY_WAIT");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "ssh -n user@host 'sleep 10'",
+        boundaryKind: "remote_ssh",
+      }),
+    ).toBe("OPAQUE_PROXY_WAIT");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "ssh user@host 'sleep 10'",
+        boundaryKind: "remote_ssh",
+      }),
+    ).toBe("STDIN_BLOCKED");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "ssh -o BatchMode=yes user@host 'sleep 10'",
+        logTailHint: "Enter passphrase for key:",
+        boundaryKind: "remote_ssh",
+      }),
+    ).toBe("STDIN_BLOCKED");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "npm init --yes",
+      }),
+    ).toBe("UNKNOWN_SILENT");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "cmd /c script.bat < NUL",
+      }),
+    ).toBe("UNKNOWN_SILENT");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "bash script.sh </dev/null",
+        boundaryKind: "container_proxy",
+      }),
+    ).toBe("OPAQUE_PROXY_WAIT");
+  });
+
+  it("never counts duplicate polls with identical snapshotCapturedAtMs as two ZOMBIE_STALE samples", () => {
+    const fsm = new HealthStateMachine();
+    const nowMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const task = makeTask({
+      taskKey: "conv-dup/task-1",
+      startedAt: new Date(nowMs - 40_000).toISOString(),
+      quietDurationMs: 35_000,
+    });
+
+    const r1 = fsm.evaluateTask(task, undefined, makeCtx({ nowMs, snapshotCapturedAtMs: nowMs }));
+    const r2 = fsm.evaluateTask(
+      task,
+      undefined,
+      makeCtx({ nowMs: nowMs + 2_500, snapshotCapturedAtMs: nowMs }),
+    );
+    expect(r1.healthState).toBe("SILENT_COMPUTING");
+    expect(r2.healthState).toBe("SILENT_COMPUTING");
+
+    // A genuinely new snapshot sample advances consecutiveUnmatched to 2 -> ZOMBIE_STALE
+    const r3 = fsm.evaluateTask(
+      task,
+      undefined,
+      makeCtx({ nowMs: nowMs + 6_000, snapshotCapturedAtMs: nowMs + 6_000 }),
+    );
+    expect(r3.healthState).toBe("ZOMBIE_STALE");
+  });
+
+  it("T4/T5: suppresses ZOMBIE_STALE with exitDeliveryPending when same-session main loop is busy, and triggers when LS is idle", () => {
+    const nowMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const startedAt = new Date(nowMs - 60_000).toISOString();
+
+    // T4: RUN_STATE_RUNNING + transcript updated 10s ago -> SILENT_COMPUTING + exitDeliveryPending
+    const fsmBusyTranscript = new HealthStateMachine();
+    const busyTask = makeTask({
+      taskKey: "conv-t4/task-1147",
+      conversationId: "conv-t4",
+      startedAt,
+      quietDurationMs: 40_000,
+      dualSource: {
+        lsRunState: "RUN_STATE_RUNNING",
+        fsStatus: "silent",
+        hasDiscrepancy: false,
+      },
+    });
+    const transcriptMap = new Map([["conv-t4", nowMs - 10_000]]);
+    fsmBusyTranscript.evaluateTask(
+      busyTask,
+      undefined,
+      makeCtx({ nowMs, snapshotCapturedAtMs: nowMs, transcriptUpdatedAtMsByConv: transcriptMap }),
+    );
+    const busyRes = fsmBusyTranscript.evaluateTask(
+      busyTask,
+      undefined,
+      makeCtx({
+        nowMs: nowMs + 5_000,
+        snapshotCapturedAtMs: nowMs + 5_000,
+        transcriptUpdatedAtMsByConv: transcriptMap,
+      }),
+    );
+    expect(busyRes.healthState).toBe("SILENT_COMPUTING");
+    expect(busyRes.exitDeliveryPending).toBe(true);
+    expect(busyRes.wakeupNeeded).toBe(false);
+
+    // T4 via post-startedAt Hook event (PreToolUse)
+    const fsmBusyHook = new HealthStateMachine();
+    const hookEvents: BridgeEvent[] = [
+      {
+        schemaVersion: 1,
+        ts: new Date(nowMs - 5_000).toISOString(),
+        hookEventName: "PreToolUse",
+        conversationId: "conv-t4",
+        decision: "allow",
+      },
+    ];
+    fsmBusyHook.evaluateTask(
+      busyTask,
+      undefined,
+      makeCtx({ nowMs, snapshotCapturedAtMs: nowMs, hookEvents }),
+    );
+    const busyHookRes = fsmBusyHook.evaluateTask(
+      busyTask,
+      undefined,
+      makeCtx({ nowMs: nowMs + 5_000, snapshotCapturedAtMs: nowMs + 5_000, hookEvents }),
+    );
+    expect(busyHookRes.healthState).toBe("SILENT_COMPUTING");
+    expect(busyHookRes.exitDeliveryPending).toBe(true);
+    expect(busyHookRes.wakeupNeeded).toBe(false);
+
+    // T5: RUN_STATE_IDLE -> ZOMBIE_STALE even with recent transcript mtime
+    const fsmIdle = new HealthStateMachine();
+    const idleTask = makeTask({
+      taskKey: "conv-t5/task-4606",
+      conversationId: "conv-t4",
+      startedAt,
+      quietDurationMs: 40_000,
+      dualSource: {
+        lsRunState: "RUN_STATE_IDLE",
+        fsStatus: "silent",
+        hasDiscrepancy: false,
+      },
+    });
+    fsmIdle.evaluateTask(
+      idleTask,
+      undefined,
+      makeCtx({ nowMs, snapshotCapturedAtMs: nowMs, transcriptUpdatedAtMsByConv: transcriptMap }),
+    );
+    const idleRes = fsmIdle.evaluateTask(
+      idleTask,
+      undefined,
+      makeCtx({
+        nowMs: nowMs + 5_000,
+        snapshotCapturedAtMs: nowMs + 5_000,
+        transcriptUpdatedAtMsByConv: transcriptMap,
+      }),
+    );
+    expect(idleRes.healthState).toBe("ZOMBIE_STALE");
+    expect(idleRes.wakeupNeeded).toBe(true);
+    expect(idleRes.wakeupReason).toBe("zombie_stale_detected");
+  });
+
+  it("WR-01: does not treat transcriptUpdatedAtMs equal to taskStartedAtMs as main-loop busy activity", () => {
+    const startMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const fsm = new HealthStateMachine();
+    const task = makeTask({
+      taskKey: "conv-wr01/task-1",
+      conversationId: "conv-wr01",
+      startedAt: new Date(startMs).toISOString(),
+      quietDurationMs: 32_000,
+      dualSource: {
+        lsRunState: "RUN_STATE_RUNNING",
+        fsStatus: "silent",
+        hasDiscrepancy: false,
+      },
+    });
+    const transcriptMap = new Map([["conv-wr01", startMs]]);
+
+    const first = fsm.evaluateTask(
+      task,
+      undefined,
+      makeCtx({
+        nowMs: startMs + 32_000,
+        snapshotCapturedAtMs: startMs + 32_000,
+        deadlockConfirmMs: 30_000,
+        transcriptUpdatedAtMsByConv: transcriptMap,
+      }),
+    );
+    expect(first.healthState).toBe("SILENT_COMPUTING");
+
+    const second = fsm.evaluateTask(
+      { ...task, quietDurationMs: 37_000 },
+      undefined,
+      makeCtx({
+        nowMs: startMs + 37_000,
+        snapshotCapturedAtMs: startMs + 37_000,
+        deadlockConfirmMs: 30_000,
+        transcriptUpdatedAtMsByConv: transcriptMap,
+      }),
+    );
+    expect(second.healthState).toBe("ZOMBIE_STALE");
+    expect(second.exitDeliveryPending).toBeUndefined();
+    expect(second.wakeupNeeded).toBe(true);
+    expect(second.wakeupReason).toBe("zombie_stale_detected");
+  });
+
+  it("WR-02: classifies pure opaque SSH timeout as OPAQUE_PROXY_WAIT rather than STDIN_BLOCKED", () => {
+    const fsm = new HealthStateMachine();
+    const baseMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const sshTask = makeTask({
+      taskKey: "conv-wr02/task-ssh-timeout",
+      commandLine: 'ssh user@host "sleep 900"',
+      quietDurationMs: 600_000,
+    });
+    const sshMatch = makeMatch(sshTask, {
+      rootPid: 4202,
+      boundaryKind: "remote_ssh",
+      counters: {
+        cpuTime100ns: 100n,
+        ioTransferBytes: 200n,
+        otherTransferBytes: 0n,
+        otherOperationCount: 0n,
+      },
+    });
+
+    fsm.evaluateTask(sshTask, sshMatch, makeCtx({ nowMs: baseMs, snapshotCapturedAtMs: baseMs }));
+    fsm.evaluateTask(
+      sshTask,
+      sshMatch,
+      makeCtx({ nowMs: baseMs + 5_000, snapshotCapturedAtMs: baseMs + 5_000 }),
+    );
+    const escalated = fsm.evaluateTask(
+      sshTask,
+      sshMatch,
+      makeCtx({ nowMs: baseMs + 10_000, snapshotCapturedAtMs: baseMs + 10_000 }),
+    );
+    expect(escalated.healthState).toBe("SUSPECTED_DEADLOCK");
+    expect(escalated.opaqueTimeoutOnly).toBe(true);
+    expect(escalated.boundaryKind).toBe("remote_ssh");
+    expect(escalated.rootCause).toBe("OPAQUE_PROXY_WAIT");
+  });
+
+  it("WR-03: scopes non-interactive exemptions per command segment and ignores title exemptions", () => {
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: 'npm install --yes; Read-Host "Press Enter"',
+      }),
+    ).toBe("STDIN_BLOCKED");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "ssh -n host cmd && git rebase -i HEAD~3",
+        boundaryKind: "remote_ssh",
+      }),
+    ).toBe("STDIN_BLOCKED");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "Read-Host 'Token'",
+        title: "Non-interactive --yes setup",
+      }),
+    ).toBe("STDIN_BLOCKED");
+    expect(
+      classifyDeadlockRootCause({
+        hasOrphanGrandchild: false,
+        commandLine: "ssh -n host cmd && echo done",
+        boundaryKind: "remote_ssh",
+      }),
+    ).toBe("OPAQUE_PROXY_WAIT");
+  });
+
+  it("WR-06: restricts opaque-piercing log evidence to the last 2 non-empty lines and strict question prompts", () => {
+    const baseMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const fsm = new HealthStateMachine();
+    const task = makeTask({
+      taskKey: "conv-wr06/task-stale-err",
+      commandLine: "wsl.exe -d Ubuntu -- bash -c 'npm run build'",
+      quietDurationMs: 45_000,
+    });
+    const match = makeMatch(task, {
+      rootPid: 4206,
+      boundaryKind: "wsl_vm",
+      counters: {
+        cpuTime100ns: 10n,
+        ioTransferBytes: 0n,
+        otherTransferBytes: 0n,
+        otherOperationCount: 0n,
+      },
+    });
+    const staleLog = [
+      "bash: optional-tool: command not found",
+      "Compiling module A...",
+      "Compiling module B...",
+      "Linking target...",
+    ].join("\n");
+    const hints = new Map([[getTaskCompositeId(task), staleLog]]);
+
+    fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({ nowMs: baseMs, snapshotCapturedAtMs: baseMs, logTailHintByTaskId: hints }),
+    );
+    fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 5_000,
+        snapshotCapturedAtMs: baseMs + 5_000,
+        logTailHintByTaskId: hints,
+      }),
+    );
+    const held = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 10_000,
+        snapshotCapturedAtMs: baseMs + 10_000,
+        logTailHintByTaskId: hints,
+      }),
+    );
+    expect(held.healthState).toBe("SILENT_COMPUTING");
+
+    // Non-prompt trailing '?' lines must not match as interactive prompts.
+    expect(hasStrongDeadlockLogEvidence("GET https://example.com/api/items?").matched).toBe(false);
+    expect(hasStrongDeadlockLogEvidence("WARN: is the optional cache reachable?").matched).toBe(
+      false,
+    );
+    expect(hasStrongDeadlockLogEvidence("test_parses_optional_flag?").matched).toBe(false);
+    expect(
+      hasStrongDeadlockLogEvidence(
+        "Could not determine whether the remote artifact cache remained reachable during step 42?",
+      ).matched,
+    ).toBe(false);
+
+    // Genuine short interactive prompts still match.
+    expect(hasStrongDeadlockLogEvidence("Overwrite existing file?")).toEqual({
+      matched: true,
+      isInteractivePrompt: true,
+    });
+    expect(hasStrongDeadlockLogEvidence("Continue?")).toEqual({
+      matched: true,
+      isInteractivePrompt: true,
+    });
+  });
+});
+
+describe("WSL2 guest-side arbitration (Phase 12 D-04/D-05/D-06)", () => {
+  function makeWslMatch(overrides: Partial<ProcessMatchResult> = {}): ProcessMatchResult {
+    return {
+      taskCompositeId: "conv-1::conv-1/task-1",
+      confidence: "high",
+      score: 10,
+      ambiguousTie: false,
+      boundaryKind: "wsl_vm",
+      dimensions: {
+        ancestorOrOrphanChain: true,
+        commandFingerprint: true,
+        timeWindow: true,
+        hookBoost: false,
+      },
+      rootPid: 5000,
+      rootName: "wsl.exe",
+      rootCreationDateIso: "2026-11-27T07:57:00.000Z",
+      descendantPids: [],
+      orphanPids: [],
+      hasOrphanGrandchild: false,
+      matchedProcesses: [],
+      counters: {
+        cpuTime100ns: 100n,
+        ioTransferBytes: 200n,
+        otherTransferBytes: 0n,
+        otherOperationCount: 0n,
+      },
+      ...overrides,
+    };
+  }
+
+  function makeGuestSample(options: {
+    sampledAtMs: number;
+    probeStatus?: WslGuestTaskSample["diagnostics"]["probeStatus"];
+    leafPid?: number;
+    leafComm?: string;
+    wchan?: string;
+    stdinKind?: WslGuestStdinKind;
+    establishedTcpCount?: number;
+    cpuTicks?: bigint;
+    ioBytes?: bigint;
+  }): WslGuestTaskSample {
+    return {
+      sampledAtMs: options.sampledAtMs,
+      cpuTicks: options.cpuTicks ?? 100n,
+      ioBytes: options.ioBytes ?? 200n,
+      hasIoCounters: true,
+      diagnostics: {
+        probeStatus: options.probeStatus ?? "ok",
+        verdict: "inconclusive",
+        distro: "Ubuntu",
+        leafPid: options.leafPid ?? 4201,
+        leafComm: options.leafComm ?? "python3",
+        ...(options.wchan !== undefined ? { wchan: options.wchan } : {}),
+        stdinKind: options.stdinKind ?? "pipe",
+        establishedTcpCount: options.establishedTcpCount ?? 0,
+        sampledAt: new Date(options.sampledAtMs).toISOString(),
+        consecutiveZeroGrowth: 0,
+      },
+    };
+  }
+
+  function makeCtx(overrides: Partial<HealthEvaluationContext> = {}): HealthEvaluationContext {
+    return {
+      nowMs: 1_700_000_000_000,
+      probeMode: "win32_cim",
+      probeExecuted: true,
+      silenceThresholdMs: 15_000,
+      deadlockConfirmMs: 30_000,
+      ...overrides,
+    };
+  }
+
+  it("does not double-increment consecutiveGuestZeroGrowth on cooldown cache hits and preserves active compute", () => {
+    const fsm = new HealthStateMachine();
+    const task = makeTask({
+      commandLine: "wsl.exe -d Ubuntu -- python3 worker.py",
+      quietDurationMs: 45_000,
+    });
+    const key = getTaskCompositeId(task);
+    const match = makeWslMatch();
+    const baseMs = 1_700_000_100_000;
+
+    // Sample 1: baseline
+    const s1 = makeGuestSample({ sampledAtMs: baseMs, wchan: "n_tty_read", cpuTicks: 100n });
+    const r1 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs,
+        snapshotCapturedAtMs: baseMs,
+        wslGuestByTaskId: new Map([[key, s1]]),
+      }),
+    );
+    expect(r1.wslGuest?.consecutiveZeroGrowth).toBe(0);
+    expect(r1.healthState).toBe("SILENT_COMPUTING");
+
+    // Sample 2: first new zero-growth sample -> consecutiveGuestZeroGrowth = 1
+    const s2 = makeGuestSample({
+      sampledAtMs: baseMs + 15_000,
+      wchan: "n_tty_read",
+      cpuTicks: 100n,
+    });
+    const r2 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 15_000,
+        snapshotCapturedAtMs: baseMs + 15_000,
+        wslGuestByTaskId: new Map([[key, s2]]),
+      }),
+    );
+    expect(r2.wslGuest?.consecutiveZeroGrowth).toBe(1);
+    expect(r2.healthState).toBe("SILENT_COMPUTING");
+
+    // Repeated cache hit (same sampledAtMs) MUST NOT increment consecutiveGuestZeroGrowth
+    const r2Cache = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 17_500,
+        snapshotCapturedAtMs: baseMs + 17_500,
+        wslGuestByTaskId: new Map([[key, s2]]),
+      }),
+    );
+    expect(r2Cache.wslGuest?.consecutiveZeroGrowth).toBe(1);
+    expect(r2Cache.healthState).toBe("SILENT_COMPUTING");
+
+    // Sample 3: new active sample (CPU delta > 0n) resets count and sets active_compute
+    const s3 = makeGuestSample({
+      sampledAtMs: baseMs + 30_000,
+      wchan: "n_tty_read",
+      cpuTicks: 150n,
+    });
+    const r3 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 30_000,
+        snapshotCapturedAtMs: baseMs + 30_000,
+        wslGuestByTaskId: new Map([[key, s3]]),
+      }),
+    );
+    expect(r3.wslGuest?.consecutiveZeroGrowth).toBe(0);
+    expect(r3.wslGuest?.verdict).toBe("active_compute");
+
+    // Cooldown cache hit on active sample MUST preserve active_compute
+    const r3Cache = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 32_500,
+        snapshotCapturedAtMs: baseMs + 32_500,
+        wslGuestByTaskId: new Map([[key, s3]]),
+      }),
+    );
+    expect(r3Cache.wslGuest?.verdict).toBe("active_compute");
+    expect(r3Cache.healthState).toBe("SILENT_COMPUTING");
+  });
+
+  it("resets guest counters, zero-growth count, and verdict when leafPid changes", () => {
+    const fsm = new HealthStateMachine();
+    const task = makeTask({
+      commandLine: "wsl.exe -d Ubuntu -- bash -lc 'step1 && step2'",
+      quietDurationMs: 45_000,
+    });
+    const key = getTaskCompositeId(task);
+    const match = makeWslMatch();
+    const baseMs = 1_700_000_200_000;
+
+    fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs,
+        snapshotCapturedAtMs: baseMs,
+        wslGuestByTaskId: new Map([
+          [key, makeGuestSample({ sampledAtMs: baseMs, leafPid: 1001, wchan: "pipe_read" })],
+        ]),
+      }),
+    );
+    const r1 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 15_000,
+        snapshotCapturedAtMs: baseMs + 15_000,
+        wslGuestByTaskId: new Map([
+          [
+            key,
+            makeGuestSample({ sampledAtMs: baseMs + 15_000, leafPid: 1001, wchan: "pipe_read" }),
+          ],
+        ]),
+      }),
+    );
+    expect(r1.wslGuest?.consecutiveZeroGrowth).toBe(1);
+
+    // Leaf PID changes -> resets counters and establishes new baseline
+    const r2 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 30_000,
+        snapshotCapturedAtMs: baseMs + 30_000,
+        wslGuestByTaskId: new Map([
+          [
+            key,
+            makeGuestSample({
+              sampledAtMs: baseMs + 30_000,
+              leafPid: 2002,
+              wchan: "pipe_read",
+              cpuTicks: 50n,
+            }),
+          ],
+        ]),
+      }),
+    );
+    expect(r2.wslGuest?.consecutiveZeroGrowth).toBe(0);
+    expect(r2.healthState).toBe("SILENT_COMPUTING");
+  });
+
+  it("holds dev_null and non-interactive exemptions as non_interactive_wait until opaque timeout", () => {
+    const fsm = new HealthStateMachine();
+    const task = makeTask({
+      commandLine: "wsl.exe -d Ubuntu -- python3 batch.py --non-interactive",
+      quietDurationMs: 120_000,
+    });
+    const key = getTaskCompositeId(task);
+    const match = makeWslMatch();
+    const baseMs = 1_700_000_300_000;
+
+    const r1 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs,
+        snapshotCapturedAtMs: baseMs,
+        wslGuestByTaskId: new Map([
+          [key, makeGuestSample({ sampledAtMs: baseMs, stdinKind: "dev_null", wchan: "do_poll" })],
+        ]),
+      }),
+    );
+    expect(r1.healthState).toBe("SILENT_COMPUTING");
+    expect(r1.wslGuest?.verdict).toBe("non_interactive_wait");
+
+    // Reaches opaque deadlock timeout (10m) -> gentle OPAQUE_PROXY_WAIT with opaqueTimeoutOnly = true
+    const timedOutTask = makeTask({
+      commandLine: "wsl.exe -d Ubuntu -- python3 batch.py --non-interactive",
+      quietDurationMs: OPAQUE_BOUNDARY_DEADLOCK_MS,
+    });
+    const r2 = fsm.evaluateTask(
+      timedOutTask,
+      match,
+      makeCtx({
+        nowMs: baseMs + OPAQUE_BOUNDARY_DEADLOCK_MS,
+        snapshotCapturedAtMs: baseMs + OPAQUE_BOUNDARY_DEADLOCK_MS,
+        wslGuestByTaskId: new Map([
+          [
+            key,
+            makeGuestSample({
+              sampledAtMs: baseMs + 15_000,
+              stdinKind: "dev_null",
+              wchan: "do_poll",
+            }),
+          ],
+        ]),
+      }),
+    );
+    expect(r2.healthState).toBe("SUSPECTED_DEADLOCK");
+    expect(r2.rootCause).toBe("OPAQUE_PROXY_WAIT");
+    expect(r2.opaqueTimeoutOnly).toBe(true);
+    expect(r2.wslGuest?.verdict).toBe("non_interactive_wait");
+  });
+
+  it("keeps active_compute in SILENT_COMPUTING even beyond 10m opaque timeout and during cooldown hits", () => {
+    const fsm = new HealthStateMachine();
+    const task = makeTask({
+      commandLine: "wsl.exe -d Ubuntu -- make -j8",
+      quietDurationMs: OPAQUE_BOUNDARY_DEADLOCK_MS + 120_000,
+    });
+    const key = getTaskCompositeId(task);
+    const match = makeWslMatch();
+    const baseMs = 1_700_000_400_000;
+
+    fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs,
+        snapshotCapturedAtMs: baseMs,
+        wslGuestByTaskId: new Map([
+          [key, makeGuestSample({ sampledAtMs: baseMs, cpuTicks: 100n, ioBytes: 1_000n })],
+        ]),
+      }),
+    );
+
+    // Growing I/O -> active_compute, bypasses 10m timeout
+    const s2 = makeGuestSample({
+      sampledAtMs: baseMs + 15_000,
+      cpuTicks: 100n,
+      ioBytes: 5_000n,
+    });
+    const r2 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 15_000,
+        snapshotCapturedAtMs: baseMs + 15_000,
+        wslGuestByTaskId: new Map([[key, s2]]),
+      }),
+    );
+    expect(r2.healthState).toBe("SILENT_COMPUTING");
+    expect(r2.wslGuest?.verdict).toBe("active_compute");
+
+    // Cooldown cache hit still bypasses 10m timeout
+    const r2Cache = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 20_000,
+        snapshotCapturedAtMs: baseMs + 20_000,
+        wslGuestByTaskId: new Map([[key, s2]]),
+      }),
+    );
+    expect(r2Cache.healthState).toBe("SILENT_COMPUTING");
+    expect(r2Cache.wslGuest?.verdict).toBe("active_compute");
+  });
+
+  it("escalates explicit n_tty_read/tty_read/pipe_read with non-dev_null stdin to STDIN_BLOCKED overriding active TCP", () => {
+    const fsm = new HealthStateMachine();
+    const task = makeTask({
+      commandLine: "wsl.exe -d Ubuntu -- ssh user@host",
+      quietDurationMs: 45_000,
+    });
+    const key = getTaskCompositeId(task);
+    const match = makeWslMatch();
+    const baseMs = 1_700_000_500_000;
+
+    for (let i = 0; i < 3; i += 1) {
+      const ts = baseMs + i * 15_000;
+      const res = fsm.evaluateTask(
+        task,
+        match,
+        makeCtx({
+          nowMs: ts,
+          snapshotCapturedAtMs: ts,
+          wslGuestByTaskId: new Map([
+            [
+              key,
+              makeGuestSample({
+                sampledAtMs: ts,
+                wchan: "n_tty_read",
+                stdinKind: "tty",
+                establishedTcpCount: 2,
+                cpuTicks: 100n,
+                ioBytes: 200n,
+              }),
+            ],
+          ]),
+        }),
+      );
+      if (i < 2) {
+        expect(res.healthState).toBe("SILENT_COMPUTING");
+      } else {
+        expect(res.healthState).toBe("SUSPECTED_DEADLOCK");
+        expect(res.rootCause).toBe("STDIN_BLOCKED");
+        expect(res.opaqueTimeoutOnly).toBe(false);
+        expect(res.wslGuest?.verdict).toBe("stdin_blocked");
+      }
+    }
+  });
+
+  it("handles do_poll with TCP (remote_wait), strong log tail pierce, and do_poll without TCP (STDIN_BLOCKED)", () => {
+    // 1. do_poll + TCP without strong log evidence -> remote_wait, then opaqueTimeoutOnly = true
+    const fsmTcp = new HealthStateMachine();
+    const tcpTask = makeTask({
+      commandLine: "wsl.exe -d Ubuntu -- curl https://example.com",
+      quietDurationMs: 60_000,
+    });
+    const key = getTaskCompositeId(tcpTask);
+    const match = makeWslMatch();
+    const baseMs = 1_700_000_600_000;
+
+    const rWait = fsmTcp.evaluateTask(
+      tcpTask,
+      match,
+      makeCtx({
+        nowMs: baseMs,
+        snapshotCapturedAtMs: baseMs,
+        wslGuestByTaskId: new Map([
+          [
+            key,
+            makeGuestSample({
+              sampledAtMs: baseMs,
+              wchan: "do_poll",
+              establishedTcpCount: 1,
+            }),
+          ],
+        ]),
+      }),
+    );
+    expect(rWait.healthState).toBe("SILENT_COMPUTING");
+    expect(rWait.wslGuest?.verdict).toBe("remote_wait");
+
+    // Strong log evidence pierces do_poll + TCP fallthrough
+    const rPierce1 = fsmTcp.evaluateTask(
+      tcpTask,
+      match,
+      makeCtx({
+        nowMs: baseMs + 15_000,
+        snapshotCapturedAtMs: baseMs + 15_000,
+        logTailHintByTaskId: new Map([[key, "Continue? [y/n]"]]),
+        wslGuestByTaskId: new Map([
+          [
+            key,
+            makeGuestSample({
+              sampledAtMs: baseMs + 15_000,
+              wchan: "do_poll",
+              establishedTcpCount: 1,
+            }),
+          ],
+        ]),
+      }),
+    );
+    expect(rPierce1.healthState).toBe("SILENT_COMPUTING");
+
+    const rPierce2 = fsmTcp.evaluateTask(
+      tcpTask,
+      match,
+      makeCtx({
+        nowMs: baseMs + 30_000,
+        snapshotCapturedAtMs: baseMs + 30_000,
+        logTailHintByTaskId: new Map([[key, "Continue? [y/n]"]]),
+        wslGuestByTaskId: new Map([
+          [
+            key,
+            makeGuestSample({
+              sampledAtMs: baseMs + 30_000,
+              wchan: "do_poll",
+              establishedTcpCount: 1,
+            }),
+          ],
+        ]),
+      }),
+    );
+    expect(rPierce2.healthState).toBe("SUSPECTED_DEADLOCK");
+    expect(rPierce2.opaqueTimeoutOnly).toBe(false);
+
+    // 2. do_poll + no TCP + non-dev_null -> STDIN_BLOCKED after 2 zero-growth samples
+    const fsmNoTcp = new HealthStateMachine();
+    const noTcpTask = makeTask({
+      commandLine: "wsl.exe -d Ubuntu -- node repl.js",
+      quietDurationMs: 45_000,
+    });
+    for (let i = 0; i < 3; i += 1) {
+      const ts = baseMs + i * 15_000;
+      const res = fsmNoTcp.evaluateTask(
+        noTcpTask,
+        match,
+        makeCtx({
+          nowMs: ts,
+          snapshotCapturedAtMs: ts,
+          wslGuestByTaskId: new Map([
+            [
+              key,
+              makeGuestSample({
+                sampledAtMs: ts,
+                wchan: "do_poll",
+                stdinKind: "pipe",
+                establishedTcpCount: 0,
+              }),
+            ],
+          ]),
+        }),
+      );
+      if (i < 2) {
+        expect(res.healthState).toBe("SILENT_COMPUTING");
+      } else {
+        expect(res.healthState).toBe("SUSPECTED_DEADLOCK");
+        expect(res.rootCause).toBe("STDIN_BLOCKED");
+        expect(res.opaqueTimeoutOnly).toBe(false);
+        expect(res.wslGuest?.verdict).toBe("stdin_blocked");
+      }
+    }
+  });
+
+  it("falls back to Phase 11 Case D guard on timeout/unavailable/no_match/ambiguous guest probes", () => {
+    const statuses: WslGuestTaskSample["diagnostics"]["probeStatus"][] = [
+      "no_match",
+      "ambiguous",
+      "timeout",
+      "error",
+      "unavailable",
+    ];
+    for (const status of statuses) {
+      const fsm = new HealthStateMachine();
+      const task = makeTask({
+        commandLine: "wsl.exe -d Ubuntu -- python3 job.py",
+        quietDurationMs: 60_000,
+      });
+      const key = getTaskCompositeId(task);
+      const match = makeWslMatch();
+      const baseMs = 1_700_000_700_000;
+
+      let last = fsm.evaluateTask(
+        task,
+        match,
+        makeCtx({
+          nowMs: baseMs,
+          snapshotCapturedAtMs: baseMs,
+          wslGuestByTaskId: new Map([
+            [key, makeGuestSample({ sampledAtMs: baseMs, probeStatus: status })],
+          ]),
+        }),
+      );
+      for (let i = 1; i <= 2; i += 1) {
+        const ts = baseMs + i * 5_000;
+        last = fsm.evaluateTask(
+          task,
+          match,
+          makeCtx({
+            nowMs: ts,
+            snapshotCapturedAtMs: ts,
+            wslGuestByTaskId: new Map([
+              [key, makeGuestSample({ sampledAtMs: ts, probeStatus: status })],
+            ]),
+          }),
+        );
+      }
+      expect(last.healthState).toBe("SILENT_COMPUTING");
+      expect(last.wslGuest?.probeStatus).toBe(status);
+      expect(last.wslGuest?.verdict).toBe("inconclusive");
+    }
+  });
+
+  it("WR-01: does not let leading non-interactive segments mask a later blocked stdin read", () => {
+    const baseMs = 1_700_000_800_000;
+    const cases: Array<{ cmd: string; wchan: string; stdinKind: "pipe" | "tty" }> = [
+      {
+        cmd: 'wsl.exe -d Ubuntu -- bash -c "apt-get update --yes && cat"',
+        wchan: "pipe_read",
+        stdinKind: "pipe",
+      },
+      {
+        cmd: 'wsl.exe -d Ubuntu -- bash -c "echo ok </dev/null && python3 prompt.py"',
+        wchan: "n_tty_read",
+        stdinKind: "tty",
+      },
+      {
+        cmd: 'wsl.exe -d Ubuntu -- bash -c "apt-get update --yes && cat"',
+        wchan: "do_poll",
+        stdinKind: "pipe",
+      },
+    ];
+
+    for (const tc of cases) {
+      const fsm = new HealthStateMachine();
+      const task = makeTask({ commandLine: tc.cmd, quietDurationMs: 45_000 });
+      const key = getTaskCompositeId(task);
+      const match = makeWslMatch();
+      let last = fsm.evaluateTask(
+        task,
+        match,
+        makeCtx({
+          nowMs: baseMs,
+          snapshotCapturedAtMs: baseMs,
+          wslGuestByTaskId: new Map([
+            [
+              key,
+              makeGuestSample({
+                sampledAtMs: baseMs,
+                wchan: tc.wchan,
+                stdinKind: tc.stdinKind,
+                establishedTcpCount: 0,
+              }),
+            ],
+          ]),
+        }),
+      );
+      for (let i = 1; i <= 2; i += 1) {
+        const ts = baseMs + i * 15_000;
+        last = fsm.evaluateTask(
+          task,
+          match,
+          makeCtx({
+            nowMs: ts,
+            snapshotCapturedAtMs: ts,
+            wslGuestByTaskId: new Map([
+              [
+                key,
+                makeGuestSample({
+                  sampledAtMs: ts,
+                  wchan: tc.wchan,
+                  stdinKind: tc.stdinKind,
+                  establishedTcpCount: 0,
+                }),
+              ],
+            ]),
+          }),
+        );
+      }
+      expect(last.healthState).toBe("SUSPECTED_DEADLOCK");
+      expect(last.rootCause).toBe("STDIN_BLOCKED");
+      expect(last.opaqueTimeoutOnly).toBe(false);
+      expect(last.wslGuest?.verdict).toBe("stdin_blocked");
+    }
+
+    // Single-segment non-interactive command with no explicit read-wait remains exempt.
+    const exemptFsm = new HealthStateMachine();
+    const exemptTask = makeTask({
+      commandLine: 'wsl.exe -d Ubuntu -- ssh -n -o BatchMode=yes user@host "long-job"',
+      quietDurationMs: 45_000,
+    });
+    const exemptKey = getTaskCompositeId(exemptTask);
+    const exemptRes = exemptFsm.evaluateTask(
+      exemptTask,
+      makeWslMatch(),
+      makeCtx({
+        nowMs: baseMs,
+        snapshotCapturedAtMs: baseMs,
+        wslGuestByTaskId: new Map([
+          [
+            exemptKey,
+            makeGuestSample({
+              sampledAtMs: baseMs,
+              wchan: "do_poll",
+              stdinKind: "pipe",
+              establishedTcpCount: 0,
+            }),
+          ],
+        ]),
+      }),
+    );
+    expect(exemptRes.healthState).toBe("SILENT_COMPUTING");
+    expect(exemptRes.wslGuest?.verdict).toBe("non_interactive_wait");
+  });
+
+  it("WR-02: resets guest state on ACTIVE, ignores leafPid changes on cache hits, and preserves subtree counters across same-root leaf changes", () => {
+    const fsm = new HealthStateMachine();
+    const task = makeTask({
+      commandLine: "wsl.exe -d Ubuntu -- make -j4",
+      quietDurationMs: 45_000,
+    });
+    const key = getTaskCompositeId(task);
+    const match = makeWslMatch();
+    const baseMs = 1_700_000_900_000;
+
+    // Baseline + 1 zero-growth sample with rootPid=100, leafPid=101
+    const s1 = {
+      ...makeGuestSample({
+        sampledAtMs: baseMs,
+        leafPid: 101,
+        wchan: "pipe_read",
+        stdinKind: "pipe",
+        cpuTicks: 100n,
+      }),
+      rootPid: 100,
+    };
+    const s2 = {
+      ...makeGuestSample({
+        sampledAtMs: baseMs + 15_000,
+        leafPid: 101,
+        wchan: "pipe_read",
+        stdinKind: "pipe",
+        cpuTicks: 100n,
+      }),
+      rootPid: 100,
+    };
+    fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs,
+        snapshotCapturedAtMs: baseMs,
+        wslGuestByTaskId: new Map([[key, s1]]),
+      }),
+    );
+    const r2 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 15_000,
+        snapshotCapturedAtMs: baseMs + 15_000,
+        wslGuestByTaskId: new Map([[key, s2]]),
+      }),
+    );
+    expect(r2.wslGuest?.consecutiveZeroGrowth).toBe(1);
+
+    // Cooldown cache hit (same sampledAtMs) with a different leafPid MUST NOT reset count
+    const s2CacheDiffLeaf = {
+      ...makeGuestSample({
+        sampledAtMs: baseMs + 15_000,
+        leafPid: 999,
+        wchan: "pipe_read",
+        stdinKind: "pipe",
+        cpuTicks: 100n,
+      }),
+      rootPid: 100,
+    };
+    const r2Cache = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 17_000,
+        snapshotCapturedAtMs: baseMs + 17_000,
+        wslGuestByTaskId: new Map([[key, s2CacheDiffLeaf]]),
+      }),
+    );
+    expect(r2Cache.wslGuest?.consecutiveZeroGrowth).toBe(1);
+
+    // Benign leafPid transition (101 -> 102) inside same rootPid (100) keeps counters continuous
+    // so growing CPU reports active_compute instead of resetting to inconclusive
+    const s3SameRootGrowth = {
+      ...makeGuestSample({
+        sampledAtMs: baseMs + 30_000,
+        leafPid: 102,
+        wchan: "pipe_read",
+        stdinKind: "pipe",
+        cpuTicks: 250n,
+      }),
+      rootPid: 100,
+    };
+    const r3 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 30_000,
+        snapshotCapturedAtMs: baseMs + 30_000,
+        wslGuestByTaskId: new Map([[key, s3SameRootGrowth]]),
+      }),
+    );
+    expect(r3.wslGuest?.verdict).toBe("active_compute");
+    expect(r3.wslGuest?.consecutiveZeroGrowth).toBe(0);
+
+    // Flat same-root leaf transition resets zero-growth count to 0 (does not increment to 1)
+    const s4FlatSameRoot = {
+      ...makeGuestSample({
+        sampledAtMs: baseMs + 45_000,
+        leafPid: 103,
+        wchan: "pipe_read",
+        stdinKind: "pipe",
+        cpuTicks: 250n,
+      }),
+      rootPid: 100,
+    };
+    const r4 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 45_000,
+        snapshotCapturedAtMs: baseMs + 45_000,
+        wslGuestByTaskId: new Map([[key, s4FlatSameRoot]]),
+      }),
+    );
+    expect(r4.wslGuest?.consecutiveZeroGrowth).toBe(0);
+    expect(r4.healthState).toBe("SILENT_COMPUTING");
+
+    // Accumulate 1 zero-growth sample, then go ACTIVE -> silence must re-accumulate 2 fresh samples
+    const s5Zero = {
+      ...makeGuestSample({
+        sampledAtMs: baseMs + 60_000,
+        leafPid: 103,
+        wchan: "pipe_read",
+        stdinKind: "pipe",
+        cpuTicks: 250n,
+      }),
+      rootPid: 100,
+    };
+    const r5 = fsm.evaluateTask(
+      task,
+      match,
+      makeCtx({
+        nowMs: baseMs + 60_000,
+        snapshotCapturedAtMs: baseMs + 60_000,
+        wslGuestByTaskId: new Map([[key, s5Zero]]),
+      }),
+    );
+    expect(r5.wslGuest?.consecutiveZeroGrowth).toBe(1);
+
+    const activeTask = makeTask({
+      ...task,
+      status: "running",
+      quietDurationMs: 0,
+      recentBytesPerSec: 128,
+      logBytes: task.logBytes + 100,
+    });
+    const rActive = fsm.evaluateTask(
+      activeTask,
+      match,
+      makeCtx({ nowMs: baseMs + 65_000, snapshotCapturedAtMs: baseMs + 65_000 }),
+    );
+    expect(rActive.healthState).toBe("ACTIVE");
+
+    // Re-enter silence with same rootPid/leafPid: 1st new sample establishes baseline (0),
+    // 2nd new zero-growth sample -> 1 (SILENT_COMPUTING), 3rd -> 2 (SUSPECTED_DEADLOCK).
+    for (let i = 1; i <= 3; i += 1) {
+      const ts = baseMs + 60_000 + i * 15_000;
+      const res = fsm.evaluateTask(
+        { ...task, logBytes: activeTask.logBytes },
+        match,
+        makeCtx({
+          nowMs: ts,
+          snapshotCapturedAtMs: ts,
+          wslGuestByTaskId: new Map([
+            [
+              key,
+              {
+                ...makeGuestSample({
+                  sampledAtMs: ts,
+                  leafPid: 103,
+                  wchan: "pipe_read",
+                  stdinKind: "pipe",
+                  cpuTicks: 250n,
+                }),
+                rootPid: 100,
+              },
+            ],
+          ]),
+        }),
+      );
+      if (i === 1) {
+        expect(res.wslGuest?.consecutiveZeroGrowth).toBe(0);
+        expect(res.healthState).toBe("SILENT_COMPUTING");
+      } else if (i === 2) {
+        expect(res.wslGuest?.consecutiveZeroGrowth).toBe(1);
+        expect(res.healthState).toBe("SILENT_COMPUTING");
+      } else {
+        expect(res.wslGuest?.consecutiveZeroGrowth).toBe(2);
+        expect(res.healthState).toBe("SUSPECTED_DEADLOCK");
+      }
+    }
+  });
+
+  it("WR-03: keeps do_poll with tcpCount=0 conservative unless stdinKind is pipe or tty", () => {
+    const baseMs = 1_700_001_000_000;
+    const conservativeKinds: Array<"unknown" | "socket" | "other"> = ["unknown", "socket", "other"];
+
+    for (const stdinKind of conservativeKinds) {
+      const fsm = new HealthStateMachine();
+      const task = makeTask({
+        commandLine: "wsl.exe -d Ubuntu -- node daemon_wait.js",
+        quietDurationMs: 45_000,
+      });
+      const key = getTaskCompositeId(task);
+      const match = makeWslMatch();
+
+      let last = fsm.evaluateTask(
+        task,
+        match,
+        makeCtx({
+          nowMs: baseMs,
+          snapshotCapturedAtMs: baseMs,
+          wslGuestByTaskId: new Map([
+            [
+              key,
+              makeGuestSample({
+                sampledAtMs: baseMs,
+                wchan: "do_poll",
+                stdinKind,
+                establishedTcpCount: 0,
+              }),
+            ],
+          ]),
+        }),
+      );
+      for (let i = 1; i <= 2; i += 1) {
+        const ts = baseMs + i * 15_000;
+        last = fsm.evaluateTask(
+          task,
+          match,
+          makeCtx({
+            nowMs: ts,
+            snapshotCapturedAtMs: ts,
+            wslGuestByTaskId: new Map([
+              [
+                key,
+                makeGuestSample({
+                  sampledAtMs: ts,
+                  wchan: "do_poll",
+                  stdinKind,
+                  establishedTcpCount: 0,
+                }),
+              ],
+            ]),
+          }),
+        );
+      }
+
+      expect(last.healthState).toBe("SILENT_COMPUTING");
+      expect(last.wslGuest?.verdict).toBe("inconclusive");
+      expect(last.opaqueTimeoutOnly).toBeUndefined();
+
+      // Reaching opaque timeout escalates gently with opaqueTimeoutOnly: true
+      const timedOut = fsm.evaluateTask(
+        { ...task, quietDurationMs: OPAQUE_BOUNDARY_DEADLOCK_MS },
+        match,
+        makeCtx({
+          nowMs: baseMs + OPAQUE_BOUNDARY_DEADLOCK_MS,
+          snapshotCapturedAtMs: baseMs + OPAQUE_BOUNDARY_DEADLOCK_MS,
+          wslGuestByTaskId: new Map([
+            [
+              key,
+              makeGuestSample({
+                sampledAtMs: baseMs + 45_000,
+                wchan: "do_poll",
+                stdinKind,
+                establishedTcpCount: 0,
+              }),
+            ],
+          ]),
+        }),
+      );
+      expect(timedOut.healthState).toBe("SUSPECTED_DEADLOCK");
+      expect(timedOut.opaqueTimeoutOnly).toBe(true);
+      expect(timedOut.rootCause).toBe("OPAQUE_PROXY_WAIT");
+    }
+  });
+
+  it("recognizes Linux 6.18+ anon_pipe_read wchan as explicit stdin deadlock and classifies hrtimer_nanosleep + TCP as remote_wait", () => {
+    const baseMs = 1_700_002_000_000;
+
+    // 1. Linux 6.18+ anon_pipe_read -> SUSPECTED_DEADLOCK (STDIN_BLOCKED) after 2 zero-growth samples
+    const fsmPipe = new HealthStateMachine();
+    const pipeTask = makeTask({
+      commandLine: "wsl.exe -d Ubuntu --exec /bin/sh -c 'exec cat'",
+      quietDurationMs: 45_000,
+    });
+    const pipeKey = getTaskCompositeId(pipeTask);
+    const pipeMatch = makeWslMatch();
+
+    for (let i = 0; i < 3; i += 1) {
+      const ts = baseMs + i * 15_000;
+      const res = fsmPipe.evaluateTask(
+        pipeTask,
+        pipeMatch,
+        makeCtx({
+          nowMs: ts,
+          snapshotCapturedAtMs: ts,
+          wslGuestByTaskId: new Map([
+            [
+              pipeKey,
+              makeGuestSample({
+                sampledAtMs: ts,
+                leafPid: 3484,
+                leafComm: "cat",
+                wchan: "anon_pipe_read",
+                stdinKind: "pipe",
+                establishedTcpCount: 0,
+                cpuTicks: 10n,
+                ioBytes: 0n,
+              }),
+            ],
+          ]),
+        }),
+      );
+      if (i < 2) {
+        expect(res.healthState).toBe("SILENT_COMPUTING");
+      } else {
+        expect(res.healthState).toBe("SUSPECTED_DEADLOCK");
+        expect(res.rootCause).toBe("STDIN_BLOCKED");
+        expect(res.opaqueTimeoutOnly).toBe(false);
+        expect(res.wslGuest?.verdict).toBe("stdin_blocked");
+      }
+    }
+
+    // 2. hrtimer_nanosleep while holding ESTABLISHED TCP -> remote_wait SILENT_COMPUTING
+    const fsmTcp = new HealthStateMachine();
+    const tcpTask = makeTask({
+      commandLine: "wsl.exe -d Ubuntu -- python3 boardctl.py",
+      quietDurationMs: 60_000,
+    });
+    const tcpKey = getTaskCompositeId(tcpTask);
+    const tcpMatch = makeWslMatch();
+    const rTcp = fsmTcp.evaluateTask(
+      tcpTask,
+      tcpMatch,
+      makeCtx({
+        nowMs: baseMs,
+        snapshotCapturedAtMs: baseMs,
+        wslGuestByTaskId: new Map([
+          [
+            tcpKey,
+            makeGuestSample({
+              sampledAtMs: baseMs,
+              leafPid: 2385,
+              leafComm: "python3",
+              wchan: "hrtimer_nanosleep",
+              stdinKind: "pipe",
+              establishedTcpCount: 2,
+            }),
+          ],
+        ]),
+      }),
+    );
+    expect(rTcp.healthState).toBe("SILENT_COMPUTING");
+    expect(rTcp.wslGuest?.verdict).toBe("remote_wait");
   });
 });

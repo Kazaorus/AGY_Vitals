@@ -137,6 +137,7 @@ function cloneTaskForWire(
       ...task.health,
       listeningPorts: task.health.listeningPorts.map((port) => ({ ...port })),
       ...(nextProcessTree ? { processTree: nextProcessTree } : {}),
+      ...(task.health.wslGuest ? { wslGuest: { ...task.health.wslGuest } } : {}),
     };
   }
 

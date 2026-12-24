@@ -229,4 +229,191 @@ describe("buildModelDiagnosticsEnvelope (RESC-05)", () => {
     expect(env.structuredContent.truncated).toBe(true);
     expect(isModelDiagnosticsResult(env.structuredContent)).toBe(true);
   });
+
+  it("emits English read-only recommendations for OPAQUE_PROXY_WAIT and UNKNOWN_SILENT", async () => {
+    const opaqueTask = makeTask({
+      taskKey: "conv-a/task-opaque",
+      health: {
+        healthState: "SUSPECTED_DEADLOCK",
+        rootCause: "OPAQUE_PROXY_WAIT",
+        boundaryKind: "wsl_vm",
+        opaqueTimeoutOnly: true,
+        wakeupNeeded: true,
+        wakeupReason: "deadlock_detected",
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 2,
+        evaluatedAt: "2026-12-23T12:00:00Z",
+      },
+    });
+    const unknownTask = makeTask({
+      taskKey: "conv-a/task-unknown",
+      health: {
+        healthState: "SUSPECTED_DEADLOCK",
+        rootCause: "UNKNOWN_SILENT",
+        wakeupNeeded: true,
+        wakeupReason: "deadlock_detected",
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 2,
+        evaluatedAt: "2026-12-23T12:00:00Z",
+      },
+    });
+
+    const snapshot = makeSnapshot([
+      {
+        conversationId: "conv-a",
+        title: "Session A",
+        lastActivityAt: "2026-12-23T12:00:00Z",
+        undeliveredCount: 0,
+        subagents: [],
+        tasks: [opaqueTask, unknownTask],
+      },
+    ]);
+
+    const env = await buildModelDiagnosticsEnvelope({
+      snapshot,
+      metaConversationId: "conv-a",
+      brainRoot: os.tmpdir(),
+      readLogTailFn: async () => undefined,
+    });
+
+    const byKey = new Map(env.structuredContent.tasks.map((t) => [t.taskKey, t]));
+    expect(byKey.get("conv-a/task-opaque")?.suggestedNextActions.join(" ")).toContain(
+      "opaque boundary",
+    );
+    expect(byKey.get("conv-a/task-unknown")?.suggestedNextActions.join(" ")).toContain(
+      "without a specific stdin/buffer signature",
+    );
+  });
+
+  it("passes through redacted wslGuestSummary and appends concise English verdict actions (D-07, D-08)", async () => {
+    const activeComputeTask = makeTask({
+      taskKey: "conv-a/task-wsl-active",
+      health: {
+        healthState: "SILENT_COMPUTING",
+        boundaryKind: "wsl_vm",
+        wakeupNeeded: false,
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 1,
+        evaluatedAt: "2026-12-24T12:00:00Z",
+        wslGuest: {
+          probeStatus: "ok",
+          verdict: "active_compute",
+          distro: "Ubuntu",
+          leafPid: 4210,
+          leafComm: "python3",
+          wchan: "0",
+          stdinKind: "dev_null",
+          establishedTcpCount: 0,
+          sampledAt: "2026-12-24T12:00:00Z",
+          consecutiveZeroGrowth: 0,
+        },
+      },
+    });
+    const remoteWaitTask = makeTask({
+      taskKey: "conv-a/task-wsl-remote",
+      health: {
+        healthState: "SILENT_COMPUTING",
+        boundaryKind: "wsl_vm",
+        wakeupNeeded: false,
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 1,
+        evaluatedAt: "2026-12-24T12:00:00Z",
+        wslGuest: {
+          probeStatus: "ok",
+          verdict: "remote_wait",
+          distro: "Ubuntu",
+          leafPid: 4211,
+          leafComm: "ssh",
+          wchan: "do_poll",
+          stdinKind: "dev_null",
+          establishedTcpCount: 2,
+          sampledAt: "2026-12-24T12:00:00Z",
+          consecutiveZeroGrowth: 1,
+        },
+      },
+    });
+    const stdinBlockedTask = makeTask({
+      taskKey: "conv-a/task-wsl-stdin",
+      health: {
+        healthState: "SUSPECTED_DEADLOCK",
+        rootCause: "STDIN_BLOCKED",
+        boundaryKind: "wsl_vm",
+        opaqueTimeoutOnly: false,
+        wakeupNeeded: true,
+        wakeupReason: "deadlock_detected",
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 2,
+        evaluatedAt: "2026-12-24T12:00:00Z",
+        wslGuest: {
+          probeStatus: "ok",
+          verdict: "stdin_blocked",
+          distro: "Ubuntu",
+          leafPid: 4212,
+          leafComm: "cat",
+          wchan: "pipe_read",
+          stdinKind: "pipe",
+          establishedTcpCount: 0,
+          sampledAt: "2026-12-24T12:00:00Z",
+          consecutiveZeroGrowth: 2,
+        },
+      },
+    });
+
+    const snapshot = makeSnapshot([
+      {
+        conversationId: "conv-a",
+        title: "Session A",
+        lastActivityAt: "2026-12-24T12:00:00Z",
+        undeliveredCount: 0,
+        subagents: [],
+        tasks: [activeComputeTask, remoteWaitTask, stdinBlockedTask],
+      },
+    ]);
+
+    const env = await buildModelDiagnosticsEnvelope({
+      snapshot,
+      metaConversationId: "conv-a",
+      brainRoot: os.tmpdir(),
+      readLogTailFn: async () => undefined,
+    });
+
+    expect(isModelDiagnosticsResult(env.structuredContent)).toBe(true);
+    const byKey = new Map(env.structuredContent.tasks.map((t) => [t.taskKey, t]));
+
+    expect(byKey.get("conv-a/task-wsl-active")?.wslGuestSummary).toEqual({
+      probeStatus: "ok",
+      verdict: "active_compute",
+      distro: "Ubuntu",
+      leafPid: 4210,
+      leafComm: "python3",
+      wchan: "0",
+      stdinKind: "dev_null",
+      establishedTcpCount: 0,
+      sampledAt: "2026-12-24T12:00:00Z",
+      consecutiveZeroGrowth: 0,
+    });
+    expect(byKey.get("conv-a/task-wsl-active")?.suggestedNextActions).toContain(
+      "WSL2 guest CPU/I/O is actively progressing; avoid killing.",
+    );
+
+    expect(byKey.get("conv-a/task-wsl-remote")?.wslGuestSummary?.verdict).toBe("remote_wait");
+    expect(byKey.get("conv-a/task-wsl-remote")?.suggestedNextActions).toContain(
+      "WSL2 guest is waiting on an active TCP connection; wait or inspect the remote endpoint.",
+    );
+
+    expect(byKey.get("conv-a/task-wsl-stdin")?.wslGuestSummary?.verdict).toBe("stdin_blocked");
+    expect(byKey.get("conv-a/task-wsl-stdin")?.suggestedNextActions).toContain(
+      "WSL2 guest confirmed stdin/TTY read wait with zero CPU/I/O growth; consider Kill Tree on the Win32 client subtree.",
+    );
+  });
 });

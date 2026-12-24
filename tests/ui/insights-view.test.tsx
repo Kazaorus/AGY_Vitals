@@ -561,4 +561,48 @@ describe("InsightsView multi-surface layout, visualizations, export, and safety"
       "text-status-info",
     );
   });
+
+  it("renders OPAQUE_PROXY_WAIT and UNKNOWN_SILENT distribution bars with bg-status-info (D-08)", () => {
+    const analytics = makeRichAnalytics({
+      rootCauseDistribution: [
+        { rootCause: "OPAQUE_PROXY_WAIT", count: 3, percentage: 50.0 },
+        { rootCause: "UNKNOWN_SILENT", count: 2, percentage: 33.3 },
+        { rootCause: "GRANDCHILD_HANDLE_LEAK", count: 1, percentage: 16.7 },
+      ],
+    });
+
+    render(
+      <I18nProvider localePref="en">
+        <InsightsView
+          surface="aux_pane"
+          analytics={analytics}
+          timeWindow="7d"
+          scope="all"
+          loading={false}
+          errorCode={null}
+          onTimeWindowChange={vi.fn()}
+          onScopeChange={vi.fn()}
+          onRefresh={vi.fn()}
+          onClearAnalytics={vi.fn(async () => null)}
+        />
+      </I18nProvider>,
+    );
+
+    const section = screen.getByRole("region", { name: "Root Cause Distribution" });
+    const items = within(section).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+
+    const opaqueBar = items[0].querySelector("div.h-full") as HTMLElement;
+    expect(opaqueBar.className).toContain("bg-status-info");
+    expect(opaqueBar.className).not.toContain("bg-status-err");
+    expect(opaqueBar.className).not.toContain("bg-status-warn");
+
+    const unknownBar = items[1].querySelector("div.h-full") as HTMLElement;
+    expect(unknownBar.className).toContain("bg-status-info");
+    expect(unknownBar.className).not.toContain("bg-status-err");
+    expect(unknownBar.className).not.toContain("bg-status-warn");
+
+    const leakBar = items[2].querySelector("div.h-full") as HTMLElement;
+    expect(leakBar.className).toContain("bg-status-err");
+  });
 });

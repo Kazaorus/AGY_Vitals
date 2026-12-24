@@ -113,6 +113,14 @@ function formatPercent(ratio: number | null): string {
   return `${(ratio * 100).toFixed(1)}%`;
 }
 
+function isDirtyExecutable(executable: string): boolean {
+  return (
+    executable.includes(";") ||
+    /\s/.test(executable) ||
+    executable.toLowerCase().includes("<truncated")
+  );
+}
+
 function resolveNormalizedIdentity(entry: {
   fingerprint: string;
   executable: string;
@@ -121,8 +129,9 @@ function resolveNormalizedIdentity(entry: {
   const existingSample = redactAnalyticsCommandText(entry.sampleCommandRedacted ?? "").trim();
   const existingFingerprint = entry.fingerprint.trim();
   const existingExecutable = entry.executable.trim();
+  const dirtyExecutable = existingExecutable.length > 0 && isDirtyExecutable(existingExecutable);
 
-  if (existingFingerprint.length > 0 && existingExecutable.length > 0) {
+  if (existingFingerprint.length > 0 && existingExecutable.length > 0 && !dirtyExecutable) {
     return {
       fingerprint: redactAnalyticsCommandText(existingFingerprint),
       executable: existingExecutable,
@@ -133,10 +142,13 @@ function resolveNormalizedIdentity(entry: {
   const normalized = normalizeCommandFingerprint(existingSample);
   return {
     fingerprint:
-      existingFingerprint.length > 0
+      existingFingerprint.length > 0 && !dirtyExecutable
         ? redactAnalyticsCommandText(existingFingerprint)
         : normalized.fingerprint,
-    executable: existingExecutable.length > 0 ? existingExecutable : normalized.executable,
+    executable:
+      existingExecutable.length > 0 && !dirtyExecutable
+        ? existingExecutable
+        : normalized.executable,
     sampleCommandRedacted:
       existingSample.length > 0 ? existingSample : normalized.sampleCommandRedacted,
   };
@@ -327,9 +339,21 @@ export function aggregateAnalytics(
       deadlockOrZombieCount += 1;
     }
 
-    quietSumMs += Number.isFinite(task.maxQuietDurationMs)
+    const rawQuietMs = Number.isFinite(task.maxQuietDurationMs)
       ? Math.max(0, task.maxQuietDurationMs)
       : 0;
+    const isTerminal =
+      task.finalStatus === "completed" ||
+      task.finalStatus === "failed" ||
+      task.finalHealthState === "DONE" ||
+      task.finalHealthState === "FAILED";
+    const firstSeenMs = isTerminal ? parseTimestampMs(task.firstSeenAt) : undefined;
+    const finishedMs = isTerminal ? parseTimestampMs(task.finishedAt) : undefined;
+    const lifetimeMs =
+      firstSeenMs !== undefined && finishedMs !== undefined
+        ? Math.max(0, finishedMs - firstSeenMs)
+        : undefined;
+    quietSumMs += lifetimeMs !== undefined && rawQuietMs > lifetimeMs ? lifetimeMs : rawQuietMs;
 
     if (task.rescued) {
       rescueCount += 1;

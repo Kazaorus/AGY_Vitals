@@ -105,6 +105,9 @@ export function isTaskAutoEscalateEligible(task: TelemetryTask): boolean {
   }
 
   if (healthState === "SUSPECTED_DEADLOCK") {
+    if (task.health?.opaqueTimeoutOnly === true) {
+      return false;
+    }
     const confidence = task.health?.probeConfidence ?? "none";
     return confidence === "high" || confidence === "medium";
   }

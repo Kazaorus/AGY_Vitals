@@ -29,13 +29,13 @@
 
 **AGY Vitals** 100% 基于 **Antigravity 2.0 官方原生扩展路径**（SEP-1865 MCP Apps、Lifecycle Hooks、`rules/AGENTS.md`、`skills/` 与 `ConversationService`）构建——**零宿主二进制篡改、零 CDP DOM 注入、零外部常驻守护进程、部署包零 `node_modules/`**，App 升级不失效。
 
-> **`v2.0.0` 重磅更新**：新增完整的 **中英文双语 UI**（`656` 组配对词条）、**SEP-1865 诊断上下文药丸**（`app.updateModelContext()`）、**跨会话可靠性统计洞察**（`HistoryLedger` + 高频卡死命令指纹画像）以及 **声明式离线自定义防呆规则包**（内置静态 ReDoS 防护与零写盘试跑校验，详见[自定义防呆规则包配置教程](docs/custom-rule-packs.zh-CN.md)）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+> **`v2.1.0` 重磅更新**：上线 **跨界代理边界防护与误报收敛**（`wsl_vm` / `remote_ssh` / `container_proxy` 识别 + `NotificationTimeoutSeconds` 动态宽限 + 有界 `2 KB` 日志尾根因分类 + `ZOMBIE_STALE` 双次防抖与 `45s` 主循环忙时门控）、**历史账本与 `<HEREDOC>` 命令指纹完整性修复**，以及 **按需只读 WSL2 Guest 侧 `/proc` 轻量探针**（零外部守护进程、零新增设置开关、兼容 Linux 6.18 `anon_pipe_read`，确诊死锁放行安全 `Kill Tree` 且绝不触碰 `vmmemWSL`）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
 ## 三表面实机展示
 
-AGY Vitals 将全部前端打包为单一自包含 `ui://agy-vitals/app.html`（约 `933 KB`，严格遵守 `default-src 'none'` CSP），配备高 DPI 窄屏自适应 5 视图顶栏，实时同步 Antigravity 宿主深浅主题 CSS 变量，覆盖三个原生表面：
+AGY Vitals 将全部前端打包为单一自包含 `ui://agy-vitals/app.html`（约 `952 KB`，严格遵守 `default-src 'none'` CSP），配备高 DPI 窄屏自适应 5 视图顶栏，实时同步 Antigravity 宿主深浅主题 CSS 变量，覆盖三个原生表面：
 
 | 展示面                    | 入口位置              | 核心职责                                                                                                                                                                                                                |
 | ------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -66,10 +66,12 @@ AGY Vitals 将全部前端打包为单一自包含 `ui://agy-vitals/app.html`（
 
 ## 核心能力
 
-### 1. 六态光学健康诊断与 Windows 按需 OS 进程树探针
+### 1. 六态光学健康诊断、跨界边界防护与按需 WSL2 Guest 探针
 
 - **常态零轮询**：持续输出日志的活跃任务完全不触发 OS 探针，零性能抖动。
 - **单次批量 Windows 11/10 CIM 探针**：仅当后台 Shell 任务静默超过阈值（默认 `15s`）时，`Win32ProcessProbe` 合并发起单飞批量 PowerShell 5.1 `Get-CimInstance Win32_Process` 查询（强制 UTF-8、`@(...)` 数组保形、`BigInt` 100ns CPU + 磁盘 I/O + `OtherTransferCount` 增量，彻底摒弃已移除的 `wmic.exe`）。
+- **不透明跨界代理边界防护与有界日志尾诊断（`v2.1.0`）**：将进程归属置信度（`probeConfidence`）与跨界可观测性（`boundaryKind`: `wsl_vm` / `remote_ssh` / `container_proxy`）正交解耦，将 `vmmem` / `vmmemwsl` / `wslservice.exe` 加入进程排除与 Guard 1 防误杀黑名单；采集并尊重 `NotificationTimeoutSeconds` 动态宽限（`[600s, 1800s]`）；按需对最多 `8` 个静默候选读取末 `2 KB` 日志尾进行根因精准分类；对 `ZOMBIE_STALE` 实施连续 `>= 2` 次新采样防抖与 `45s` 同会话主循环忙时门控（`exitDeliveryPending`），系统性消除长时跨界编译与回执排队导致的假死锁/假僵尸误报。
+- **按需只读 WSL2 Guest 侧轻量 `/proc` 探针（`v2.1.0`）**：零外部守护进程、零新增设置开关（严守 `role="switch" === 5`），仅在存活 `wsl.exe` / `wslhost.exe` 任务静默达死锁确认阈值时按发行版单飞低频采样（`15s` 冷却、`4s` 超时、`-d` 严格白名单、双重防拉起校验绝不冷启动停机发行版、零插值静态 `/bin/sh` `/proc` 脚本），穿透 Hyper-V 边界精准区分 Linux 满载计算（`active_compute`）、活跃 TCP 远端等待（`remote_wait`）、`/dev/null` 非交互等待（`non_interactive_wait`）与真 `stdin` 管道/TTY 阻塞（兼容 Linux 6.18 `anon_pipe_read` / `pipe_read` / `n_tty_read` / `tty_read` / `do_poll`），在 `TaskCapsuleRow`、`LiveLogDrawer` 与 `vitals_get_diagnostics` 中透出脱敏结构化依据，确诊阻塞放行一键 Win32 `Kill Tree` 且绝不触碰 `vmmemWSL`。
 - **孤儿孙进程全表拓扑与残留监听端口**：精准捕获 Windows 父退孙留句柄泄漏（`GRANDCHILD_HANDLE_LEAK`），并仅对死锁/僵尸进程树按需执行 `Get-NetTCPConnection -State Listen` 标注残留监听端口（如 `:3000`、`:5173`）。
 - **跨平台抽象降级**：通过 `IOsProcessProbe` 与 `IProcessKiller` 接口隔离，非 Windows 平台自动平滑降级（`FallbackNoopProbe` / `FallbackNoopProcessKiller`）。
 
@@ -84,7 +86,7 @@ AGY Vitals 将全部前端打包为单一自包含 `ui://agy-vitals/app.html`（
 
 ### 2. 源头分级治理 Hooks、常驻规则与零 Token 提醒
 
-- **毫秒级零依赖 CJS Hook（`dist/hooks/entry.cjs`，`19.2 KB < 20 KB`、Windows 实测 `< 75 ms`、全路径 Fail-Open）**：
+- **毫秒级零依赖 CJS Hook（`dist/hooks/entry.cjs`，`19.9 KB < 20 KB`、Windows 实测 `< 75 ms`、全路径 Fail-Open）**：
   - `PreToolUse`（`run_command`）：内置单趟 PowerShell 5.1 词法扫描器（自动中和引号与 Here-String 避免误报），按 **5 层固定优先级** 评估：4 条只读内置硬拦截（`Start-Process`/`saps`/`start`、`cmd /c start`、`[Diagnostics.Process]::Start()`、`wscript.exe`）→ 自定义 `deny` → 安全单行 Python/Pytest 自动注入 `$env:PYTHONUNBUFFERED='1'; ` → 自定义 `warn` → 放行。未配置 `active-rules.json` 时通过 `fs.existsSync()` 零读取短路。
   - `PostToolUse`（`run_command|invoke_subagent|manage_task`）：脱敏追加执行元数据（含 `matchedRuleId` 与 `warn` 决策）至 `${PLUGIN_DATA}/events.jsonl`，持续提升进程归属置信度并供给统计分析。
   - `Stop`：严格四重熔断守卫（`continuationActive` → `terminationReason` → `fullyIdle` → 持久化幂等锁），**绝不强行续跑引发死循环**。
@@ -120,7 +122,7 @@ AGY Vitals 将全部前端打包为单一自包含 `ui://agy-vitals/app.html`（
 
 ### 6. 中英文双语界面与可扩展 i18n（`v2.0.0`）
 
-- **完整中英文覆盖**：`657` 组经静态类型校验 100% 对齐的双语词条，零外部 i18n 运行时依赖，并与 `dist/hooks/entry.cjs` 物理隔离以守护 Hook 体积与冷启动性能。
+- **完整中英文覆盖**：`673` 组经静态类型校验 100% 对齐的双语词条，零外部 i18n 运行时依赖，并与 `dist/hooks/entry.cjs` 物理隔离以守护 Hook 体积与冷启动性能。
 - **自动识别与跨面板同步**：自动读取 `hostContext.locale`（`zh-*` → `zh-CN`，其余回退 `en`），支持在 **设置** 中手动切换 `自动` / `English` / `简体中文`，并通过 `ui-prefs.json`（`TelemetrySnapshot.uiPrefs`）在多个打开的 iframe 间实时同步；底层提供 `registerLocalePack()` 便于扩展新语言包。
 - **稳定英文协议输出**：唤醒提示词、脱敏诊断报告、上下文药丸与模型诊断工具载荷始终保持稳定的英文结构化格式，确保模型解析一致性。
 
@@ -145,7 +147,7 @@ flowchart TD
     AuxUI["Session 侧边面板 (aux_pane)"]
     GlobalUI["Global 全局看板 (global)"]
     InlineUI["Inline 对话快照卡片 (inline)"]
-    Hooks["同步 Lifecycle Hooks (entry.cjs 19.2 KB)"]
+    Hooks["同步 Lifecycle Hooks (entry.cjs 19.9 KB)"]
     LS["ConversationService (Connect HTTP+JSON)"]
   end
 
@@ -153,7 +155,7 @@ flowchart TD
     ModelTools["4 个模型可见只读工具 (含 vitals_get_diagnostics < 50 KB)"]
     AppTools["18 个 App-Only 工具 (遥测/设置/救援/统计/规则)"]
     TelSvc["TelemetryService + Chokidar 窄监听 + Byte-Offset 增量日志器"]
-    Diag["Win32ProcessProbe (按需 CIM) + 六态 HealthStateMachine"]
+    Diag["Win32ProcessProbe (CIM) + WslGuestProbe (/proc) + 六态 HealthStateMachine"]
     Killer["Win32ProcessKiller (五道护栏 + TOCTOU + taskkill /T /F)"]
     EscMgr["EscalationManager (宽限期 + 指纹去重 + 持久化熔断)"]
     Ledger["HistoryLedger (双链原子轮转 JSONL + 命令指纹)"]
@@ -205,7 +207,7 @@ flowchart TD
 
 ### 方式一：从 GitHub Release 直接安装（零 `node_modules`）
 
-1. 前往 [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases) 下载最新版 `agy-vitals-v*.zip`（例如 `agy-vitals-v2.0.2.zip`）。
+1. 前往 [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases) 下载最新版 `agy-vitals-v*.zip`（例如 `agy-vitals-v2.1.0.zip`）。
 2. 解压至插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\agy-vitals\`
    - **macOS / Linux**：`~/.gemini/config/plugins/agy-vitals/`
@@ -249,7 +251,7 @@ npm run deploy:uninstall
 ```bash
 npm run typecheck   # TypeScript 7.0 严格类型检查
 npm run lint        # Biome 2 静态检查与格式化核验
-npm test            # Vitest 5 全量测试（56 个测试文件 / 528 项测试覆盖 shared/server/hooks/scripts/integration/ui）
+npm test            # Vitest 5 全量测试（62 个测试文件 / 639 项测试覆盖 shared/server/hooks/scripts/integration/ui）
 npm run build       # 构建 ESM Server、< 20 KB CJS Hook、单文件 UI HTML 并校验 dist-plugin/ 门禁
 ```
 

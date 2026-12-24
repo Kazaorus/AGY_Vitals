@@ -12,6 +12,7 @@ import {
   EVENTS_LOG_FILENAME,
   type GovernanceBlockAction,
   type GovernanceBlockHistoryRecord,
+  getPeakHealthSeverityRank,
   getTaskCompositeId,
   type HealthRootCause,
   type HealthState,
@@ -186,6 +187,23 @@ function isRescueAuditRecord(value: unknown): value is RescueAuditEntry {
   );
 }
 
+function mergePeakRootCause(
+  existingState: HealthState,
+  existingCause: HealthRootCause | undefined,
+  incomingState: HealthState,
+  incomingCause: HealthRootCause | undefined,
+): HealthRootCause | undefined {
+  const existingRank = getPeakHealthSeverityRank(existingState);
+  const incomingRank = getPeakHealthSeverityRank(incomingState);
+  if (incomingRank > existingRank) {
+    return incomingCause ?? existingCause;
+  }
+  if (incomingRank === existingRank && incomingCause !== undefined) {
+    return incomingCause;
+  }
+  return existingCause ?? incomingCause;
+}
+
 function mergeTaskRecords(
   existing: TaskHistoryRecord,
   incoming: TaskHistoryRecord,
@@ -207,7 +225,12 @@ function mergeTaskRecords(
     hadDeadlock:
       existing.hadDeadlock || incoming.hadDeadlock || peakHealthState === "SUSPECTED_DEADLOCK",
     hadZombie: existing.hadZombie || incoming.hadZombie || peakHealthState === "ZOMBIE_STALE",
-    rootCause: incoming.rootCause ?? existing.rootCause,
+    rootCause: mergePeakRootCause(
+      existing.peakHealthState,
+      existing.rootCause,
+      incoming.peakHealthState,
+      incoming.rootCause,
+    ),
     maxQuietDurationMs: Math.max(existing.maxQuietDurationMs, incoming.maxQuietDurationMs),
     rescued: existing.rescued || incoming.rescued,
     rescueStatus: incoming.rescueStatus ?? existing.rescueStatus,
@@ -605,9 +628,12 @@ export class HistoryLedger {
     const taskQuietMs = Number.isFinite(task.quietDurationMs)
       ? Math.max(0, Math.round(task.quietDurationMs))
       : 0;
-    const maxQuietDurationMs = existing
-      ? Math.max(existing.maxQuietDurationMs, taskQuietMs)
-      : taskQuietMs;
+    const maxQuietDurationMs =
+      wasTerminal && isTerminal && existing
+        ? existing.maxQuietDurationMs
+        : existing
+          ? Math.max(existing.maxQuietDurationMs, taskQuietMs)
+          : taskQuietMs;
 
     const peakHealthState = existing
       ? mergePeakHealthState(existing.peakHealthState, finalHealthState)
@@ -621,7 +647,14 @@ export class HistoryLedger {
       finalHealthState === "ZOMBIE_STALE" ||
       peakHealthState === "ZOMBIE_STALE";
 
-    const rootCause: HealthRootCause | undefined = task.health?.rootCause ?? existing?.rootCause;
+    const rootCause: HealthRootCause | undefined = existing
+      ? mergePeakRootCause(
+          existing.peakHealthState,
+          existing.rootCause,
+          finalHealthState,
+          task.health?.rootCause,
+        )
+      : task.health?.rootCause;
     const parentConversationId = task.parentConversationId ?? existing?.parentConversationId;
 
     const explicitCmd = task.health?.processTree?.rootCommandLineRedacted ?? task.commandLine;

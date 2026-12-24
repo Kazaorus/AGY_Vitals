@@ -398,7 +398,8 @@ export class TelemetryWatcher {
         "logs",
         "transcript.jsonl",
       );
-      const { lines, truncated } = await this.logTailer.readJsonlIncremental(transcriptPath);
+      const { lines, truncated, mtimeMs } =
+        await this.logTailer.readJsonlIncremental(transcriptPath);
       if (truncated) {
         tracked.state = createTranscriptSessionState(candidate.conversationId);
         changed = true;
@@ -416,6 +417,14 @@ export class TelemetryWatcher {
         logTailer: this.logTailer,
         silentThresholdMs: this.silentThresholdMs,
       });
+
+      const transcriptUpdatedAtMs =
+        typeof mtimeMs === "number" && Number.isFinite(mtimeMs) && mtimeMs > 0
+          ? mtimeMs
+          : tracked.snapshot.transcriptUpdatedAtMs;
+      if (transcriptUpdatedAtMs !== undefined) {
+        nextSnapshot.transcriptUpdatedAtMs = transcriptUpdatedAtMs;
+      }
 
       for (const task of nextSnapshot.tasks) {
         if (task.logPath) {

@@ -273,7 +273,7 @@ describe("RulePackStore", () => {
     } finally {
       await store.close();
     }
-  }, 30_000);
+  });
 
   it("manages local-custom rules, pack/rule toggles, deletion, and deterministic active-rules compilation", async () => {
     const dataDir = await makeTempDir("agy-vitals-rules-local-");

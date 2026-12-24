@@ -100,6 +100,8 @@ const ROOT_CAUSE_PHRASES: Record<HealthRootCause, string> = {
   GRANDCHILD_HANDLE_LEAK: "Detached grandchild holding stdout/stderr pipe open",
   STDOUT_BUFFERING: "Process alive with buffered stdout (no disk flush)",
   STDIN_BLOCKED: "Process waiting for interactive stdin input",
+  OPAQUE_PROXY_WAIT: "Waiting inside opaque cross-boundary proxy (WSL2 / SSH / container)",
+  UNKNOWN_SILENT: "Process alive with no OS counter growth and no clear blocker signature",
   APPROVAL_GATE: "Waiting for user permission approval in Antigravity",
   PROCESS_EXITED_STALE_STATE: "OS process exited while session remained RUNNING",
 };
@@ -126,6 +128,8 @@ const ROOT_CAUSE_KEYS: Record<HealthRootCause, I18nKey> = {
   GRANDCHILD_HANDLE_LEAK: "rootCause.GRANDCHILD_HANDLE_LEAK",
   STDOUT_BUFFERING: "rootCause.STDOUT_BUFFERING",
   STDIN_BLOCKED: "rootCause.STDIN_BLOCKED",
+  OPAQUE_PROXY_WAIT: "rootCause.OPAQUE_PROXY_WAIT",
+  UNKNOWN_SILENT: "rootCause.UNKNOWN_SILENT",
   APPROVAL_GATE: "rootCause.APPROVAL_GATE",
   PROCESS_EXITED_STALE_STATE: "rootCause.PROCESS_EXITED_STALE_STATE",
 };
@@ -268,6 +272,21 @@ export function TaskCapsuleRow({
   const discrepancy = task.dualSource.hasDiscrepancy ? task.dualSource.discrepancy : undefined;
   const listeningPorts = task.health?.listeningPorts ?? [];
   const wakeupNeeded = task.health?.wakeupNeeded === true;
+  const opaqueBoundaryKind =
+    task.health?.boundaryKind && task.health.boundaryKind !== "none"
+      ? task.health.boundaryKind
+      : null;
+  const exitDeliveryPending = task.health?.exitDeliveryPending === true;
+  const showSilentBoundaryHint =
+    effectiveHealthState === "SILENT_COMPUTING" && opaqueBoundaryKind !== null;
+  const showConfirmedWslStdinBlockedHint =
+    effectiveHealthState === "SUSPECTED_DEADLOCK" &&
+    opaqueBoundaryKind === "wsl_vm" &&
+    task.health?.wslGuest?.probeStatus === "ok" &&
+    task.health.wslGuest.verdict === "stdin_blocked";
+  const showBoundaryHint = showSilentBoundaryHint || showConfirmedWslStdinBlockedHint;
+  const showSilentExitPendingHint =
+    effectiveHealthState === "SILENT_COMPUTING" && exitDeliveryPending;
   const taskId = getTaskCompositeId(task);
   const subagentPrefix = getSubagentTaskBadgePrefix(task);
 
@@ -277,7 +296,12 @@ export function TaskCapsuleRow({
     effectiveHealthState === "NEEDS_APPROVAL";
 
   const showDiagnosticSubrow =
-    isCriticalOrApproval || listeningPorts.length > 0 || Boolean(discrepancy) || wakeupNeeded;
+    isCriticalOrApproval ||
+    listeningPorts.length > 0 ||
+    Boolean(discrepancy) ||
+    wakeupNeeded ||
+    showBoundaryHint ||
+    showSilentExitPendingHint;
 
   const rootCausePhrase = formatRootCausePhrase(task.health?.rootCause, task.health?.summary, t);
   const visiblePorts = listeningPorts.slice(0, MAX_INLINE_PORTS);
@@ -315,7 +339,7 @@ export function TaskCapsuleRow({
           onClick={() => onSelect(task)}
           className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2 text-left"
         >
-          <div className="flex min-w-0 flex-1 basis-[200px] items-center gap-2 overflow-hidden">
+          <div className="flex min-w-0 flex-1 basis-[200px] items-center gap-2">
             <span className={`shrink-0 ${presentation.dotClass}`} aria-hidden="true" />
             <span
               title={task.health?.healthState ?? badgeLabel}
@@ -416,6 +440,28 @@ export function TaskCapsuleRow({
           {extraPortCount > 0 ? (
             <span className="whitespace-nowrap rounded border border-line-1 bg-surface-2 px-2 py-1 font-mono text-xs font-semibold leading-none text-fg-2">
               {t("task.extraPorts", { count: extraPortCount })}
+            </span>
+          ) : null}
+
+          {showBoundaryHint && opaqueBoundaryKind ? (
+            <span
+              data-testid="task-boundary-hint"
+              className="min-w-0 rounded border border-status-info-border bg-status-info-bg px-2 py-1 text-xs font-semibold leading-none text-status-info"
+            >
+              {opaqueBoundaryKind === "wsl_vm" &&
+              task.health?.wslGuest?.probeStatus === "ok" &&
+              task.health.wslGuest.verdict !== "inconclusive"
+                ? t(`boundary.wsl_${task.health.wslGuest.verdict}`)
+                : t(`boundary.${opaqueBoundaryKind}`)}
+            </span>
+          ) : null}
+
+          {showSilentExitPendingHint ? (
+            <span
+              data-testid="task-exit-pending-hint"
+              className="min-w-0 rounded border border-status-info-border bg-status-info-bg px-2 py-1 text-xs font-semibold leading-none text-status-info"
+            >
+              {t("health.exitDeliveryPending")}
             </span>
           ) : null}
 

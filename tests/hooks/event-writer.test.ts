@@ -384,6 +384,101 @@ describe("buildMinimalBridgeEvent", () => {
       }),
     ).toBe(false);
   });
+
+  it("extracts PreToolUse notificationTimeoutSec for NotificationTimeoutSeconds, camelCase, and snake_case keys", () => {
+    const pascal = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-timeout",
+        stepIdx: 1,
+        toolName: "run_command",
+        toolInput: {
+          CommandLine: "wsl cargo build",
+          NotificationTimeoutSeconds: 900,
+        },
+      },
+      "PreToolUse",
+    );
+    expect(pascal?.notificationTimeoutSec).toBe(900);
+    expect(isBridgeEvent(pascal)).toBe(true);
+
+    const camelStr = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-timeout",
+        stepIdx: 2,
+        toolCall: {
+          id: "call-to-str",
+          name: "run_command",
+          args: {
+            CommandLine: "ssh host build",
+            notificationTimeoutSeconds: "1200",
+          },
+        },
+      },
+      "PreToolUse",
+    );
+    expect(camelStr?.notificationTimeoutSec).toBe(1200);
+    expect(isBridgeEvent(camelStr)).toBe(true);
+
+    const snakeTopLevel = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-timeout",
+        stepIdx: 3,
+        toolName: "run_command",
+        notification_timeout_seconds: "600",
+      },
+      "PreToolUse",
+    );
+    expect(snakeTopLevel?.notificationTimeoutSec).toBe(600);
+    expect(isBridgeEvent(snakeTopLevel)).toBe(true);
+
+    const invalidAndMissing = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-timeout",
+        stepIdx: 4,
+        toolName: "run_command",
+        toolInput: {
+          CommandLine: "echo hi",
+          NotificationTimeoutSeconds: -30,
+        },
+      },
+      "PreToolUse",
+    );
+    expect(invalidAndMissing?.notificationTimeoutSec).toBeUndefined();
+    expect(isBridgeEvent(invalidAndMissing)).toBe(true);
+
+    const nonNumeric = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-timeout",
+        stepIdx: 5,
+        toolName: "run_command",
+        toolInput: {
+          NotificationTimeoutSeconds: "900s",
+        },
+      },
+      "PreToolUse",
+    );
+    expect(nonNumeric?.notificationTimeoutSec).toBeUndefined();
+
+    const postIgnored = buildMinimalBridgeEvent(
+      {
+        hookEventName: "PostToolUse",
+        conversationId: "conv-timeout",
+        stepIdx: 6,
+        toolName: "run_command",
+        toolInput: {
+          NotificationTimeoutSeconds: 900,
+        },
+      },
+      "PostToolUse",
+    );
+    expect(postIgnored?.notificationTimeoutSec).toBeUndefined();
+    expect(isBridgeEvent(postIgnored)).toBe(true);
+  });
 });
 
 describe("appendBridgeEventSync 4 KiB budget & fail-open", () => {

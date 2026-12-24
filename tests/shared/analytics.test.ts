@@ -571,4 +571,40 @@ describe("formatAnalyticsMarkdown & formatAnalyticsJson (D-11)", () => {
       warnRuleIds: ["cli-pack/pip-prompt"],
     });
   });
+
+  it("read-only clamps inflated legacy terminal maxQuietDurationMs and re-normalizes dirty executable (Bug A/D, LDGR-03)", () => {
+    const inflatedQuietMs = 142 * 3_600_000;
+    const legacyTask = makeTaskRecord({
+      taskKey: "legacy-142h",
+      firstSeenAt: "2026-12-03T10:00:00.000Z",
+      finishedAt: "2026-12-03T10:02:00.000Z",
+      lastSeenAt: "2026-12-03T10:02:00.000Z",
+      finalStatus: "completed",
+      finalHealthState: "DONE",
+      peakHealthState: "SUSPECTED_DEADLOCK",
+      hadDeadlock: true,
+      maxQuietDurationMs: inflatedQuietMs,
+      executable: "python; <truncated",
+      fingerprint: "python; <truncated",
+      sampleCommandRedacted: "python - <<'PY'\nprint('x')\nPY\necho ok",
+    });
+
+    const result = aggregateAnalytics([legacyTask], {
+      timeWindow: "7d",
+      scope: "all",
+      nowMs: NOW_MS,
+    });
+
+    // Lifetime is 2 minutes (120_000 ms), so avgQuietDurationMs is clamped read-only.
+    expect(result.kpi.avgQuietDurationMs).toBe(120_000);
+    // Input record itself must remain unmutated (read-only guarantee).
+    expect(legacyTask.maxQuietDurationMs).toBe(inflatedQuietMs);
+    expect(legacyTask.executable).toBe("python; <truncated");
+
+    // Dirty executable is re-normalized read-only into a clean single token.
+    expect(result.topHangPatterns).toHaveLength(1);
+    expect(result.topHangPatterns[0].executable).toBe("python");
+    expect(result.topHangPatterns[0].executable).not.toMatch(/[;\s]/);
+    expect(result.topHangPatterns[0].executable).not.toContain("<truncated");
+  });
 });

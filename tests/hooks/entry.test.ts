@@ -549,10 +549,10 @@ describe("esbuild CJS bundle (< 20 KB) end-to-end execution", () => {
       fs.readFileSync(path.join(fullDir, HOOK_PROBE_FILENAME), "utf8"),
     ) as { durationMs: number };
     // Enforce strict in-process JS latency (< 15 ms) alongside relative 200-vs-0-rule delta (< 15 ms)
-    // and a CI-safe absolute wall-clock ceiling (< 350 ms) under full parallel Windows worker contention.
+    // and parallel-worker-safe wall-clock guard (< 120 ms) to avoid flaky failures under Windows 4-worker CPU contention.
     expect(probeSnap.durationMs).toBeLessThan(15);
     expect(nodeColdMedianMs - node0MedianMs).toBeLessThan(15);
-    expect(nodeColdMedianMs).toBeLessThan(350);
+    expect(nodeColdMedianMs).toBeLessThan(120);
 
     if (process.platform === "win32") {
       execFileSync("cmd.exe", ["/d", "/c", process.execPath, bundlePath], {
@@ -577,5 +577,5 @@ describe("esbuild CJS bundle (< 20 KB) end-to-end execution", () => {
       const deltaMs = cmd200Median - cmd0Median;
       expect(deltaMs).toBeLessThan(15);
     }
-  }, 30_000);
+  });
 });

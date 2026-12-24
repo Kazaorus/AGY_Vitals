@@ -311,5 +311,5 @@ describe("lazy telemetry startup & idle auto-pause lifecycle (BUG-2)", () => {
       await expect(service.close()).resolves.toBeUndefined();
       expect(service.isTelemetryActive()).toBe(false);
     }
-  }, 30_000);
+  });
 });

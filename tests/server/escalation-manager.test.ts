@@ -377,4 +377,55 @@ describe("EscalationManager persistent Auto-Escalate arbiter", () => {
     expect(afterReset.sessions["root-1"]?.escalationCount).toBe(0);
     expect(afterReset.sessions["root-1"]?.circuitBreakerTripped).toBe(false);
   });
+
+  it("blocks Auto-Escalate for pure opaque-boundary timeouts while allowing strong log-tail deadlocks", async () => {
+    const dataDir = await makeTempDir("agy-vitals-esc-opaque-");
+    let nowMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const prefs = makePrefs({ autoEscalateEnabled: true });
+    const mgr = new EscalationManager({ dataDir, nowFn: () => nowMs });
+
+    const opaqueTimeoutTask = makeTask({
+      taskKey: "conv-root/task-opaque-timeout",
+      healthState: "SUSPECTED_DEADLOCK",
+      health: {
+        healthState: "SUSPECTED_DEADLOCK",
+        rootCause: "OPAQUE_PROXY_WAIT",
+        boundaryKind: "wsl_vm",
+        opaqueTimeoutOnly: true,
+        wakeupNeeded: true,
+        wakeupReason: "deadlock_detected",
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 2,
+        evaluatedAt: new Date(nowMs).toISOString(),
+      },
+    });
+    const strongPiercedTask = makeTask({
+      taskKey: "conv-root/task-2118",
+      healthState: "SUSPECTED_DEADLOCK",
+      health: {
+        healthState: "SUSPECTED_DEADLOCK",
+        rootCause: "OPAQUE_PROXY_WAIT",
+        boundaryKind: "wsl_vm",
+        opaqueTimeoutOnly: false,
+        wakeupNeeded: true,
+        wakeupReason: "deadlock_detected",
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 2,
+        evaluatedAt: new Date(nowMs).toISOString(),
+      },
+    });
+
+    await mgr.evaluateSnapshot(makeSnapshot([opaqueTimeoutTask, strongPiercedTask]), prefs, nowMs);
+    nowMs += 31_000;
+    const ready = await mgr.evaluateSnapshot(
+      makeSnapshot([opaqueTimeoutTask, strongPiercedTask]),
+      prefs,
+      nowMs,
+    );
+    expect(ready.readyCandidates.map((c) => c.taskKey)).toEqual(["conv-root/task-2118"]);
+  });
 });

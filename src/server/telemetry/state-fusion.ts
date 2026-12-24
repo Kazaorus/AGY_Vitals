@@ -52,6 +52,7 @@ const HOOK_PROXIMITY_WINDOW_MS = 10_000;
 interface HookCorrelationResult {
   toolCallId?: string;
   postToolError?: string;
+  notificationTimeoutSec?: number;
 }
 
 function parseTimestampMs(iso: string | undefined): number {
@@ -230,13 +231,24 @@ function correlateHookEventsForSession(
         .reverse()
         .find((m) => m.event.toolCallId !== undefined);
       const withError = [...exactMatches].reverse().find((m) => m.event.error !== undefined);
+      const withTimeout = [...exactMatches]
+        .reverse()
+        .find(
+          (m) =>
+            m.event.hookEventName === "PreToolUse" &&
+            typeof m.event.notificationTimeoutSec === "number" &&
+            Number.isFinite(m.event.notificationTimeoutSec) &&
+            m.event.notificationTimeoutSec > 0,
+        );
       const toolCallId = withToolCall?.event.toolCallId;
       const postToolError =
         (toolCallId ? postErrorByToolCallId.get(toolCallId) : undefined) ?? withError?.event.error;
+      const notificationTimeoutSec = withTimeout?.event.notificationTimeoutSec;
 
       results.set(task.taskKey, {
         ...(toolCallId !== undefined ? { toolCallId } : {}),
         ...(postToolError !== undefined ? { postToolError } : {}),
+        ...(notificationTimeoutSec !== undefined ? { notificationTimeoutSec } : {}),
       });
     }
   }
@@ -281,10 +293,18 @@ function correlateHookEventsForSession(
       const postToolError =
         (toolCallId ? postErrorByToolCallId.get(toolCallId) : undefined) ??
         (matched.hookEventName === "PostToolUse" ? matched.error : undefined);
+      const notificationTimeoutSec =
+        matched.hookEventName === "PreToolUse" &&
+        typeof matched.notificationTimeoutSec === "number" &&
+        Number.isFinite(matched.notificationTimeoutSec) &&
+        matched.notificationTimeoutSec > 0
+          ? matched.notificationTimeoutSec
+          : undefined;
 
       results.set(task.taskKey, {
         ...(toolCallId !== undefined ? { toolCallId } : {}),
         ...(postToolError !== undefined ? { postToolError } : {}),
+        ...(notificationTimeoutSec !== undefined ? { notificationTimeoutSec } : {}),
       });
     }
   }
@@ -694,6 +714,9 @@ export function fuseTelemetryState(input: FuseTelemetryInput): TelemetrySnapshot
         }
       }
 
+      const notificationTimeoutSec =
+        task.notificationTimeoutSec ?? correlation?.notificationTimeoutSec;
+
       return {
         ...task,
         ...(logFileUri !== undefined ? { logFileUri } : {}),
@@ -704,6 +727,7 @@ export function fuseTelemetryState(input: FuseTelemetryInput): TelemetrySnapshot
         ...(correlation?.toolCallId !== undefined
           ? { hookToolCallId: correlation.toolCallId }
           : {}),
+        ...(notificationTimeoutSec !== undefined ? { notificationTimeoutSec } : {}),
       };
     });
 

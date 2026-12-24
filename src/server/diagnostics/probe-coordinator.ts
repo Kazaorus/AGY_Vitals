@@ -3,6 +3,8 @@ import {
   getTaskCompositeId,
   type HealthUnreadAlert,
   type ListeningPortInfo,
+  LOG_TAIL_HINT_CHUNK_BYTES,
+  LOG_TAIL_HINT_MAX_TASKS,
   type ProcessMatchResult,
   redactLogForCopy,
   type TaskHealthDiagnostics,
@@ -11,8 +13,14 @@ import {
   type TelemetryTask,
   type UiPrefs,
 } from "../../shared/index";
-import type { IOsProcessProbe } from "../probe/index";
+import type {
+  IOsProcessProbe,
+  IWslGuestProbe,
+  WslGuestSnapshot,
+  WslGuestTaskSample,
+} from "../probe/index";
 import { safeLogStderr } from "../safe-stderr";
+import { readLogTailWindow } from "../telemetry/log-tailer";
 import {
   buildHealthUnreadAlerts,
   type HealthEvaluationContext,
@@ -21,12 +29,14 @@ import {
   summarizeHealthCounts,
 } from "./health-state-machine";
 import { matchTasksToProcesses, type ProcessMatchTaskInput } from "./process-matcher";
+import { extractWslLaunchArgs, matchWslGuestSubtree } from "./wsl-process-matcher";
 
 /**
  * Configuration options for `OsProbeCoordinator`.
  */
 export interface OsProbeCoordinatorOptions {
   osProbe: IOsProcessProbe;
+  wslGuestProbe?: IWslGuestProbe;
   selfPid?: number;
   nowFn?: () => number;
 }
@@ -40,6 +50,8 @@ export interface DiagnoseSnapshotInput {
   uiPrefs: UiPrefs;
   nowMs?: number;
   logTailHintByTaskId?: ReadonlyMap<string, string>;
+  transcriptUpdatedAtMsByConv?: ReadonlyMap<string, number>;
+  brainRoot?: string;
 }
 
 /**
@@ -99,12 +111,14 @@ function collectTaskTreePids(health: TaskHealthDiagnostics): Set<number> {
  */
 export class OsProbeCoordinator {
   private readonly osProbe: IOsProcessProbe;
+  private readonly wslGuestProbe?: IWslGuestProbe;
   private readonly selfPid: number;
   private readonly nowFn: () => number;
   private readonly stateMachine = new HealthStateMachine();
 
   constructor(options: OsProbeCoordinatorOptions) {
     this.osProbe = options.osProbe;
+    this.wslGuestProbe = options.wslGuestProbe;
     this.selfPid = options.selfPid ?? process.pid;
     this.nowFn = options.nowFn ?? Date.now;
   }
@@ -163,6 +177,137 @@ export class OsProbeCoordinator {
       }
     }
 
+    const wslGuestByTaskId = new Map<string, WslGuestTaskSample>();
+    if (probeExecuted && this.wslGuestProbe?.supported) {
+      const wslCandidates = silentCandidates.filter((task) => {
+        if (task.quietDurationMs < uiPrefs.deadlockConfirmMs) {
+          return false;
+        }
+        const match = matchesByTaskId.get(getTaskCompositeId(task));
+        return (
+          match?.boundaryKind === "wsl_vm" &&
+          (match.confidence === "high" || match.confidence === "medium")
+        );
+      });
+
+      if (wslCandidates.length > 0) {
+        const prevGuestStates = this.stateMachine.getPreviousGuestStates();
+        const groups = new Map<
+          string,
+          {
+            explicitDistro?: string;
+            entries: Array<{ compositeId: string; win32CommandLine: string }>;
+          }
+        >();
+
+        for (const task of wslCandidates) {
+          const compositeId = getTaskCompositeId(task);
+          const match = matchesByTaskId.get(compositeId);
+          const matchedProcs = match?.matchedProcesses ?? [];
+          const nonEmpty = (value: string | undefined): string | undefined =>
+            value && value.trim().length > 0 ? value : undefined;
+          const wslProc = matchedProcs.find((p) => p.name.toLowerCase() === "wsl.exe");
+          const win32CommandLine =
+            nonEmpty(wslProc?.commandLine) ??
+            nonEmpty(task.commandLine) ??
+            nonEmpty(matchedProcs[0]?.commandLine) ??
+            "";
+          const parsed = extractWslLaunchArgs(win32CommandLine);
+
+          if (parsed.distroInvalid) {
+            wslGuestByTaskId.set(compositeId, {
+              diagnostics: {
+                probeStatus: "unavailable",
+                verdict: "inconclusive",
+                sampledAt: new Date(nowMs).toISOString(),
+                consecutiveZeroGrowth: 0,
+              },
+              sampledAtMs: nowMs,
+            });
+            continue;
+          }
+
+          const groupKey = parsed.explicitDistro?.toLowerCase() ?? "__default__";
+          let group = groups.get(groupKey);
+          if (!group) {
+            group = {
+              ...(parsed.explicitDistro !== undefined
+                ? { explicitDistro: parsed.explicitDistro }
+                : {}),
+              entries: [],
+            };
+            groups.set(groupKey, group);
+          }
+          group.entries.push({ compositeId, win32CommandLine });
+        }
+
+        for (const group of groups.values()) {
+          let guestSnapshot: WslGuestSnapshot;
+          try {
+            guestSnapshot = await this.wslGuestProbe.sampleDistro(group.explicitDistro);
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            safeLogStderr("OsProbeCoordinator WSL guest probe fail-open warning", message);
+            guestSnapshot = {
+              distro: group.explicitDistro ?? "",
+              capturedAtMs: nowMs,
+              fromCache: false,
+              probeStatus: "error",
+              processes: [],
+              establishedTcpInodes: new Set<string>(),
+              totalEstablishedTcpCount: 0,
+              error: message,
+            };
+          }
+
+          for (const entry of group.entries) {
+            const prev = prevGuestStates.get(entry.compositeId);
+            const sample = matchWslGuestSubtree({
+              snapshot: guestSnapshot,
+              win32CommandLine: entry.win32CommandLine,
+              previousLeafPid: prev?.leafPid,
+              previousCounters: prev?.counters,
+            });
+            wslGuestByTaskId.set(entry.compositeId, sample);
+          }
+        }
+      }
+    }
+
+    let logTailHintByTaskId = input.logTailHintByTaskId;
+    if (logTailHintByTaskId === undefined && input.brainRoot && silentCandidates.length > 0) {
+      const candidatesWithLogs = silentCandidates
+        .filter((task): task is TelemetryTask & { logPath: string } =>
+          Boolean(task.logExists && task.logPath),
+        )
+        .sort((a, b) => b.quietDurationMs - a.quietDurationMs)
+        .slice(0, LOG_TAIL_HINT_MAX_TASKS);
+
+      if (candidatesWithLogs.length > 0) {
+        const fetchedHints = new Map<string, string>();
+        for (const task of candidatesWithLogs) {
+          try {
+            const tailRes = await readLogTailWindow({
+              brainRoot: input.brainRoot,
+              request: {
+                logPath: task.logPath,
+                mode: "tail",
+                chunkBytes: LOG_TAIL_HINT_CHUNK_BYTES,
+              },
+            });
+            if (tailRes.ok && tailRes.content.length > 0) {
+              fetchedHints.set(getTaskCompositeId(task), tailRes.content);
+            }
+          } catch {
+            // Skip unreadable or out-of-root task logs fail-open.
+          }
+        }
+        if (fetchedHints.size > 0) {
+          logTailHintByTaskId = fetchedHints;
+        }
+      }
+    }
+
     const evalCtx: HealthEvaluationContext = {
       nowMs,
       silenceThresholdMs: uiPrefs.silenceThresholdMs,
@@ -171,7 +316,11 @@ export class OsProbeCoordinator {
       probeExecuted,
       ...(snapshotCapturedAtMs !== undefined ? { snapshotCapturedAtMs } : {}),
       hookEvents,
-      ...(input.logTailHintByTaskId ? { logTailHintByTaskId: input.logTailHintByTaskId } : {}),
+      ...(logTailHintByTaskId ? { logTailHintByTaskId } : {}),
+      ...(input.transcriptUpdatedAtMsByConv
+        ? { transcriptUpdatedAtMsByConv: input.transcriptUpdatedAtMsByConv }
+        : {}),
+      ...(wslGuestByTaskId.size > 0 ? { wslGuestByTaskId } : {}),
     };
 
     const evaluatedTasks: TelemetryTask[] = [];

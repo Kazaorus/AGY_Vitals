@@ -406,4 +406,160 @@ describe("TaskCapsuleRow graded optical dots, non-nested DOM, and Tier 2 subrow 
     expect(subBadge.textContent).toBe("4f6f/task-3");
     expect(within(subBadge).getByText("4f6f/").getAttribute("aria-hidden")).toBe("true");
   });
+
+  it("renders D-04 opaque boundary hints and D-10 exitDeliveryPending hint in SILENT_COMPUTING while removing overflow-hidden around dot (D-13)", () => {
+    const boundaryCases: Array<{
+      kind: "wsl_vm" | "remote_ssh" | "container_proxy";
+      text: string;
+    }> = [
+      { kind: "wsl_vm", text: "WSL2 proxy boundary (guest activity opaque)" },
+      { kind: "remote_ssh", text: "Remote SSH boundary (remote activity opaque)" },
+      {
+        kind: "container_proxy",
+        text: "Container/device proxy boundary (inner activity opaque)",
+      },
+    ];
+
+    for (const c of boundaryCases) {
+      const task = makeTask({
+        taskKey: `silent:${c.kind}`,
+        status: "silent",
+        health: {
+          healthState: "SILENT_COMPUTING",
+          boundaryKind: c.kind,
+          wakeupNeeded: false,
+          probeMode: "win32_cim",
+          probeConfidence: "medium",
+          listeningPorts: [],
+          consecutiveZeroGrowth: 1,
+          evaluatedAt: "2026-12-23T01:00:00.000Z",
+        },
+      });
+      const { container, unmount } = render(
+        <TaskCapsuleRow task={task} selected={false} onSelect={vi.fn()} />,
+      );
+
+      expect(container.querySelector(".vitals-dot-silent")).not.toBeNull();
+      const subrow = screen.getByTestId("task-diagnostic-subrow");
+      expect(subrow.className).toContain("border-l-status-info");
+      expect(within(subrow).getByTestId("task-boundary-hint").textContent).toBe(c.text);
+
+      // D-13: breathing-dot flex wrapper lacks overflow-hidden while title keeps truncate.
+      const dotEl = container.querySelector(".vitals-dot-silent") as HTMLElement;
+      expect(dotEl.parentElement?.className).not.toContain("overflow-hidden");
+      const titleEl = dotEl.parentElement?.querySelector("span.truncate");
+      expect(titleEl).not.toBeNull();
+
+      unmount();
+    }
+
+    const pendingTask = makeTask({
+      taskKey: "silent:exit-pending",
+      status: "silent",
+      health: {
+        healthState: "SILENT_COMPUTING",
+        exitDeliveryPending: true,
+        wakeupNeeded: false,
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 1,
+        evaluatedAt: "2026-12-23T01:00:00.000Z",
+      },
+    });
+    const { container } = render(
+      <TaskCapsuleRow task={pendingTask} selected={false} onSelect={vi.fn()} />,
+    );
+    expect(container.querySelector(".vitals-dot-silent")).not.toBeNull();
+    const subrow = screen.getByTestId("task-diagnostic-subrow");
+    expect(subrow.className).toContain("border-l-status-info");
+    expect(within(subrow).getByTestId("task-exit-pending-hint").textContent).toBe(
+      "Exit delivery pending (session busy)",
+    );
+  });
+
+  it("refines WSL2 boundary hint for ok verdicts (including SUSPECTED_DEADLOCK stdin_blocked) and keeps fallback hint on fail-open (D-08)", () => {
+    const cases: Array<{
+      healthState: HealthState;
+      probeStatus: "ok" | "no_match" | "ambiguous" | "timeout" | "error" | "unavailable";
+      verdict:
+        | "active_compute"
+        | "remote_wait"
+        | "non_interactive_wait"
+        | "stdin_blocked"
+        | "inconclusive";
+      expectedText: string;
+    }> = [
+      {
+        healthState: "SILENT_COMPUTING",
+        probeStatus: "ok",
+        verdict: "active_compute",
+        expectedText: "WSL2 active compute",
+      },
+      {
+        healthState: "SILENT_COMPUTING",
+        probeStatus: "ok",
+        verdict: "remote_wait",
+        expectedText: "WSL2 remote wait",
+      },
+      {
+        healthState: "SILENT_COMPUTING",
+        probeStatus: "ok",
+        verdict: "non_interactive_wait",
+        expectedText: "WSL2 non-interactive wait",
+      },
+      {
+        healthState: "SUSPECTED_DEADLOCK",
+        probeStatus: "ok",
+        verdict: "stdin_blocked",
+        expectedText: "WSL2 probe: stdin blocked",
+      },
+      {
+        healthState: "SILENT_COMPUTING",
+        probeStatus: "no_match",
+        verdict: "inconclusive",
+        expectedText: "WSL2 proxy boundary (guest activity opaque)",
+      },
+      {
+        healthState: "SILENT_COMPUTING",
+        probeStatus: "timeout",
+        verdict: "inconclusive",
+        expectedText: "WSL2 proxy boundary (guest activity opaque)",
+      },
+    ];
+
+    for (const c of cases) {
+      const task = makeTask({
+        taskKey: `wsl:${c.healthState}:${c.probeStatus}:${c.verdict}`,
+        status: "silent",
+        health: {
+          healthState: c.healthState,
+          ...(c.healthState === "SUSPECTED_DEADLOCK"
+            ? { rootCause: "STDIN_BLOCKED" as const }
+            : {}),
+          boundaryKind: "wsl_vm",
+          wakeupNeeded: c.healthState === "SUSPECTED_DEADLOCK",
+          probeMode: "win32_cim",
+          probeConfidence: "high",
+          listeningPorts: [],
+          consecutiveZeroGrowth: c.healthState === "SUSPECTED_DEADLOCK" ? 2 : 1,
+          evaluatedAt: "2026-12-24T12:00:00.000Z",
+          wslGuest: {
+            probeStatus: c.probeStatus,
+            verdict: c.verdict,
+            distro: "Ubuntu",
+            leafPid: 1001,
+            leafComm: "cat",
+            sampledAt: "2026-12-24T12:00:00.000Z",
+            consecutiveZeroGrowth: c.healthState === "SUSPECTED_DEADLOCK" ? 2 : 0,
+          },
+        },
+      });
+      const { unmount } = render(
+        <TaskCapsuleRow task={task} selected={false} onSelect={vi.fn()} />,
+      );
+      expect(screen.getByTestId("task-boundary-hint").textContent).toBe(c.expectedText);
+      unmount();
+    }
+  });
 });

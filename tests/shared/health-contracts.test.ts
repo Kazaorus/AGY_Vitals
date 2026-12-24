@@ -44,18 +44,25 @@ import {
   isHealthUnreadAlert,
   isHistoryLedgerEntry,
   isListeningPortInfo,
+  isModelDiagnosticsResult,
+  isOpaqueBoundaryKind,
   isProbeConfidence,
   isProbeMode,
   isProcessTreeDigest,
   isStopGuardState,
+  isTaskAutoEscalateEligible,
   isTaskHealthDiagnostics,
   isTaskHistoryRecord,
+  isTaskKillEligible,
   isTaskKind,
   isTelemetrySnapshot,
   isUiPrefs,
   isWakeupReason,
+  isWslGuestDiagnostics,
   LINEAGE_MAX_INDENT_DEPTH,
   type ListeningPortInfo,
+  LOG_TAIL_HINT_CHUNK_BYTES,
+  LOG_TAIL_HINT_MAX_TASKS,
   MAX_ANALYTICS_PAYLOAD_BYTES,
   MAX_DENY_REASON_CHARS,
   MAX_RULES_AGENTS_BYTES,
@@ -64,6 +71,8 @@ import {
   NET_PORT_PROBE_TIMEOUT_MS,
   normalizeHealthFilterKey,
   normalizeUiPrefs,
+  OPAQUE_BOUNDARY_DEADLOCK_MS,
+  OPAQUE_BOUNDARY_MAX_TIMEOUT_MS,
   ORPHAN_CREATION_EARLY_TOLERANCE_MS,
   ORPHAN_CREATION_MAX_LAG_MS,
   OS_PROBE_COOLDOWN_MS,
@@ -88,6 +97,18 @@ import {
   UI_PREFS_PRESETS,
   type UiPrefs,
   validateUiPrefsPatch,
+  WSL_GUEST_CONSECUTIVE_ZERO_SAMPLES,
+  WSL_GUEST_COOLDOWN_MS,
+  WSL_GUEST_DISTRO_TTL_MS,
+  WSL_GUEST_MAX_BUFFER_BYTES,
+  WSL_GUEST_MAX_CMDLINE_BYTES,
+  WSL_GUEST_MAX_COMM_CHARS,
+  WSL_GUEST_MAX_SCAN_PIDS,
+  WSL_GUEST_TIMEOUT_MS,
+  type WslGuestDiagnostics,
+  type WslGuestProbeStatus,
+  ZOMBIE_CONSECUTIVE_UNMATCHED_SAMPLES,
+  ZOMBIE_SESSION_ACTIVITY_GRACE_MS,
 } from "../../src/shared/index";
 
 function makeBaseLsConnection() {
@@ -1123,5 +1144,302 @@ describe("Phase 9 shared analytics constants, BridgeEvent extension, and history
     expect(isTaskHistoryRecord({ ...taskRecord, peakHealthState: "BOGUS" })).toBe(false);
     expect(isGovernanceBlockHistoryRecord({ ...blockRecord, action: "allow" })).toBe(false);
     expect(isHistoryLedgerEntry({ schemaVersion: 1, kind: "unknown" })).toBe(false);
+  });
+});
+
+describe("Phase 11 shared constants, opaque boundary contracts, and Auto-Escalate guard", () => {
+  it("freezes Phase 11 single-literal constants", () => {
+    expect(OPAQUE_BOUNDARY_DEADLOCK_MS).toBe(600_000);
+    expect(OPAQUE_BOUNDARY_MAX_TIMEOUT_MS).toBe(1_800_000);
+    expect(ZOMBIE_CONSECUTIVE_UNMATCHED_SAMPLES).toBe(2);
+    expect(ZOMBIE_SESSION_ACTIVITY_GRACE_MS).toBe(45_000);
+    expect(LOG_TAIL_HINT_MAX_TASKS).toBe(8);
+    expect(LOG_TAIL_HINT_CHUNK_BYTES).toBe(2_048);
+  });
+
+  it("validates OpaqueBoundaryKind and extended HealthRootCause literals", () => {
+    expect(isOpaqueBoundaryKind("none")).toBe(true);
+    expect(isOpaqueBoundaryKind("wsl_vm")).toBe(true);
+    expect(isOpaqueBoundaryKind("remote_ssh")).toBe(true);
+    expect(isOpaqueBoundaryKind("container_proxy")).toBe(true);
+    expect(isOpaqueBoundaryKind("hyperv")).toBe(false);
+    expect(isOpaqueBoundaryKind(null)).toBe(false);
+
+    expect(isHealthRootCause("OPAQUE_PROXY_WAIT")).toBe(true);
+    expect(isHealthRootCause("UNKNOWN_SILENT")).toBe(true);
+    expect(isHealthRootCause("BOGUS_ROOT_CAUSE")).toBe(false);
+  });
+
+  it("validates optional Phase 11 fields on TaskHealthDiagnostics and BridgeEvent", () => {
+    const baseHealth: TaskHealthDiagnostics = {
+      healthState: "SUSPECTED_DEADLOCK",
+      rootCause: "OPAQUE_PROXY_WAIT",
+      wakeupNeeded: false,
+      probeMode: "win32_cim",
+      probeConfidence: "high",
+      boundaryKind: "wsl_vm",
+      exitDeliveryPending: false,
+      opaqueTimeoutOnly: true,
+      listeningPorts: [],
+      consecutiveZeroGrowth: 2,
+      evaluatedAt: "2026-12-23T16:00:00Z",
+    };
+    expect(isTaskHealthDiagnostics(baseHealth)).toBe(true);
+    expect(
+      isTaskHealthDiagnostics({
+        ...baseHealth,
+        boundaryKind: "invalid",
+      }),
+    ).toBe(false);
+    expect(
+      isTaskHealthDiagnostics({
+        ...baseHealth,
+        exitDeliveryPending: "true",
+      }),
+    ).toBe(false);
+    expect(
+      isTaskHealthDiagnostics({
+        ...baseHealth,
+        opaqueTimeoutOnly: 1,
+      }),
+    ).toBe(false);
+
+    const eventWithTimeout: BridgeEvent = {
+      schemaVersion: 1,
+      ts: "2026-12-23T16:00:00Z",
+      hookEventName: "PreToolUse",
+      toolName: "run_command",
+      notificationTimeoutSec: 900,
+    };
+    expect(isBridgeEvent(eventWithTimeout)).toBe(true);
+    expect(isBridgeEvent({ ...eventWithTimeout, notificationTimeoutSec: 0 })).toBe(true);
+    expect(isBridgeEvent({ ...eventWithTimeout, notificationTimeoutSec: -5 })).toBe(false);
+    expect(isBridgeEvent({ ...eventWithTimeout, notificationTimeoutSec: Number.NaN })).toBe(false);
+    expect(isBridgeEvent({ ...eventWithTimeout, notificationTimeoutSec: "900" })).toBe(false);
+  });
+
+  it("blocks Auto-Escalate on pure opaque-boundary timeout while keeping Kill Tree eligible", () => {
+    const opaqueTimeoutTask = {
+      ...makePhase2Task(),
+      health: {
+        healthState: "SUSPECTED_DEADLOCK" as const,
+        rootCause: "OPAQUE_PROXY_WAIT" as const,
+        wakeupNeeded: false,
+        probeMode: "win32_cim" as const,
+        probeConfidence: "high" as const,
+        boundaryKind: "wsl_vm" as const,
+        opaqueTimeoutOnly: true,
+        processTree: {
+          rootPid: 4242,
+          rootName: "wsl.exe",
+          descendantPids: [],
+          orphanPids: [],
+          totalProcessCount: 1,
+          hasOrphanGrandchild: false,
+        },
+        listeningPorts: [],
+        consecutiveZeroGrowth: 2,
+        evaluatedAt: "2026-12-23T16:00:00Z",
+      },
+    };
+    expect(isTaskAutoEscalateEligible(opaqueTimeoutTask)).toBe(false);
+    expect(isTaskKillEligible(opaqueTimeoutTask).eligible).toBe(true);
+
+    const strongEvidenceTask = {
+      ...opaqueTimeoutTask,
+      health: {
+        ...opaqueTimeoutTask.health,
+        opaqueTimeoutOnly: false,
+        wakeupNeeded: true,
+      },
+    };
+    expect(isTaskAutoEscalateEligible(strongEvidenceTask)).toBe(true);
+    expect(isTaskKillEligible(strongEvidenceTask).eligible).toBe(true);
+
+    const nativeDeadlockTask = {
+      ...opaqueTimeoutTask,
+      health: {
+        ...opaqueTimeoutTask.health,
+        boundaryKind: "none" as const,
+        opaqueTimeoutOnly: undefined,
+        rootCause: "STDIN_BLOCKED" as const,
+      },
+    };
+    expect(isTaskAutoEscalateEligible(nativeDeadlockTask)).toBe(true);
+  });
+});
+
+describe("Phase 12 WSL2 guest probe shared constants and redacted DTO guards", () => {
+  it("freezes Phase 12 single-literal WSL_GUEST_* constants", () => {
+    expect(WSL_GUEST_COOLDOWN_MS).toBe(15_000);
+    expect(WSL_GUEST_TIMEOUT_MS).toBe(4_000);
+    expect(WSL_GUEST_DISTRO_TTL_MS).toBe(15_000);
+    expect(WSL_GUEST_MAX_BUFFER_BYTES).toBe(2_097_152);
+    expect(WSL_GUEST_MAX_SCAN_PIDS).toBe(512);
+    expect(WSL_GUEST_MAX_CMDLINE_BYTES).toBe(512);
+    expect(WSL_GUEST_CONSECUTIVE_ZERO_SAMPLES).toBe(2);
+    expect(WSL_GUEST_MAX_COMM_CHARS).toBe(64);
+  });
+
+  it("accepts valid redacted WslGuestDiagnostics across all probe statuses", () => {
+    const statuses: WslGuestProbeStatus[] = [
+      "ok",
+      "no_match",
+      "ambiguous",
+      "unavailable",
+      "timeout",
+      "error",
+    ];
+    for (const probeStatus of statuses) {
+      const sample: WslGuestDiagnostics = {
+        probeStatus,
+        verdict: probeStatus === "ok" ? "active_compute" : "inconclusive",
+        distro: "Ubuntu-24.04",
+        leafPid: 4210,
+        leafComm: "python3",
+        wchan: "do_poll",
+        stdinKind: "dev_null",
+        establishedTcpCount: 1,
+        sampledAt: "2026-12-24T10:00:00.000Z",
+        consecutiveZeroGrowth: 0,
+      };
+      expect(isWslGuestDiagnostics(sample)).toBe(true);
+      expect("cmdline" in sample).toBe(false);
+    }
+
+    expect(
+      isWslGuestDiagnostics({
+        probeStatus: "unavailable",
+        verdict: "inconclusive",
+        sampledAt: "2026-12-24T10:00:00+08:00",
+        consecutiveZeroGrowth: 0,
+      }),
+    ).toBe(true);
+  });
+
+  it("rejects invalid enums, paths in leafComm, non-positive leafPid, negative counts, and invalid sampledAt", () => {
+    const valid: WslGuestDiagnostics = {
+      probeStatus: "ok",
+      verdict: "stdin_blocked",
+      distro: "Ubuntu-22.04",
+      leafPid: 1234,
+      leafComm: "cat",
+      wchan: "pipe_read",
+      stdinKind: "pipe",
+      establishedTcpCount: 0,
+      sampledAt: "2026-12-24T10:00:00Z",
+      consecutiveZeroGrowth: 2,
+    };
+
+    expect(isWslGuestDiagnostics({ ...valid, probeStatus: "skipped" })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, verdict: "deadlocked" })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, stdinKind: "file" })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, distro: "-bad-leading-dash" })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, distro: "Ubuntu 24.04" })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, leafPid: 0 })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, leafPid: -10 })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, leafPid: 1.5 })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, leafComm: "/usr/bin/python3" })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, leafComm: "bin\\python3" })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, leafComm: "a".repeat(65) })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, wchan: "w".repeat(65) })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, establishedTcpCount: -1 })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, establishedTcpCount: 1.2 })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, consecutiveZeroGrowth: -1 })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, consecutiveZeroGrowth: 2.5 })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, sampledAt: "" })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, sampledAt: "not-a-date" })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, sampledAt: "2026-12-24" })).toBe(false);
+    expect(isWslGuestDiagnostics({ ...valid, sampledAt: "2026-13-45T99:99:99Z" })).toBe(false);
+  });
+
+  it("validates optional wslGuest on TaskHealthDiagnostics and wslGuestSummary on ModelDiagnosticsTaskSummary", () => {
+    const validGuest: WslGuestDiagnostics = {
+      probeStatus: "ok",
+      verdict: "remote_wait",
+      distro: "Ubuntu-24.04",
+      leafPid: 7788,
+      leafComm: "ssh",
+      wchan: "do_poll",
+      stdinKind: "dev_null",
+      establishedTcpCount: 2,
+      sampledAt: "2026-12-24T10:00:00.000Z",
+      consecutiveZeroGrowth: 1,
+    };
+
+    const healthWithGuest: TaskHealthDiagnostics = {
+      healthState: "SILENT_COMPUTING",
+      wakeupNeeded: false,
+      probeMode: "win32_cim",
+      probeConfidence: "high",
+      boundaryKind: "wsl_vm",
+      wslGuest: validGuest,
+      listeningPorts: [],
+      consecutiveZeroGrowth: 0,
+      evaluatedAt: "2026-12-24T10:00:00.000Z",
+    };
+
+    expect(isTaskHealthDiagnostics(healthWithGuest)).toBe(true);
+    expect(
+      isTaskHealthDiagnostics({
+        ...healthWithGuest,
+        wslGuest: { ...validGuest, leafComm: "/bin/ssh" },
+      }),
+    ).toBe(false);
+
+    const baseDiagnostics = {
+      schemaVersion: 1 as const,
+      generatedAt: "2026-12-24T10:00:00.000Z",
+      scope: "session" as const,
+      resolvedConversationId: "conv-1",
+      fallbackToGlobal: false,
+      probeMode: "win32_cim" as const,
+      conversationServiceMode: "ls_and_fs" as const,
+      truncated: false,
+      healthCounts: {
+        ACTIVE: 0,
+        SILENT_COMPUTING: 1,
+        NEEDS_APPROVAL: 0,
+        SUSPECTED_DEADLOCK: 0,
+        ZOMBIE_STALE: 0,
+        DONE: 0,
+        FAILED: 0,
+      },
+      wakeupNeededCount: 0,
+      alertTaskCount: 0,
+      totalTaskCount: 1,
+      lineage: [],
+      tasks: [
+        {
+          taskKey: "conv-1/task-1",
+          conversationId: "conv-1",
+          title: "Remote WSL2 task",
+          status: "silent" as const,
+          healthState: "SILENT_COMPUTING" as const,
+          wakeupNeeded: false,
+          probeConfidence: "high" as const,
+          quietDurationMs: 45_000,
+          logBytes: 1024,
+          logExists: true,
+          wslGuestSummary: validGuest,
+          listeningPorts: [],
+          suggestedNextActions: [],
+        },
+      ],
+      suggestedNextActions: [],
+    };
+
+    expect(isModelDiagnosticsResult(baseDiagnostics)).toBe(true);
+    expect(
+      isModelDiagnosticsResult({
+        ...baseDiagnostics,
+        tasks: [
+          {
+            ...baseDiagnostics.tasks[0],
+            wslGuestSummary: { ...validGuest, sampledAt: "not-a-date" },
+          },
+        ],
+      }),
+    ).toBe(false);
   });
 });

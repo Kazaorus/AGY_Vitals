@@ -534,4 +534,48 @@ describe("LineageTree and SubagentNodeRow", () => {
     expect(stepBadge.getAttribute("title")).toBe("a1b2c3d4-sub/task-3");
     expect(stepBadge.textContent).toBe("a1b2/task-3");
   });
+
+  it("removes overflow-hidden from SubagentNodeRow breathing-dot flex wrapper while preserving title truncate (D-13)", () => {
+    const root = makeSession({
+      conversationId: "root-halo",
+      workspaceName: "agy-vitals",
+      title: "Root Session",
+      subagents: [
+        makeSubagent({
+          conversationId: "sub-halo",
+          role: "Very Long Subagent Role Title That Should Still Truncate Cleanly",
+          state: "SUBAGENT_STATE_ALIVE",
+        }),
+      ],
+    });
+    const sub = makeSession({
+      conversationId: "sub-halo",
+      parentConversationId: "root-halo",
+      tasks: [
+        makeTask({
+          conversationId: "sub-halo",
+          taskKey: "sub-halo:1",
+          title: "Running build",
+          status: "running",
+          health: makeHealth("ACTIVE"),
+        }),
+      ],
+    });
+
+    const forest = buildLineageForest(makeSnapshot([root, sub]));
+    const { container } = render(
+      <LineageTree
+        roots={forest.roots}
+        activeHealthFilter="all"
+        collapseTerminalDefault={true}
+        renderTaskRow={renderTaskTestRow}
+      />,
+    );
+
+    const subRow = container.querySelector('[data-subagent-id="sub-halo"]') as HTMLElement;
+    const dotEl = subRow.querySelector(".vitals-dot-active") as HTMLElement;
+    expect(dotEl).not.toBeNull();
+    expect(dotEl.parentElement?.className).not.toContain("overflow-hidden");
+    expect(dotEl.parentElement?.querySelector("span.truncate")).not.toBeNull();
+  });
 });

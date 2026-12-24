@@ -101,6 +101,15 @@ export function buildMinimalBridgeEvent(
     if (waitMsBeforeAsync !== undefined) {
       event.waitMsBeforeAsync = waitMsBeforeAsync;
     }
+    const notificationTimeoutSec = readNum(
+      [toolInput, parsedStdin],
+      ["NotificationTimeoutSeconds", "notificationTimeoutSeconds", "notification_timeout_seconds"],
+      false,
+      true,
+    );
+    if (notificationTimeoutSec !== undefined) {
+      event.notificationTimeoutSec = notificationTimeoutSec;
+    }
   }
   if (exitCode !== undefined) {
     event.exitCode = exitCode;

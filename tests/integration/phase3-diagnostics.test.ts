@@ -5,10 +5,17 @@ import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ServerRuntimeConfig } from "../../src/server/cli";
+import { OsProbeCoordinator } from "../../src/server/diagnostics/probe-coordinator";
 import { createVitalsServer } from "../../src/server/mcp/create-server";
-import { type IOsProcessProbe, Win32ProcessProbe } from "../../src/server/probe";
+import {
+  type IOsProcessProbe,
+  type IWslGuestProbe,
+  Win32ProcessProbe,
+  type WslGuestSnapshot,
+} from "../../src/server/probe";
 import { TelemetryService } from "../../src/server/telemetry/telemetry-service";
 import {
+  DEFAULT_UI_PREFS,
   EVENTS_LOG_FILENAME,
   HEALTH_SNAP_FILENAME,
   isHealthSnapshot,
@@ -17,6 +24,8 @@ import {
   type ListeningPortInfo,
   MCP_TOOL_NAMES,
   type OsProcessSnapshot,
+  type TelemetrySnapshot,
+  type TelemetryTask,
   UI_PREFS_FILENAME,
   type UiPrefs,
 } from "../../src/shared/index";
@@ -644,6 +653,17 @@ describe("Phase 3 end-to-end diagnostics integration", () => {
         7: { content: "running dup-tie...\n", mtimeMs: baseNowMs - 35_000 },
       },
     });
+    // Backdate transcript.jsonl mtime past ZOMBIE_SESSION_ACTIVITY_GRACE_MS (45s)
+    // to match the simulated 40s-90s old transcript entries.
+    const transcriptPath = path.join(
+      brainRoot,
+      convId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    const staleDate = new Date(baseNowMs - 60_000);
+    await fs.utimes(transcriptPath, staleDate, staleDate);
 
     const stdinSample = orphanFixture.snapshot1.find((p) => p.ProcessId === 54524);
     const lsHost = orphanFixture.snapshot1.find((p) => p.ProcessId === 37156);
@@ -718,20 +738,22 @@ describe("Phase 3 end-to-end diagnostics integration", () => {
     const stdin1 = snap1.tasks.find((t) => t.taskKey === `${convId}/task-5`);
     const low1 = snap1.tasks.find((t) => t.taskKey === `${convId}/task-7`);
 
-    expect(zombie1?.health?.healthState).toBe("ZOMBIE_STALE");
-    expect(zombie1?.health?.rootCause).toBe("PROCESS_EXITED_STALE_STATE");
-    expect(zombie1?.health?.wakeupNeeded).toBe(true);
-    expect(zombie1?.health?.wakeupReason).toBe("zombie_stale_detected");
+    expect(zombie1?.health?.healthState).toBe("SILENT_COMPUTING");
 
     expect(stdin1?.health?.healthState).toBe("SILENT_COMPUTING");
     expect(stdin1?.health?.consecutiveZeroGrowth).toBe(0);
     expect(low1?.health?.probeConfidence).toBe("low");
     expect(low1?.health?.healthState).toBe("SILENT_COMPUTING");
 
-    // Sample 2 (1st zero-growth sample)
+    // Sample 2 (2nd distinct unmatched sample -> ZOMBIE_STALE; 1st zero-growth sample for stdin)
     virtualNowMs = baseNowMs + 6_000;
     const snap2 = await service.getSnapshot();
+    const zombie2 = snap2.tasks.find((t) => t.taskKey === `${convId}/task-3`);
     const stdin2 = snap2.tasks.find((t) => t.taskKey === `${convId}/task-5`);
+    expect(zombie2?.health?.healthState).toBe("ZOMBIE_STALE");
+    expect(zombie2?.health?.rootCause).toBe("PROCESS_EXITED_STALE_STATE");
+    expect(zombie2?.health?.wakeupNeeded).toBe(true);
+    expect(zombie2?.health?.wakeupReason).toBe("zombie_stale_detected");
     expect(stdin2?.health?.healthState).toBe("SILENT_COMPUTING");
     expect(stdin2?.health?.consecutiveZeroGrowth).toBe(1);
 
@@ -1255,5 +1277,444 @@ describe("Phase 3 end-to-end diagnostics integration", () => {
     expect(taskAsk?.health?.rootCause).toBe("APPROVAL_GATE");
     expect(taskForceAsk?.health?.healthState).toBe("NEEDS_APPROVAL");
     expect(taskForceAsk?.health?.rootCause).toBe("APPROVAL_GATE");
+  });
+});
+
+describe("OsProbeCoordinator WSL2 guest probe dispatch (Phase 12)", () => {
+  function makeWslTask(
+    taskKey: string,
+    stepIndex: number,
+    commandLine: string,
+    quietDurationMs: number,
+    startedAtIso: string,
+  ): TelemetryTask {
+    return {
+      taskKey,
+      conversationId: "conv-wsl",
+      taskStepIndex: stepIndex,
+      taskKind: "shell",
+      title: commandLine,
+      commandLine,
+      startedAt: startedAtIso,
+      status: "silent",
+      logExists: true,
+      logBytes: 128,
+      quietDurationMs,
+      recentBytesPerSec: 0,
+      undeliveredCount: 0,
+      dualSource: {
+        fsStatus: "silent",
+        hasDiscrepancy: false,
+      },
+    };
+  }
+
+  function makeMinimalSnapshot(tasks: TelemetryTask[], generatedAtIso: string): TelemetrySnapshot {
+    return {
+      schemaVersion: 1,
+      generatedAt: generatedAtIso,
+      windowHours: 24,
+      maxSessions: 20,
+      conversationStatus: {
+        mode: "fs_only",
+        lastAttemptAt: generatedAtIso,
+      },
+      summary: {
+        activeSessionCount: 1,
+        totalTaskCount: tasks.length,
+        runningTaskCount: 0,
+        silentTaskCount: tasks.length,
+        discrepancyCount: 0,
+        undeliveredCount: 0,
+      },
+      sessions: [
+        {
+          conversationId: "conv-wsl",
+          title: "WSL session",
+          lastActivityAt: generatedAtIso,
+          undeliveredCount: 0,
+          tasks,
+          subagents: [],
+        },
+      ],
+      tasks,
+    };
+  }
+
+  it("skips wslGuestProbe at deadlockConfirmMs - 1 and shares a single sampleDistro call per distro at deadlockConfirmMs", async () => {
+    const nowMs = Date.parse("2026-12-24T10:00:00.000Z");
+    const startedAtIso1 = new Date(nowMs - 60_000).toISOString();
+    const startedAtIso2 = new Date(nowMs - 45_000).toISOString();
+    const deadlockConfirmMs = 30_000;
+
+    const procSnapshot: OsProcessSnapshot = {
+      capturedAt: new Date(nowMs).toISOString(),
+      capturedAtMs: nowMs,
+      fromCache: false,
+      mode: "win32_cim",
+      supported: true,
+      processes: [
+        {
+          pid: 1000,
+          parentPid: 4,
+          name: "language_server.exe",
+          commandLine: "language_server.exe --standalone --override_ide_name antigravity",
+          creationDateIso: new Date(nowMs - 600_000).toISOString(),
+          creationTimeMs: nowMs - 600_000,
+          kernelModeTime100ns: 1000n,
+          userModeTime100ns: 1000n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+        {
+          pid: 1001,
+          parentPid: 1000,
+          name: "node.exe",
+          commandLine: "node.exe dist/server.mjs",
+          creationDateIso: new Date(nowMs - 590_000).toISOString(),
+          creationTimeMs: nowMs - 590_000,
+          kernelModeTime100ns: 100n,
+          userModeTime100ns: 100n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+        {
+          pid: 5001,
+          parentPid: 1000,
+          name: "powershell.exe",
+          commandLine: "powershell.exe -Command wsl.exe -d Ubuntu -- python3 alpha.py",
+          creationDateIso: startedAtIso1,
+          creationTimeMs: nowMs - 60_000,
+          kernelModeTime100ns: 100n,
+          userModeTime100ns: 100n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+        {
+          pid: 5101,
+          parentPid: 5001,
+          name: "wsl.exe",
+          commandLine: "wsl.exe -d Ubuntu -- python3 alpha.py",
+          creationDateIso: startedAtIso1,
+          creationTimeMs: nowMs - 60_000,
+          kernelModeTime100ns: 100n,
+          userModeTime100ns: 100n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+        {
+          pid: 5002,
+          parentPid: 1000,
+          name: "powershell.exe",
+          commandLine: "powershell.exe -Command wsl.exe -d ubuntu -- python3 beta.py",
+          creationDateIso: startedAtIso2,
+          creationTimeMs: nowMs - 45_000,
+          kernelModeTime100ns: 100n,
+          userModeTime100ns: 100n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+        {
+          pid: 5102,
+          parentPid: 5002,
+          name: "wsl.exe",
+          commandLine: "wsl.exe -d ubuntu -- python3 beta.py",
+          creationDateIso: startedAtIso2,
+          creationTimeMs: nowMs - 45_000,
+          kernelModeTime100ns: 100n,
+          userModeTime100ns: 100n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+      ],
+    };
+
+    const guestSnapshot: WslGuestSnapshot = {
+      distro: "Ubuntu",
+      capturedAtMs: nowMs,
+      fromCache: false,
+      probeStatus: "ok",
+      establishedTcpInodes: new Set<string>(),
+      totalEstablishedTcpCount: 0,
+      processes: [
+        {
+          pid: 201,
+          ppid: 1,
+          comm: "python3",
+          state: "S",
+          utimeTicks: 50n,
+          stimeTicks: 10n,
+          wchan: "n_tty_read",
+          stdinKind: "tty",
+          socketInodes: [],
+          cmdline: "python3 alpha.py",
+        },
+        {
+          pid: 202,
+          ppid: 1,
+          comm: "python3",
+          state: "S",
+          utimeTicks: 50n,
+          stimeTicks: 10n,
+          wchan: "pipe_read",
+          stdinKind: "pipe",
+          socketInodes: [],
+          cmdline: "python3 beta.py",
+        },
+      ],
+    };
+
+    const sampleDistro = vi.fn(async () => guestSnapshot);
+    const wslGuestProbe: IWslGuestProbe = {
+      supported: true,
+      sampleDistro,
+    };
+    const osProbe: IOsProcessProbe = {
+      mode: "win32_cim",
+      supported: true,
+      listProcesses: vi.fn(async () => procSnapshot),
+      listListeningPorts: vi.fn(async () => []),
+    };
+
+    const coordinator = new OsProbeCoordinator({
+      osProbe,
+      wslGuestProbe,
+      selfPid: 1001,
+      nowFn: () => nowMs,
+    });
+
+    const prefs: UiPrefs = {
+      schemaVersion: 1,
+      ...DEFAULT_UI_PREFS,
+      deadlockConfirmMs,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+
+    // Boundary 1: deadlockConfirmMs - 1 -> MUST skip wslGuestProbe
+    const belowBoundary = makeMinimalSnapshot(
+      [
+        makeWslTask(
+          "conv-wsl/task-1",
+          1,
+          "wsl.exe -d Ubuntu -- python3 alpha.py",
+          deadlockConfirmMs - 1,
+          startedAtIso1,
+        ),
+        makeWslTask(
+          "conv-wsl/task-2",
+          2,
+          "wsl.exe -d ubuntu -- python3 beta.py",
+          deadlockConfirmMs - 1,
+          startedAtIso2,
+        ),
+      ],
+      new Date(nowMs).toISOString(),
+    );
+    await coordinator.diagnoseSnapshot({
+      snapshot: belowBoundary,
+      hookEvents: [],
+      uiPrefs: prefs,
+      nowMs,
+    });
+    expect(sampleDistro).toHaveBeenCalledTimes(0);
+
+    // Boundary 2: exactly deadlockConfirmMs with case-insensitive same distro -> single-flight 1 call
+    const atBoundary = makeMinimalSnapshot(
+      [
+        makeWslTask(
+          "conv-wsl/task-1",
+          1,
+          "wsl.exe -d Ubuntu -- python3 alpha.py",
+          deadlockConfirmMs,
+          startedAtIso1,
+        ),
+        makeWslTask(
+          "conv-wsl/task-2",
+          2,
+          "wsl.exe -d ubuntu -- python3 beta.py",
+          deadlockConfirmMs,
+          startedAtIso2,
+        ),
+      ],
+      new Date(nowMs).toISOString(),
+    );
+    const out = await coordinator.diagnoseSnapshot({
+      snapshot: atBoundary,
+      hookEvents: [],
+      uiPrefs: prefs,
+      nowMs,
+    });
+    expect(out.snapshot.tasks[0]?.health).toMatchObject({
+      wslGuest: { probeStatus: "ok", leafPid: 201 },
+    });
+    expect(sampleDistro).toHaveBeenCalledTimes(1);
+    expect(sampleDistro).toHaveBeenCalledWith("Ubuntu");
+    expect(out.snapshot.tasks[1]?.health).toMatchObject({
+      wslGuest: { probeStatus: "ok", leafPid: 202 },
+    });
+  });
+
+  it("WR-04: falls back to task.commandLine instead of wslhost.exe internal args or empty wsl.exe commandLine", async () => {
+    const nowMs = Date.parse("2026-12-24T10:15:00.000Z");
+    const startedAtIso = new Date(nowMs - 60_000).toISOString();
+
+    const procSnapshot: OsProcessSnapshot = {
+      capturedAt: new Date(nowMs).toISOString(),
+      capturedAtMs: nowMs,
+      fromCache: false,
+      mode: "win32_cim",
+      supported: true,
+      processes: [
+        {
+          pid: 1000,
+          parentPid: 4,
+          name: "language_server.exe",
+          commandLine: "language_server.exe --standalone --override_ide_name antigravity",
+          creationDateIso: new Date(nowMs - 600_000).toISOString(),
+          creationTimeMs: nowMs - 600_000,
+          kernelModeTime100ns: 1000n,
+          userModeTime100ns: 1000n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+        {
+          pid: 1001,
+          parentPid: 1000,
+          name: "node.exe",
+          commandLine: "node.exe dist/server.mjs",
+          creationDateIso: new Date(nowMs - 590_000).toISOString(),
+          creationTimeMs: nowMs - 590_000,
+          kernelModeTime100ns: 100n,
+          userModeTime100ns: 100n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+        {
+          pid: 6001,
+          parentPid: 1000,
+          name: "powershell.exe",
+          commandLine: "powershell.exe -Command wsl.exe -d Ubuntu -- python3 host_fallback.py",
+          creationDateIso: startedAtIso,
+          creationTimeMs: nowMs - 60_000,
+          kernelModeTime100ns: 100n,
+          userModeTime100ns: 100n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+        {
+          pid: 6101,
+          parentPid: 6001,
+          name: "wsl.exe",
+          commandLine: "   ",
+          creationDateIso: startedAtIso,
+          creationTimeMs: nowMs - 60_000,
+          kernelModeTime100ns: 100n,
+          userModeTime100ns: 100n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+        {
+          pid: 6102,
+          parentPid: 6001,
+          name: "wslhost.exe",
+          commandLine: "wslhost.exe --vm-id {abc} --distro-id {def}",
+          creationDateIso: startedAtIso,
+          creationTimeMs: nowMs - 60_000,
+          kernelModeTime100ns: 100n,
+          userModeTime100ns: 100n,
+          readTransferCount: 0n,
+          writeTransferCount: 0n,
+          otherTransferCount: 0n,
+          otherOperationCount: 0n,
+        },
+      ],
+    };
+
+    const guestSnapshot: WslGuestSnapshot = {
+      distro: "Ubuntu",
+      capturedAtMs: nowMs,
+      fromCache: false,
+      probeStatus: "ok",
+      establishedTcpInodes: new Set<string>(),
+      totalEstablishedTcpCount: 0,
+      processes: [
+        {
+          pid: 301,
+          ppid: 1,
+          comm: "python3",
+          state: "S",
+          utimeTicks: 20n,
+          stimeTicks: 5n,
+          wchan: "n_tty_read",
+          stdinKind: "tty",
+          socketInodes: [],
+          cmdline: "python3 host_fallback.py",
+        },
+      ],
+    };
+
+    const sampleDistro = vi.fn(async () => guestSnapshot);
+    const coordinator = new OsProbeCoordinator({
+      osProbe: {
+        mode: "win32_cim",
+        supported: true,
+        listProcesses: vi.fn(async () => procSnapshot),
+        listListeningPorts: vi.fn(async () => []),
+      },
+      wslGuestProbe: { supported: true, sampleDistro },
+      selfPid: 1001,
+      nowFn: () => nowMs,
+    });
+
+    const out = await coordinator.diagnoseSnapshot({
+      snapshot: makeMinimalSnapshot(
+        [
+          makeWslTask(
+            "conv-wsl/task-fallback",
+            1,
+            "wsl.exe -d Ubuntu -- python3 host_fallback.py",
+            45_000,
+            startedAtIso,
+          ),
+        ],
+        new Date(nowMs).toISOString(),
+      ),
+      hookEvents: [],
+      uiPrefs: {
+        schemaVersion: 1,
+        ...DEFAULT_UI_PREFS,
+        deadlockConfirmMs: 30_000,
+        updatedAt: new Date(nowMs).toISOString(),
+      },
+      nowMs,
+    });
+
+    expect(sampleDistro).toHaveBeenCalledTimes(1);
+    expect(sampleDistro).toHaveBeenCalledWith("Ubuntu");
+    expect(out.snapshot.tasks[0]?.health?.wslGuest).toMatchObject({
+      probeStatus: "ok",
+      leafPid: 301,
+      leafComm: "python3",
+    });
   });
 });

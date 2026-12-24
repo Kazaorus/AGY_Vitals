@@ -233,7 +233,7 @@ describe("bundled MCP server subprocess stdio disconnect shutdown (BUG-1)", () =
         js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
       },
     });
-  }, 30_000);
+  });
 
   afterEach(() => {
     for (const child of activeChildren) {
@@ -287,7 +287,7 @@ describe("bundled MCP server subprocess stdio disconnect shutdown (BUG-1)", () =
       forceKillChild(child);
       activeChildren.delete(child);
     }
-  }, 15_000);
+  });
 
   it("exits cleanly with code 0 within 2s on stdin EOF when stderr is also closed", async () => {
     const child = await spawnBundledServer();
@@ -303,5 +303,5 @@ describe("bundled MCP server subprocess stdio disconnect shutdown (BUG-1)", () =
       forceKillChild(child);
       activeChildren.delete(child);
     }
-  }, 15_000);
+  });
 });

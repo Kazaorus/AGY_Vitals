@@ -149,6 +149,29 @@ function formatDrawerHealthSummary(health: TaskHealthDiagnostics, t: I18nTransla
     parts.push(t("drawer.healthPorts", { ports }));
   }
 
+  const wslGuest = health.wslGuest;
+  if (wslGuest) {
+    if (wslGuest.probeStatus === "ok") {
+      if (wslGuest.distro) {
+        parts.push(t("drawer.healthWslDistro", { distro: wslGuest.distro }));
+      }
+      if (wslGuest.leafComm && wslGuest.leafPid !== undefined) {
+        parts.push(t("drawer.healthWslLeaf", { comm: wslGuest.leafComm, pid: wslGuest.leafPid }));
+      }
+      if (wslGuest.wchan) {
+        parts.push(t("drawer.healthWslWchan", { wchan: wslGuest.wchan }));
+      }
+      if (wslGuest.stdinKind) {
+        parts.push(t("drawer.healthWslStdin", { stdinKind: wslGuest.stdinKind }));
+      }
+      if (wslGuest.establishedTcpCount !== undefined) {
+        parts.push(t("drawer.healthWslTcp", { tcpCount: wslGuest.establishedTcpCount }));
+      }
+    } else {
+      parts.push(t("drawer.healthWslFallback", { status: wslGuest.probeStatus }));
+    }
+  }
+
   if (health.probeMode === "noop_fallback") {
     parts.push(t("drawer.healthFallback"));
   }
@@ -256,6 +279,11 @@ export function LiveLogDrawer({
   const subagentPrefix = getSubagentTaskBadgePrefix(task);
   const byteRangeHint = formatByteRangeHint(startOffset, endOffset, totalBytes, hasEarlier, t);
   const healthSummaryText = task.health ? formatDrawerHealthSummary(task.health, t) : null;
+  const opaqueBoundaryKind =
+    task.health?.boundaryKind && task.health.boundaryKind !== "none"
+      ? task.health.boundaryKind
+      : null;
+  const exitDeliveryPending = task.health?.exitDeliveryPending === true;
 
   const handleViewportScroll = () => {
     const el = viewportRef.current;
@@ -529,6 +557,26 @@ export function LiveLogDrawer({
           className="border-b border-status-info-border bg-status-info-bg px-4 py-1 text-xs font-semibold text-status-info"
         >
           {t("drawer.truncatedNotice")}
+        </div>
+      ) : null}
+
+      {opaqueBoundaryKind ? (
+        <div
+          role="status"
+          data-testid="drawer-boundary-hint"
+          className="border-b border-status-info-border bg-status-info-bg px-4 py-1 text-xs font-semibold text-status-info"
+        >
+          {t(`boundary.${opaqueBoundaryKind}`)}
+        </div>
+      ) : null}
+
+      {exitDeliveryPending ? (
+        <div
+          role="status"
+          data-testid="drawer-exit-pending-hint"
+          className="border-b border-status-info-border bg-status-info-bg px-4 py-1 text-xs font-semibold text-status-info"
+        >
+          {t("health.exitDeliveryPending")}
         </div>
       ) : null}
 

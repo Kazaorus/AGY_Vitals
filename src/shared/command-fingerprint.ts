@@ -729,6 +729,164 @@ function normalizeSegmentTokens(tokens: readonly LexicalToken[]): {
   return { executable, normalized: parts.join(" ") };
 }
 
+const POSIX_HEREDOC_AT_RE =
+  /^<<(-?)[ \t]*(?:(['"])([A-Za-z_][A-Za-z0-9_]*)\2|\\?([A-Za-z_][A-Za-z0-9_]*))/;
+const PS_HERESTRING_OPENER_RE = /(^|[\s=(,;{|&])@(['"])$/;
+
+function isUnquotedAt(line: string, targetIndex: number): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < targetIndex; i += 1) {
+    const ch = line[i];
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+    } else if (inDouble) {
+      if (ch === "\\" && i + 1 < targetIndex) {
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    }
+  }
+  return !inSingle && !inDouble;
+}
+
+function replaceUnquotedHeredocs(
+  line: string,
+  pendingHeredocs: Array<{ tag: string; allowTabs: boolean }>,
+): string {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      out += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && i + 1 < line.length) {
+        out += line.slice(i, i + 2);
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = false;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "<" && line[i + 1] === "<" && line[i - 1] !== "<" && line[i + 2] !== "<") {
+      const match = POSIX_HEREDOC_AT_RE.exec(line.slice(i));
+      if (match) {
+        const tag = match[3] ?? match[4];
+        if (tag) {
+          pendingHeredocs.push({ tag, allowTabs: match[1] === "-" });
+        }
+        out += "<HEREDOC>";
+        i += match[0].length - 1;
+        continue;
+      }
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
+/**
+ * Folds PowerShell here-strings (`@'...'@`, `@"..."@`) and POSIX heredocs (`<<EOF`, `<<-EOF`),
+ * including empty bodies and truncated unclosed blocks, into `<HEREDOC>` before newline flattening.
+ * Uses a single linear line-scan pass to prevent catastrophic regex backtracking.
+ */
+function foldHereStringsAndHeredocs(input: string): string {
+  if (!input.includes("@'") && !input.includes('@"') && !input.includes("<<")) {
+    return input;
+  }
+
+  const lines = input.split(/\r?\n/);
+  const output: string[] = [];
+  let psCloseToken: "'@" | '"@' | null = null;
+  const pendingHeredocs: Array<{ tag: string; allowTabs: boolean }> = [];
+
+  for (const line of lines) {
+    if (psCloseToken !== null) {
+      if (line.startsWith(psCloseToken)) {
+        const trailing = line.slice(psCloseToken.length);
+        psCloseToken = null;
+        if (trailing.trim().length > 0) {
+          output.push(trailing);
+        }
+      }
+      continue;
+    }
+
+    if (pendingHeredocs.length > 0) {
+      const current = pendingHeredocs[0];
+      const closed = current.allowTabs
+        ? line.replace(/^\t+/, "") === current.tag
+        : line === current.tag;
+      if (closed) {
+        pendingHeredocs.shift();
+      }
+      continue;
+    }
+
+    let processed = line;
+
+    const psMatch = PS_HERESTRING_OPENER_RE.exec(processed);
+    if (psMatch) {
+      const atIndex = psMatch.index + psMatch[1].length;
+      if (isUnquotedAt(processed, atIndex)) {
+        psCloseToken = psMatch[2] === "'" ? "'@" : '"@';
+        processed = `${processed.slice(0, atIndex)}<HEREDOC>`;
+      }
+    }
+
+    if (processed.includes("<<")) {
+      processed = replaceUnquotedHeredocs(processed, pendingHeredocs);
+    }
+
+    output.push(processed);
+  }
+
+  return output.join("\n");
+}
+
+function sanitizeExecutableToken(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return "";
+  }
+  if (!/[;\s]/.test(trimmed) && !trimmed.toLowerCase().includes("<truncated")) {
+    return trimmed;
+  }
+  const cleanTokens = trimmed
+    .split(/[;\s]+/)
+    .filter((token) => token.length > 0 && !token.toLowerCase().includes("<truncated"));
+  return cleanTokens[0] ?? "<SCRIPT>";
+}
+
 /**
  * Normalizes a raw shell command into a redacted, structurally stable Command Fingerprint (D-07).
  * Strips ANSI control sequences, redacts user paths/tokens/URL userinfo, strips leading env vars,
@@ -747,7 +905,8 @@ export function normalizeCommandFingerprint(
     return { fingerprint: "<EMPTY>", executable: "", sampleCommandRedacted: "" };
   }
 
-  const cleaned = stripped
+  const folded = foldHereStringsAndHeredocs(stripped);
+  const cleaned = folded
     .replace(/;\s*\r?\n+/g, "; ")
     .replace(/\r?\n+/g, "; ")
     .replace(/[ \t\f\v]+/g, " ")
@@ -809,7 +968,7 @@ export function normalizeCommandFingerprint(
     };
   }
 
-  const executable = keptSegments[0].executable;
+  const executable = sanitizeExecutableToken(keptSegments[0].executable);
   let fingerprint = keptSegments[0].normalized;
   for (let i = 1; i < keptSegments.length; i += 1) {
     const op = keptSegments[i].precedingOp ?? ";";

@@ -549,4 +549,51 @@ describe("fitTelemetrySnapshotUnderBudget", () => {
       }),
     ).toThrow(/Tool vitals_list_tasks payload \(\d+ bytes\) exceeds 200 byte budget/);
   });
+
+  it("shallow-clones health.wslGuest so wire output preserves it without sharing references", () => {
+    const wslGuest = {
+      probeStatus: "ok" as const,
+      verdict: "remote_wait" as const,
+      distro: "Ubuntu-24.04",
+      leafPid: 5510,
+      leafComm: "ssh",
+      wchan: "do_poll",
+      stdinKind: "dev_null" as const,
+      establishedTcpCount: 1,
+      sampledAt: "2026-12-24T10:00:00.000Z",
+      consecutiveZeroGrowth: 1,
+    };
+
+    const task = makeTask({
+      taskKey: "conv-wsl/task-1",
+      conversationId: "conv-wsl",
+      status: "silent",
+      dualSource: { lsRunState: "RUN_STATE_RUNNING", fsStatus: "silent", hasDiscrepancy: false },
+      health: {
+        healthState: "SILENT_COMPUTING",
+        wakeupNeeded: false,
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        boundaryKind: "wsl_vm",
+        wslGuest,
+        listeningPorts: [],
+        consecutiveZeroGrowth: 0,
+        evaluatedAt: "2026-12-24T10:00:00.000Z",
+      },
+    });
+
+    const snapshot = makeSnapshot([makeSession("conv-wsl", [task])], [task]);
+    const fitted = fitTelemetrySnapshotUnderBudget({
+      snapshot,
+      formatText: formatTestTelemetryText,
+      toolName: "vitals_list_tasks",
+      budgetBytes: MAX_TELEMETRY_SNAPSHOT_BYTES,
+    });
+
+    expect(isTelemetrySnapshot(fitted.structuredContent)).toBe(true);
+    const outSnapshot = fitted.structuredContent as unknown as TelemetrySnapshot;
+    const outGuest = outSnapshot.tasks[0]?.health?.wslGuest;
+    expect(outGuest).toEqual(wslGuest);
+    expect(outGuest).not.toBe(wslGuest);
+  });
 });

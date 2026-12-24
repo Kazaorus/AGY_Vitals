@@ -142,42 +142,60 @@ function buildReadOnlyTaskActions(task: TelemetryTask, healthState: HealthState)
           "Process may be buffering output; run with unbuffered flags (e.g. python -u / PYTHONUNBUFFERED=1).",
         );
         break;
+      case "OPAQUE_PROXY_WAIT":
+        actions.push(
+          "Process is crossing an opaque boundary (WSL2 / SSH / container) where Windows counters cannot see remote activity. Inspect the log tail before assuming a hang; Auto-Escalate is disabled for timeout-only alerts.",
+        );
+        break;
+      case "UNKNOWN_SILENT":
+        actions.push(
+          "Process counters are flat without a specific stdin/buffer signature. Inspect the log tail and listening ports, and confirm with the user before terminating the process tree.",
+        );
+        break;
       default:
         actions.push(
           "Inspect log tail and listening ports; ask the user to terminate stuck processes via the AGY Vitals UI before retrying.",
         );
         break;
     }
-    return actions;
-  }
-
-  if (healthState === "ZOMBIE_STALE") {
+  } else if (healthState === "ZOMBIE_STALE") {
     actions.push(
       "OS process appears exited while session state stayed running; review log tail and continue the workflow or ask the user to wake/retry the session.",
     );
-    return actions;
-  }
-
-  if ((healthState === "DONE" || healthState === "FAILED") && task.health?.wakeupNeeded) {
+  } else if ((healthState === "DONE" || healthState === "FAILED") && task.health?.wakeupNeeded) {
     actions.push(
       "Task already reached a terminal state on disk without waking the UI; review its outcome and continue the main workflow.",
     );
-    return actions;
-  }
-
-  if (healthState === "SILENT_COMPUTING") {
+  } else if (healthState === "SILENT_COMPUTING") {
     actions.push(
       "Task is actively computing (OS CPU/I/O progressing); wait reactively without polling.",
     );
-    return actions;
-  }
-
-  if (healthState === "ACTIVE") {
+  } else if (healthState === "ACTIVE") {
     actions.push("Task is actively producing output; let it run.");
-    return actions;
+  } else {
+    actions.push("Task settled; inspect output if needed.");
   }
 
-  actions.push("Task settled; inspect output if needed.");
+  if (task.health?.wslGuest?.probeStatus === "ok") {
+    switch (task.health.wslGuest.verdict) {
+      case "active_compute":
+        actions.push("WSL2 guest CPU/I/O is actively progressing; avoid killing.");
+        break;
+      case "remote_wait":
+        actions.push(
+          "WSL2 guest is waiting on an active TCP connection; wait or inspect the remote endpoint.",
+        );
+        break;
+      case "stdin_blocked":
+        actions.push(
+          "WSL2 guest confirmed stdin/TTY read wait with zero CPU/I/O growth; consider Kill Tree on the Win32 client subtree.",
+        );
+        break;
+      default:
+        break;
+    }
+  }
+
   return actions;
 }
 
@@ -439,6 +457,7 @@ export async function buildModelDiagnosticsEnvelope(
           }
         : {}),
       listeningPorts: ports,
+      ...(task.health?.wslGuest ? { wslGuestSummary: { ...task.health.wslGuest } } : {}),
       ...(task.dualSource.discrepancy?.label
         ? { discrepancyLabel: redactLogForCopy(task.dualSource.discrepancy.label) }
         : {}),

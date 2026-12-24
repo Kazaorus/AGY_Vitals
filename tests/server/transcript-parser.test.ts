@@ -1211,4 +1211,273 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(afterRewind.resolvedStepIndices).toBeUndefined();
     expect(afterRewind.pendingRunCommands).toBeUndefined();
   });
+
+  it("extracts NotificationTimeoutSeconds (number and JSON string) while omitting non-positive or invalid values (D-03, PREC-04)", async () => {
+    const brainRoot = await makeTempDir("agy-brain-timeout-");
+    const brainDir = path.join(brainRoot, CONV_ID);
+    const sysGen = path.join(brainDir, ".system_generated");
+    await fs.mkdir(path.join(sysGen, "tasks"), { recursive: true });
+
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      // Valid number (300)
+      JSON.stringify({
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-23T10:00:00Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"npm run build"',
+              toolSummary: '"Build app"',
+              NotificationTimeoutSeconds: 300,
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-23T10:00:01Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-2`,
+      }),
+      // Valid double-encoded JSON string ("120")
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-23T10:00:05Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"pytest -q"',
+              toolSummary: '"Run pytest"',
+              NotificationTimeoutSeconds: '"120"',
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-23T10:00:06Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-4`,
+      }),
+      // Invalid zero / negative / NaN values
+      JSON.stringify({
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-23T10:00:10Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"echo 0"',
+              toolSummary: '"Zero timeout"',
+              NotificationTimeoutSeconds: 0,
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 6,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-23T10:00:11Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-6`,
+      }),
+      JSON.stringify({
+        step_index: 7,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-23T10:00:12Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"echo neg"',
+              toolSummary: '"Negative timeout"',
+              NotificationTimeoutSeconds: -15,
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 8,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-23T10:00:13Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-8`,
+      }),
+      JSON.stringify({
+        step_index: 9,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-23T10:00:14Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: '"echo nan"',
+              toolSummary: '"NaN timeout"',
+              NotificationTimeoutSeconds: '"not-a-number"',
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 10,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-23T10:00:15Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-10`,
+      }),
+    ]);
+
+    const telemetry = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      brainRoot,
+      state,
+    });
+
+    expect(
+      telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-2`)?.notificationTimeoutSec,
+    ).toBe(300);
+    expect(
+      telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-4`)?.notificationTimeoutSec,
+    ).toBe(120);
+    expect(
+      telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-6`)?.notificationTimeoutSec,
+    ).toBeUndefined();
+    expect(
+      telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-8`)?.notificationTimeoutSec,
+    ).toBeUndefined();
+    expect(
+      telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-10`)?.notificationTimeoutSec,
+    ).toBeUndefined();
+
+    // Terminal transition preserves notificationTimeoutSec
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 11,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-23T10:01:00Z",
+        content: `Task id "${CONV_ID}/task-2" finished with result: Command exited with code 0.`,
+      }),
+    ]);
+    const afterDone = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      brainRoot,
+      state,
+    });
+    expect(
+      afterDone.tasks.find((t) => t.taskKey === `${CONV_ID}/task-2`)?.notificationTimeoutSec,
+    ).toBe(300);
+  });
+
+  it("freezes quietDurationMs for completed and failed tasks regardless of advancing nowMs (T6, Bug A)", async () => {
+    const brainRoot = await makeTempDir("agy-brain-freeze-");
+    const brainDir = path.join(brainRoot, CONV_ID);
+    const tasksDir = path.join(brainDir, ".system_generated", "tasks");
+    await fs.mkdir(tasksDir, { recursive: true });
+
+    const log2 = path.join(tasksDir, "task-2.log");
+    await fs.writeFile(log2, "done\n", "utf8");
+    const growthMs = Date.parse("2026-12-23T10:00:10.000Z");
+    await fs.utimes(log2, growthMs / 1000, growthMs / 1000);
+
+    const log4 = path.join(tasksDir, "task-4.log");
+    await fs.writeFile(log4, "err\n", "utf8");
+    await fs.utimes(log4, growthMs / 1000, growthMs / 1000);
+
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 2,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-23T10:00:00.000Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-2`,
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-23T10:00:25.000Z",
+        content: `Task id "${CONV_ID}/task-2" finished with result: Command exited with code 0.`,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: "2026-12-23T10:00:00.000Z",
+        content: `Tool is running as a background task with task id: ${CONV_ID}/task-4`,
+      }),
+      JSON.stringify({
+        step_index: 5,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-23T10:00:40.000Z",
+        content: `Task id "${CONV_ID}/task-4" finished with result: Command exited with code 1.`,
+      }),
+    ]);
+
+    const tEarly = Date.parse("2026-12-23T10:01:00.000Z");
+    const tLate = Date.parse("2026-12-24T10:00:00.000Z"); // +24h later
+
+    const snapEarly = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      brainRoot,
+      state,
+      nowMs: tEarly,
+    });
+    const snapLate = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      brainRoot,
+      state,
+      nowMs: tLate,
+    });
+
+    // completed task: 10:00:25 - 10:00:10 = 15,000 ms (frozen)
+    expect(snapEarly.tasks.find((t) => t.taskKey === `${CONV_ID}/task-2`)?.quietDurationMs).toBe(
+      15_000,
+    );
+    expect(snapLate.tasks.find((t) => t.taskKey === `${CONV_ID}/task-2`)?.quietDurationMs).toBe(
+      15_000,
+    );
+
+    // failed task: 10:00:40 - 10:00:10 = 30,000 ms (frozen)
+    expect(snapEarly.tasks.find((t) => t.taskKey === `${CONV_ID}/task-4`)?.quietDurationMs).toBe(
+      30_000,
+    );
+    expect(snapLate.tasks.find((t) => t.taskKey === `${CONV_ID}/task-4`)?.quietDurationMs).toBe(
+      30_000,
+    );
+  });
 });

@@ -1,5 +1,6 @@
 import {
   type BridgeEvent,
+  type OpaqueBoundaryKind,
   ORPHAN_CREATION_EARLY_TOLERANCE_MS,
   ORPHAN_CREATION_MAX_LAG_MS,
   type OsProcessSample,
@@ -62,7 +63,70 @@ const CRITICAL_EXCLUDED_PROCESS_NAMES = new Set<string>([
   "language_server.exe",
   "agy.exe",
   "code.exe",
+  "vmmem",
+  "vmmemwsl",
+  "wslservice.exe",
 ]);
+
+const WSL_BOUNDARY_PROCESS_NAMES = new Set<string>(["wsl.exe", "wslhost.exe"]);
+const SSH_BOUNDARY_PROCESS_NAMES = new Set<string>(["ssh.exe", "plink.exe"]);
+const CONTAINER_BOUNDARY_PROCESS_NAMES = new Set<string>([
+  "docker.exe",
+  "podman.exe",
+  "kubectl.exe",
+  "adb.exe",
+]);
+
+const LEADING_WSL_CMD_RE = /^(?:["']?[^\s"']*[/\\])?wsl(?:\.exe)?(?:["']?(?:\s|$))/i;
+const LEADING_SSH_CMD_RE = /^(?:["']?[^\s"']*[/\\])?(?:ssh|plink)(?:\.exe)?(?:["']?(?:\s|$))/i;
+const LEADING_CONTAINER_CMD_RE =
+  /^(?:["']?[^\s"']*[/\\])?(?:docker|podman|kubectl|adb)(?:\.exe)?(?:["']?(?:\s|$))/i;
+
+/**
+ * Classifies whether a matched process tree or command line crosses an opaque
+ * VM, remote SSH, or container proxy boundary without modifying probeConfidence.
+ */
+export function classifyOpaqueBoundary(
+  matchedProcesses: readonly Pick<OsProcessSample, "name">[],
+  commandLine?: string,
+): OpaqueBoundaryKind {
+  let hasRemoteSsh = false;
+  let hasContainerProxy = false;
+
+  for (const proc of matchedProcesses) {
+    const lowerName = normalizeName(proc.name);
+    if (WSL_BOUNDARY_PROCESS_NAMES.has(lowerName)) {
+      return "wsl_vm";
+    }
+    if (SSH_BOUNDARY_PROCESS_NAMES.has(lowerName)) {
+      hasRemoteSsh = true;
+    } else if (CONTAINER_BOUNDARY_PROCESS_NAMES.has(lowerName)) {
+      hasContainerProxy = true;
+    }
+  }
+
+  if (hasRemoteSsh) {
+    return "remote_ssh";
+  }
+  if (hasContainerProxy) {
+    return "container_proxy";
+  }
+
+  if (typeof commandLine === "string" && commandLine.trim().length > 0) {
+    const stripped = stripAntigravityPowerShellPreamble(commandLine).trim();
+    if (LEADING_WSL_CMD_RE.test(stripped)) {
+      return "wsl_vm";
+    }
+    if (LEADING_SSH_CMD_RE.test(stripped)) {
+      return "remote_ssh";
+    }
+    if (LEADING_CONTAINER_CMD_RE.test(stripped)) {
+      return "container_proxy";
+    }
+  }
+
+  return "none";
+}
 
 const HOST_ANCHOR_PROCESS_NAMES = new Set<string>([
   "language_server.exe",
@@ -1139,10 +1203,11 @@ function hasAnyClaimedPid(candidate: TreeCandidate, claimedPids: ReadonlySet<num
   return false;
 }
 
-function buildUnmatchedResult(taskCompositeId: string): ProcessMatchResult {
+function buildUnmatchedResult(taskCompositeId: string, commandLine?: string): ProcessMatchResult {
   return {
     taskCompositeId,
     confidence: "none",
+    boundaryKind: classifyOpaqueBoundary([], commandLine),
     score: 0,
     ambiguousTie: false,
     descendantPids: [],
@@ -1276,16 +1341,21 @@ export function matchTasksToProcesses(
     const task = tasks[taskIndex];
     const assigned = assignedByTaskIndex.get(taskIndex);
     if (!assigned) {
-      results.set(task.taskCompositeId, buildUnmatchedResult(task.taskCompositeId));
+      results.set(
+        task.taskCompositeId,
+        buildUnmatchedResult(task.taskCompositeId, task.commandLine),
+      );
       continue;
     }
 
     const { pair, ambiguousTie } = assigned;
     const finalConfidence: ProbeConfidence = ambiguousTie ? "low" : pair.confidence;
+    const boundaryKind = classifyOpaqueBoundary(pair.candidate.matchedProcesses, task.commandLine);
 
     results.set(task.taskCompositeId, {
       taskCompositeId: task.taskCompositeId,
       confidence: finalConfidence,
+      boundaryKind,
       score: pair.score,
       ambiguousTie,
       rootPid: pair.candidate.rootPid,

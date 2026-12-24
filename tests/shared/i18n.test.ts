@@ -56,6 +56,37 @@ describe("i18n catalogs & engine", () => {
     expect(extractPlaceholders(zhCnMessages["insights.clearConfirm.body"])).toEqual(["auditFile"]);
   });
 
+  it("covers Phase 12 WSL2 guest badge and drawer summary keys with symmetric interpolation", () => {
+    const tEn = createTranslator("en");
+    const tZh = createTranslator("zh-CN");
+
+    expect(tEn("boundary.wsl_active_compute")).toBe("WSL2 active compute");
+    expect(tZh("boundary.wsl_active_compute")).toBe("WSL2 活跃计算");
+    expect(tEn("boundary.wsl_remote_wait")).toBe("WSL2 remote wait");
+    expect(tZh("boundary.wsl_remote_wait")).toBe("WSL2 远端等待");
+    expect(tEn("boundary.wsl_non_interactive_wait")).toBe("WSL2 non-interactive wait");
+    expect(tZh("boundary.wsl_non_interactive_wait")).toBe("WSL2 非交互等待");
+    expect(tEn("boundary.wsl_stdin_blocked")).toBe("WSL2 probe: stdin blocked");
+    expect(tZh("boundary.wsl_stdin_blocked")).toBe("WSL2 探针确认 stdin 阻塞");
+
+    expect(tEn("drawer.healthWslDistro", { distro: "Ubuntu-24.04" })).toBe("WSL2 Ubuntu-24.04");
+    expect(tZh("drawer.healthWslDistro", { distro: "Ubuntu-24.04" })).toBe("WSL2 Ubuntu-24.04");
+    expect(tEn("drawer.healthWslLeaf", { comm: "python3", pid: 4210 })).toBe("python3 (PID 4210)");
+    expect(tZh("drawer.healthWslLeaf", { comm: "python3", pid: 4210 })).toBe("python3 (PID 4210)");
+    expect(tEn("drawer.healthWslWchan", { wchan: "pipe_read" })).toBe("wchan pipe_read");
+    expect(tZh("drawer.healthWslWchan", { wchan: "pipe_read" })).toBe("wchan pipe_read");
+    expect(tEn("drawer.healthWslStdin", { stdinKind: "dev_null" })).toBe("stdin dev_null");
+    expect(tZh("drawer.healthWslStdin", { stdinKind: "dev_null" })).toBe("stdin dev_null");
+    expect(tEn("drawer.healthWslTcp", { tcpCount: 2 })).toBe("2 TCP");
+    expect(tZh("drawer.healthWslTcp", { tcpCount: 2 })).toBe("2 个活跃 TCP");
+    expect(tEn("drawer.healthWslFallback", { status: "timeout" })).toBe(
+      "WSL2 probe fallback (timeout); keeping cross-boundary guard",
+    );
+    expect(tZh("drawer.healthWslFallback", { status: "timeout" })).toBe(
+      "WSL2 探针回退（timeout），沿用跨界保护",
+    );
+  });
+
   it("covers Phase 10 rules.*, header rules, insights warn placeholder, and all HygieneRuleValidationErrorCode keys symmetrically", () => {
     const enCatalog = enMessages as Record<string, string>;
     const zhCatalog = zhCnMessages as Record<string, string>;

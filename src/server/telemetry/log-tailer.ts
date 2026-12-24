@@ -26,6 +26,7 @@ export interface IncrementalJsonlReadResult {
   lines: string[];
   truncated: boolean;
   totalBytes: number;
+  mtimeMs?: number;
 }
 
 /**
@@ -202,7 +203,7 @@ export class LogTailer {
 
       if (totalBytes === cursor.offset) {
         cursor.lastSize = totalBytes;
-        return { lines: [], truncated, totalBytes };
+        return { lines: [], truncated, totalBytes, mtimeMs: stat.mtimeMs };
       }
 
       const delta = await readExactRange(handle, cursor.offset, totalBytes - cursor.offset);
@@ -215,7 +216,7 @@ export class LogTailer {
       const lastNewlineIdx = combined.lastIndexOf(0x0a);
       if (lastNewlineIdx === -1) {
         cursor.remainderBytes = combined;
-        return { lines: [], truncated, totalBytes };
+        return { lines: [], truncated, totalBytes, mtimeMs: stat.mtimeMs };
       }
 
       const completeBytes = combined.subarray(0, lastNewlineIdx);
@@ -223,7 +224,7 @@ export class LogTailer {
 
       const rawText = completeBytes.toString("utf8");
       const lines = rawText.split(/\r?\n/).filter((line) => line.length > 0);
-      return { lines, truncated, totalBytes };
+      return { lines, truncated, totalBytes, mtimeMs: stat.mtimeMs };
     } catch (error: unknown) {
       if (isErrno(error) && error.code === "ENOENT") {
         return { lines: [], truncated: false, totalBytes: 0 };

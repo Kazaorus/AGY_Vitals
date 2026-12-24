@@ -23,6 +23,7 @@ export interface PendingToolCommand {
   title?: string;
   createdAt?: string;
   bypassSandbox?: boolean;
+  notificationTimeoutSec?: number;
 }
 
 /**
@@ -43,6 +44,7 @@ export interface ParsedTranscriptTask {
   status: TelemetryTaskStatus;
   isApprovalPending?: boolean;
   isSyntheticApproval?: boolean;
+  notificationTimeoutSec?: number;
 }
 
 /**
@@ -763,6 +765,20 @@ function handlePlannerResponse(
         rawBypass === true || unwrapJsonString(rawBypass)?.toLowerCase() === "true"
           ? true
           : undefined;
+      const rawTimeout = args.NotificationTimeoutSeconds ?? args.notificationTimeoutSeconds;
+      const parsedTimeout =
+        typeof rawTimeout === "number"
+          ? Number.isFinite(rawTimeout) && rawTimeout > 0
+            ? rawTimeout
+            : undefined
+          : (() => {
+              const str = unwrapJsonString(rawTimeout);
+              if (!str) {
+                return undefined;
+              }
+              const n = Number(str.trim());
+              return Number.isFinite(n) && n > 0 ? n : undefined;
+            })();
       const cmd: PendingToolCommand = {
         toolName,
         taskKind: "shell",
@@ -770,6 +786,7 @@ function handlePlannerResponse(
         title: toolSummary || commandLine || "run_command",
         createdAt,
         ...(bypassSandbox ? { bypassSandbox: true } : {}),
+        ...(parsedTimeout !== undefined ? { notificationTimeoutSec: parsedTimeout } : {}),
       };
       if (targetStepIndex !== undefined) {
         state.pendingToolCommandsByStep.set(targetStepIndex, cmd);
@@ -906,6 +923,9 @@ function handleGenericStep(
         status: isRestartAfterTerminal ? "running" : isTerminal ? existing.status : "running",
         isApprovalPending: false,
         isSyntheticApproval: false,
+        notificationTimeoutSec: isRestartAfterTerminal
+          ? pendingCmd?.notificationTimeoutSec
+          : (pendingCmd?.notificationTimeoutSec ?? existing?.notificationTimeoutSec),
       });
       return;
     }
@@ -940,6 +960,9 @@ function handleGenericStep(
         status: "pending",
         isApprovalPending: true,
         isSyntheticApproval: true,
+        ...(pendingCmd?.notificationTimeoutSec !== undefined
+          ? { notificationTimeoutSec: pendingCmd.notificationTimeoutSec }
+          : {}),
       });
     }
     return;
@@ -997,6 +1020,9 @@ function handleSystemMessage(
       status: isTerminal ? existing.status : "running",
       isApprovalPending: false,
       isSyntheticApproval: false,
+      ...(existing?.notificationTimeoutSec !== undefined
+        ? { notificationTimeoutSec: existing.notificationTimeoutSec }
+        : {}),
     });
     return;
   }
@@ -1032,6 +1058,9 @@ function handleSystemMessage(
       status,
       isApprovalPending: false,
       isSyntheticApproval: false,
+      ...(existing?.notificationTimeoutSec !== undefined
+        ? { notificationTimeoutSec: existing.notificationTimeoutSec }
+        : {}),
     });
     return;
   }
@@ -1479,7 +1508,14 @@ export async function scanSessionFilesystemTelemetry(
 
     const lastLogGrowthAt = lastGrowthAtMs > 0 ? new Date(lastGrowthAtMs).toISOString() : undefined;
     let status = parsedTask.status;
-    if (status === "running" && logExists && quietDurationMs >= silentThresholdMs) {
+    if (status === "completed" || status === "failed") {
+      // Freeze quietDurationMs at completion so terminal tasks never drift upward with nowMs (D-11, Bug A).
+      const finishedMs = parsedTask.finishedAt ? Date.parse(parsedTask.finishedAt) : Number.NaN;
+      quietDurationMs =
+        Number.isFinite(finishedMs) && lastGrowthAtMs > 0
+          ? Math.max(0, finishedMs - lastGrowthAtMs)
+          : 0;
+    } else if (status === "running" && logExists && quietDurationMs >= silentThresholdMs) {
       status = "silent";
     }
 
@@ -1503,6 +1539,9 @@ export async function scanSessionFilesystemTelemetry(
       quietDurationMs,
       recentBytesPerSec,
       isApprovalPending: parsedTask.isApprovalPending,
+      ...(parsedTask.notificationTimeoutSec !== undefined
+        ? { notificationTimeoutSec: parsedTask.notificationTimeoutSec }
+        : {}),
       undeliveredCount:
         (undelivered.byTaskKey.get(parsedTask.taskKey) ?? 0) + undelivered.unattributedCount,
     });

@@ -52,6 +52,9 @@ export const CRITICAL_SYSTEM_AND_HOST_PROCESS_NAMES: ReadonlySet<string> = new S
   "code.exe",
   "language_server.exe",
   "language_server_windows_x64.exe",
+  "vmmem",
+  "vmmemwsl",
+  "wslservice.exe",
 ]);
 
 const HOST_PROCESS_NAME_RE = /^(?:antigravity|language_server|agy)(?:[._-].*)?\.exe$/i;
