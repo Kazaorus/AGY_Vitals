@@ -29,7 +29,7 @@ When running asynchronous background commands or multi-agent workflows in **Goog
 
 **AGY Vitals** solves these problems end-to-end using **100% official Antigravity 2.0 extension paths** (SEP-1865 MCP Apps, Lifecycle Hooks, `rules/AGENTS.md`, `skills/`, and `ConversationService`) — **zero Electron host patching, zero CDP DOM injection, zero external daemon, and zero `node_modules/` in the deployed plugin bundle**.
 
-> **What's New in `v2.1.0`:** **Cross-boundary proxy false-positive convergence** (`wsl_vm` / `remote_ssh` / `container_proxy` guard + `NotificationTimeoutSeconds` grace + bounded `2 KB` log-tail classifier + `ZOMBIE_STALE` 2-sample/45s busy gate), **History Ledger & `<HEREDOC>` command fingerprint integrity fixes**, and an **on-demand read-only WSL2 Guest-side `/proc` probe** (zero daemon, zero new Settings switches, Linux 6.18 `anon_pipe_read` ready, safe `Kill Tree` excluding `vmmemWSL`). See [CHANGELOG.md](CHANGELOG.md) for the full release history.
+> **What's New in `v2.1.1` (`v2.1.x`):** Fixes **forked/truncated-transcript orphan `task-N.log` false `ZOMBIE_STALE` alerts**, caps the `isSameSessionMainLoopBusy()` **observer-effect self-concealment** during `vitals_get_diagnostics` (`90s` exit-delivery cap + `exitDeliveryPending` passthrough), and guards `HistoryLedger` terminal records against non-terminal regression — building on `v2.1.0`'s **cross-boundary proxy guard** (`wsl_vm` / `remote_ssh` / `container_proxy` + `NotificationTimeoutSeconds` grace + bounded `2 KB` log-tail classifier), **History Ledger & `<HEREDOC>` fingerprint fixes**, and **on-demand read-only WSL2 Guest `/proc` probe** (zero daemon, zero new Settings switches, Linux 6.18 `anon_pipe_read` ready, safe `Kill Tree` excluding `vmmemWSL`). See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
 ---
 
@@ -207,7 +207,7 @@ flowchart TD
 
 ### Option 1: Install from GitHub Release (Zero `node_modules`)
 
-1. Download the latest `agy-vitals-v*.zip` archive (e.g. `agy-vitals-v2.1.0.zip`) from [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases).
+1. Download the latest `agy-vitals-v*.zip` archive (e.g. `agy-vitals-v2.1.1.zip`) from [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases).
 2. Extract the archive directly into:
    - **Windows**: `%USERPROFILE%\.gemini\config\plugins\agy-vitals\`
    - **macOS / Linux**: `~/.gemini/config/plugins/agy-vitals/`

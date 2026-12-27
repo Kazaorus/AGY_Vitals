@@ -416,4 +416,54 @@ describe("buildModelDiagnosticsEnvelope (RESC-05)", () => {
       "WSL2 guest confirmed stdin/TTY read wait with zero CPU/I/O growth; consider Kill Tree on the Win32 client subtree.",
     );
   });
+
+  it("surfaces exitDeliveryPending and accurate read-only guidance in ModelDiagnosticsTaskSummary", async () => {
+    const exitPendingTask = makeTask({
+      taskKey: "conv-a/task-exit-pending",
+      conversationId: "conv-a",
+      status: "silent",
+      quietDurationMs: 40_000,
+      health: {
+        healthState: "SILENT_COMPUTING",
+        exitDeliveryPending: true,
+        wakeupNeeded: false,
+        probeMode: "win32_cim",
+        probeConfidence: "none",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 0,
+        evaluatedAt: "2026-12-27T01:00:00Z",
+      },
+    });
+
+    const snapshot = makeSnapshot([
+      {
+        conversationId: "conv-a",
+        title: "Session A",
+        lastActivityAt: "2026-12-27T01:00:00Z",
+        undeliveredCount: 0,
+        subagents: [],
+        tasks: [exitPendingTask],
+      },
+    ]);
+
+    const env = await buildModelDiagnosticsEnvelope({
+      snapshot,
+      metaConversationId: "conv-a",
+      brainRoot: os.tmpdir(),
+      readLogTailFn: async () => undefined,
+    });
+
+    expect(isModelDiagnosticsResult(env.structuredContent)).toBe(true);
+    const summary = env.structuredContent.tasks.find(
+      (t) => t.taskKey === "conv-a/task-exit-pending",
+    );
+    expect(summary?.exitDeliveryPending).toBe(true);
+    expect(summary?.suggestedNextActions.join(" ")).not.toContain("OS CPU/I/O progressing");
+    expect(summary?.suggestedNextActions.join(" ").toLowerCase()).toContain("exit");
+
+    // Runtime type guard rejects non-boolean exitDeliveryPending
+    const invalid = structuredClone(env.structuredContent);
+    (invalid.tasks[0] as unknown as Record<string, unknown>).exitDeliveryPending = "yes";
+    expect(isModelDiagnosticsResult(invalid)).toBe(false);
+  });
 });

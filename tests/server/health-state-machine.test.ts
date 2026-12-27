@@ -2599,4 +2599,63 @@ describe("WSL2 guest-side arbitration (Phase 12 D-04/D-05/D-06)", () => {
     expect(rTcp.healthState).toBe("SILENT_COMPUTING");
     expect(rTcp.wslGuest?.verdict).toBe("remote_wait");
   });
+
+  it("caps isSameSessionMainLoopBusy observer effect at ZOMBIE_EXIT_DELIVERY_MAX_QUIET_MS (90s)", () => {
+    const fsm = new HealthStateMachine();
+    const baseMs = Date.parse("2026-12-27T01:00:00.000Z");
+    const task = makeTask({
+      taskKey: "conv-observer/task-long-zombie",
+      conversationId: "conv-observer",
+      commandLine: "npm run stuck",
+      startedAt: new Date(baseMs - 120_000).toISOString(),
+      quietDurationMs: 90_000,
+      dualSource: {
+        lsRunState: "RUN_STATE_RUNNING",
+        fsStatus: "silent",
+        hasDiscrepancy: false,
+      },
+    });
+    const unmatched: ProcessMatchResult = {
+      taskCompositeId: getTaskCompositeId(task),
+      confidence: "none",
+      score: 0,
+      ambiguousTie: false,
+      descendantPids: [],
+      orphanPids: [],
+      hasOrphanGrandchild: false,
+      matchedProcesses: [],
+      dimensions: {
+        ancestorOrOrphanChain: false,
+        commandFingerprint: false,
+        timeWindow: false,
+        hookBoost: false,
+      },
+    };
+    const ctx = (offsetMs: number) =>
+      makeCtx({
+        nowMs: baseMs + offsetMs,
+        snapshotCapturedAtMs: baseMs + offsetMs,
+        // Recent transcript activity & PreToolUse triggered by vitals_get_diagnostics / wakeup
+        transcriptUpdatedAtMsByConv: new Map([["conv-observer", baseMs + offsetMs]]),
+        hookEvents: [
+          {
+            schemaVersion: 1,
+            ts: new Date(baseMs + offsetMs).toISOString(),
+            hookEventName: "PreToolUse",
+            conversationId: "conv-observer",
+            decision: "allow",
+          },
+        ],
+      });
+
+    // Two consecutive unmatched samples with quietDurationMs >= 90_000 must still become ZOMBIE_STALE
+    const first = fsm.evaluateTask(task, unmatched, ctx(0));
+    expect(first.healthState).toBe("SILENT_COMPUTING");
+    expect(first.exitDeliveryPending).toBeUndefined();
+
+    const second = fsm.evaluateTask({ ...task, quietDurationMs: 95_000 }, unmatched, ctx(5_000));
+    expect(second.healthState).toBe("ZOMBIE_STALE");
+    expect(second.exitDeliveryPending).toBeUndefined();
+    expect(second.wakeupNeeded).toBe(true);
+  });
 });

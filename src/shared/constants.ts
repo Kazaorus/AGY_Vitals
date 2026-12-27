@@ -5,7 +5,7 @@
 
 export const PLUGIN_NAME = "agy-vitals";
 export const PLUGIN_DISPLAY_NAME = "AGY Vitals";
-export const PLUGIN_VERSION = "2.1.0";
+export const PLUGIN_VERSION = "2.1.1";
 
 export const MCP_SERVER_KEY = "core";
 export const MCP_SERVER_FULL_NAME = "agy-vitals_core";
@@ -272,6 +272,7 @@ export const OPAQUE_BOUNDARY_DEADLOCK_MS = 600_000;
 export const OPAQUE_BOUNDARY_MAX_TIMEOUT_MS = 1_800_000;
 export const ZOMBIE_CONSECUTIVE_UNMATCHED_SAMPLES = 2;
 export const ZOMBIE_SESSION_ACTIVITY_GRACE_MS = 45_000;
+export const ZOMBIE_EXIT_DELIVERY_MAX_QUIET_MS = 90_000;
 export const LOG_TAIL_HINT_MAX_TASKS = 8;
 export const LOG_TAIL_HINT_CHUNK_BYTES = 2_048;
 

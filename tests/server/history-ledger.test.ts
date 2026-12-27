@@ -1005,6 +1005,7 @@ describe("HistoryLedger", () => {
             conversationId: "conv-1",
             taskKey: "conv-1/task-restart",
             status: "running",
+            startedAt: new Date(nowMs).toISOString(),
             quietDurationMs: 50_000,
           }),
         ],
@@ -1146,6 +1147,240 @@ describe("HistoryLedger", () => {
         expect(analytics.rootCauseDistribution).toEqual([
           { rootCause: "STDIN_BLOCKED", count: 1, percentage: 100 },
         ]);
+      } finally {
+        await reloaded.close();
+      }
+    } finally {
+      await ledger.close();
+    }
+  });
+
+  it("guards terminal records against undated or stale-timestamp non-terminal regression while allowing confirmed restarts", async () => {
+    const dataDir = await makeTempDir("agy-vitals-ledger-terminal-guard-");
+    const baseMs = Date.parse("2026-12-27T01:00:00.000Z");
+    const finishedIso = new Date(baseMs + 30_000).toISOString();
+    const ledger = new HistoryLedger({
+      dataDir,
+      nowFn: () => baseMs + 60_000,
+    });
+
+    try {
+      // Seed terminal DONE record with finishedAt
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-fork",
+            taskKey: "conv-fork/task-349",
+            taskStepIndex: 349,
+            taskKind: "shell",
+            status: "completed",
+            startedAt: new Date(baseMs).toISOString(),
+            finishedAt: finishedIso,
+            quietDurationMs: 1_000,
+            health: {
+              healthState: "DONE",
+              wakeupNeeded: false,
+              probeMode: "win32_cim",
+              probeConfidence: "high",
+              listeningPorts: [],
+              consecutiveZeroGrowth: 0,
+              evaluatedAt: finishedIso,
+            },
+          }),
+        ],
+        baseMs + 30_000,
+      );
+      await ledger.flush();
+
+      // 1. Undated unknown ZOMBIE_STALE orphan must be ignored
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-fork",
+            taskKey: "conv-fork/task-349",
+            taskStepIndex: 349,
+            taskKind: "unknown",
+            status: "silent",
+            startedAt: undefined,
+            finishedAt: undefined,
+            quietDurationMs: 120_000,
+            health: {
+              healthState: "ZOMBIE_STALE",
+              rootCause: "PROCESS_EXITED_STALE_STATE",
+              wakeupNeeded: true,
+              wakeupReason: "zombie_stale_detected",
+              probeMode: "win32_cim",
+              probeConfidence: "none",
+              listeningPorts: [],
+              consecutiveZeroGrowth: 2,
+              evaluatedAt: new Date(baseMs + 60_000).toISOString(),
+            },
+          }),
+        ],
+        baseMs + 60_000,
+      );
+
+      // 2. Non-terminal sample with startedAt <= existing.finishedAt must also be ignored
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-fork",
+            taskKey: "conv-fork/task-349",
+            taskStepIndex: 349,
+            taskKind: "shell",
+            status: "running",
+            startedAt: finishedIso,
+            finishedAt: undefined,
+            quietDurationMs: 5_000,
+            health: {
+              healthState: "ACTIVE",
+              wakeupNeeded: false,
+              probeMode: "win32_cim",
+              probeConfidence: "high",
+              listeningPorts: [],
+              consecutiveZeroGrowth: 0,
+              evaluatedAt: new Date(baseMs + 65_000).toISOString(),
+            },
+          }),
+        ],
+        baseMs + 65_000,
+      );
+      await ledger.flush();
+
+      const historyPath = path.join(dataDir, TASK_HISTORY_FILENAME);
+      const readLastForKey = async (key: string) => {
+        const raw = await fs.readFile(historyPath, "utf8");
+        const lines = raw
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as Record<string, unknown>);
+        return lines.filter((item) => item.taskKey === key).at(-1);
+      };
+
+      const afterRejected = await readLastForKey("conv-fork/task-349");
+      expect(afterRejected?.finalStatus).toBe("completed");
+      expect(afterRejected?.finalHealthState).toBe("DONE");
+      expect(afterRejected?.hadZombie).toBe(false);
+      expect(afterRejected?.finishedAt).toBe(finishedIso);
+
+      // 3. Confirmed restart (startedAt > existing.finishedAt) IS allowed
+      const restartIso = new Date(baseMs + 40_000).toISOString();
+      await ledger.ingestSnapshotTasks(
+        [
+          makeTask({
+            conversationId: "conv-fork",
+            taskKey: "conv-fork/task-349",
+            taskStepIndex: 349,
+            taskKind: "shell",
+            status: "running",
+            startedAt: restartIso,
+            finishedAt: undefined,
+            quietDurationMs: 1_000,
+            health: {
+              healthState: "ACTIVE",
+              wakeupNeeded: false,
+              probeMode: "win32_cim",
+              probeConfidence: "high",
+              listeningPorts: [],
+              consecutiveZeroGrowth: 0,
+              evaluatedAt: new Date(baseMs + 70_000).toISOString(),
+            },
+          }),
+        ],
+        baseMs + 70_000,
+      );
+      await ledger.flush();
+
+      const afterRestart = await readLastForKey("conv-fork/task-349");
+      expect(afterRestart?.finalStatus).toBe("running");
+      expect(afterRestart?.finalHealthState).toBe("ACTIVE");
+
+      // 4. Terminal record WITHOUT finishedAt (e.g. legacy JSONL entry):
+      // rejects undated unknown, allows explicit startedAt or non-unknown taskKind.
+      const legacyTerminalNoFinishedAt = {
+        schemaVersion: 1,
+        kind: "task",
+        id: "conv-fork::conv-fork/task-400",
+        conversationId: "conv-fork",
+        taskKey: "conv-fork/task-400",
+        firstSeenAt: new Date(baseMs).toISOString(),
+        lastSeenAt: new Date(baseMs + 71_000).toISOString(),
+        finalStatus: "completed",
+        finalHealthState: "DONE",
+        peakHealthState: "DONE",
+        hadDeadlock: false,
+        hadZombie: false,
+        rescued: false,
+        maxQuietDurationMs: 0,
+        fingerprint: "npm run build",
+        executable: "npm",
+        sampleCommandRedacted: "npm run build",
+      };
+      await fs.appendFile(historyPath, `${JSON.stringify(legacyTerminalNoFinishedAt)}\n`, "utf8");
+      const reloaded = new HistoryLedger({ dataDir, nowFn: () => baseMs + 75_000 });
+      try {
+        await reloaded.ingestSnapshotTasks(
+          [
+            makeTask({
+              conversationId: "conv-fork",
+              taskKey: "conv-fork/task-400",
+              taskStepIndex: 400,
+              taskKind: "unknown",
+              status: "silent",
+              startedAt: undefined,
+              finishedAt: undefined,
+              quietDurationMs: 90_000,
+              health: {
+                healthState: "ZOMBIE_STALE",
+                rootCause: "PROCESS_EXITED_STALE_STATE",
+                wakeupNeeded: true,
+                wakeupReason: "zombie_stale_detected",
+                probeMode: "win32_cim",
+                probeConfidence: "none",
+                listeningPorts: [],
+                consecutiveZeroGrowth: 2,
+                evaluatedAt: new Date(baseMs + 72_000).toISOString(),
+              },
+            }),
+          ],
+          baseMs + 72_000,
+        );
+        await reloaded.flush();
+
+        const t400AfterOrphan = await readLastForKey("conv-fork/task-400");
+        expect(t400AfterOrphan?.finalStatus).toBe("completed");
+        expect(t400AfterOrphan?.hadZombie).toBe(false);
+
+        await reloaded.ingestSnapshotTasks(
+          [
+            makeTask({
+              conversationId: "conv-fork",
+              taskKey: "conv-fork/task-400",
+              taskStepIndex: 400,
+              taskKind: "shell",
+              status: "running",
+              startedAt: undefined,
+              finishedAt: undefined,
+              quietDurationMs: 1_000,
+              health: {
+                healthState: "ACTIVE",
+                wakeupNeeded: false,
+                probeMode: "win32_cim",
+                probeConfidence: "high",
+                listeningPorts: [],
+                consecutiveZeroGrowth: 0,
+                evaluatedAt: new Date(baseMs + 73_000).toISOString(),
+              },
+            }),
+          ],
+          baseMs + 73_000,
+        );
+        await reloaded.flush();
+
+        const t400AfterRestart = await readLastForKey("conv-fork/task-400");
+        expect(t400AfterRestart?.finalStatus).toBe("running");
+        expect(t400AfterRestart?.finalHealthState).toBe("ACTIVE");
       } finally {
         await reloaded.close();
       }

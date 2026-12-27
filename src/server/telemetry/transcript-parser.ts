@@ -57,6 +57,7 @@ export interface TranscriptSessionState {
   lastPendingTool?: PendingToolCommand;
   activeApprovalKeys: Set<string>;
   resolvedStepIndices: Set<number>;
+  seenStepIndices: Set<number>;
   hasPendingApproval: boolean;
   lastEventTs?: string;
   firstUserTitle?: string;
@@ -1104,6 +1105,7 @@ export function createTranscriptSessionState(conversationId: string): Transcript
     pendingToolCommandsByStep: new Map<number, PendingToolCommand>(),
     activeApprovalKeys: new Set<string>(),
     resolvedStepIndices: new Set<number>(),
+    seenStepIndices: new Set<number>(),
     hasPendingApproval: false,
   };
 }
@@ -1178,6 +1180,12 @@ export function parseTranscriptLines(
             state.resolvedStepIndices.delete(resolvedStep);
           }
         }
+        for (const seenStep of state.seenStepIndices) {
+          if (seenStep >= stepIndex) {
+            state.seenStepIndices.delete(seenStep);
+          }
+        }
+        state.seenStepIndices.add(stepIndex);
         state.hasPendingApproval = state.activeApprovalKeys.size > 0;
         state.maxSeenStepIndex = stepIndex;
         state.lastRollbackStepIndex = stepIndex;
@@ -1188,6 +1196,7 @@ export function parseTranscriptLines(
           state.maxSeenStepIndex === undefined
             ? stepIndex
             : Math.max(state.maxSeenStepIndex, stepIndex);
+        state.seenStepIndices.add(stepIndex);
       }
       clearSyntheticApprovals(state);
       continue;
@@ -1198,6 +1207,7 @@ export function parseTranscriptLines(
         state.maxSeenStepIndex === undefined
           ? stepIndex
           : Math.max(state.maxSeenStepIndex, stepIndex);
+      state.seenStepIndices.add(stepIndex);
     }
 
     if (type === "PLANNER_RESPONSE") {
@@ -1452,6 +1462,36 @@ export async function scanSessionFilesystemTelemetry(
           try {
             const info = await fs.stat(logPath);
             if (info.mtimeMs < options.state.lastRollbackAtMs) {
+              continue;
+            }
+          } catch {
+            continue;
+          }
+        }
+        if (options.state.seenStepIndices.has(stepIndex)) {
+          continue;
+        }
+        if (
+          options.state.maxSeenStepIndex !== undefined &&
+          stepIndex <= options.state.maxSeenStepIndex &&
+          options.state.seenStepIndices.size > 0
+        ) {
+          continue;
+        }
+        if (
+          options.state.maxSeenStepIndex !== undefined &&
+          stepIndex > options.state.maxSeenStepIndex
+        ) {
+          try {
+            const info = await fs.stat(logPath);
+            const quietMs = Math.max(0, nowMs - info.mtimeMs);
+            const lastEventMs = options.state.lastEventTs
+              ? Date.parse(options.state.lastEventTs)
+              : Number.NaN;
+            if (
+              quietMs >= silentThresholdMs ||
+              (Number.isFinite(lastEventMs) && lastEventMs - info.mtimeMs > 5_000)
+            ) {
               continue;
             }
           } catch {

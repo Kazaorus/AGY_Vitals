@@ -625,6 +625,18 @@ export class HistoryLedger {
       : false;
     const enteredTerminal = isTerminal && !wasTerminal;
 
+    if (wasTerminal && !isTerminal && existing) {
+      const existingFinishedMs = parseTimestampMs(existing.finishedAt);
+      const incomingStartedMs = parseTimestampMs(task.startedAt);
+      const isConfirmedRestart =
+        existingFinishedMs !== undefined
+          ? incomingStartedMs !== undefined && incomingStartedMs > existingFinishedMs
+          : incomingStartedMs !== undefined || task.taskKind !== "unknown";
+      if (!isConfirmedRestart) {
+        return { record: existing, enteredTerminal: false, keyFieldsChanged: false };
+      }
+    }
+
     const taskQuietMs = Number.isFinite(task.quietDurationMs)
       ? Math.max(0, Math.round(task.quietDurationMs))
       : 0;

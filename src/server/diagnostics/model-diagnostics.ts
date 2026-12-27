@@ -167,9 +167,15 @@ function buildReadOnlyTaskActions(task: TelemetryTask, healthState: HealthState)
       "Task already reached a terminal state on disk without waking the UI; review its outcome and continue the main workflow.",
     );
   } else if (healthState === "SILENT_COMPUTING") {
-    actions.push(
-      "Task is actively computing (OS CPU/I/O progressing); wait reactively without polling.",
-    );
+    if (task.health?.exitDeliveryPending === true) {
+      actions.push(
+        "OS process appears exited and exit delivery is briefly waiting on the same-session main loop; if it does not arrive shortly, this task will escalate to ZOMBIE_STALE.",
+      );
+    } else {
+      actions.push(
+        "Task is actively computing (OS CPU/I/O progressing); wait reactively without polling.",
+      );
+    }
   } else if (healthState === "ACTIVE") {
     actions.push("Task is actively producing output; let it run.");
   } else {
@@ -442,6 +448,9 @@ export async function buildModelDiagnosticsEnvelope(
       wakeupNeeded: task.health?.wakeupNeeded === true,
       ...(task.health?.wakeupReason ? { wakeupReason: task.health.wakeupReason } : {}),
       probeConfidence: task.health?.probeConfidence ?? "none",
+      ...(task.health?.exitDeliveryPending !== undefined
+        ? { exitDeliveryPending: task.health.exitDeliveryPending }
+        : {}),
       quietDurationMs: Math.max(0, Math.round(task.quietDurationMs)),
       logBytes: Math.max(0, Math.round(task.logBytes)),
       logExists: task.logExists,

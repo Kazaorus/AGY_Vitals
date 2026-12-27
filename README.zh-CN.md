@@ -29,7 +29,7 @@
 
 **AGY Vitals** 100% 基于 **Antigravity 2.0 官方原生扩展路径**（SEP-1865 MCP Apps、Lifecycle Hooks、`rules/AGENTS.md`、`skills/` 与 `ConversationService`）构建——**零宿主二进制篡改、零 CDP DOM 注入、零外部常驻守护进程、部署包零 `node_modules/`**，App 升级不失效。
 
-> **`v2.1.0` 重磅更新**：上线 **跨界代理边界防护与误报收敛**（`wsl_vm` / `remote_ssh` / `container_proxy` 识别 + `NotificationTimeoutSeconds` 动态宽限 + 有界 `2 KB` 日志尾根因分类 + `ZOMBIE_STALE` 双次防抖与 `45s` 主循环忙时门控）、**历史账本与 `<HEREDOC>` 命令指纹完整性修复**，以及 **按需只读 WSL2 Guest 侧 `/proc` 轻量探针**（零外部守护进程、零新增设置开关、兼容 Linux 6.18 `anon_pipe_read`，确诊死锁放行安全 `Kill Tree` 且绝不触碰 `vmmemWSL`）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+> **`v2.1.1`（`v2.1.x`）更新**：修复 **会话分叉/截断残留孤儿 `task-N.log` 导致的假 `ZOMBIE_STALE` 误报**、限制 `isSameSessionMainLoopBusy()` 在 `vitals_get_diagnostics` 中的 **观察者自隐藏效应**（`90s` 退出交付上界 + `exitDeliveryPending` 透传），并为 `HistoryLedger` 终态记录增加防回退守卫；延续 `v2.1.0` 的 **跨界代理边界防护与误报收敛**（`wsl_vm` / `remote_ssh` / `container_proxy` + `NotificationTimeoutSeconds` 动态宽限 + 有界 `2 KB` 日志尾根因分类）、**历史账本与 `<HEREDOC>` 指纹修复** 及 **按需只读 WSL2 Guest 侧 `/proc` 轻量探针**（零外部守护进程、零新增设置开关、兼容 Linux 6.18 `anon_pipe_read`，确诊死锁放行安全 `Kill Tree` 且绝不触碰 `vmmemWSL`）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -207,7 +207,7 @@ flowchart TD
 
 ### 方式一：从 GitHub Release 直接安装（零 `node_modules`）
 
-1. 前往 [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases) 下载最新版 `agy-vitals-v*.zip`（例如 `agy-vitals-v2.1.0.zip`）。
+1. 前往 [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases) 下载最新版 `agy-vitals-v*.zip`（例如 `agy-vitals-v2.1.1.zip`）。
 2. 解压至插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\agy-vitals\`
    - **macOS / Linux**：`~/.gemini/config/plugins/agy-vitals/`

@@ -24,6 +24,7 @@ import {
   type WslGuestDiagnostics,
   type WslGuestVerdict,
   ZOMBIE_CONSECUTIVE_UNMATCHED_SAMPLES,
+  ZOMBIE_EXIT_DELIVERY_MAX_QUIET_MS,
   ZOMBIE_SESSION_ACTIVITY_GRACE_MS,
 } from "../../shared/index";
 import type { WslGuestTaskSample } from "../probe/types";
@@ -1048,6 +1049,9 @@ function isSameSessionMainLoopBusy(
   ctx: HealthEvaluationContext,
   tracker: TaskTrackingState,
 ): boolean {
+  if (task.quietDurationMs >= ZOMBIE_EXIT_DELIVERY_MAX_QUIET_MS) {
+    return false;
+  }
   if (task.dualSource.lsRunState === "RUN_STATE_IDLE") {
     return false;
   }

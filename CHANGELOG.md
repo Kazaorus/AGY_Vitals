@@ -4,6 +4,14 @@ All notable changes to **AGY Vitals** (`agy-vitals`) are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - 2026-12-27
+
+### Fixed
+
+- **Forked / Truncated-Transcript Orphan `task-N.log` False `ZOMBIE_STALE` Alerts (`src/server/telemetry/transcript-parser.ts`)**: Tracked `seenStepIndices` in `TranscriptSessionState` (pruned symmetrically on `USER_INPUT` rewind) and added a 3-layer disk fallback filter in `scanSessionFilesystemTelemetry()` — skipping slots already occupied in `transcript.jsonl` by non-background steps, skipped step gaps (`stepIndex <= maxSeenStepIndex`), and future copied logs that are already silent (`>= silentThresholdMs`) or older than `lastEventTs` by `> 5s`, eliminating permanent false `ZOMBIE_STALE` alerts caused by Antigravity copying post-fork task logs when branching a conversation while preserving legitimate transient disk logs.
+- **`isSameSessionMainLoopBusy()` Observer-Effect Self-Concealment & `exitDeliveryPending` Passthrough (`src/shared/constants.ts`, `src/shared/types.ts`, `src/server/diagnostics/health-state-machine.ts`, `src/server/diagnostics/model-diagnostics.ts`)**: Added single numeric literal `ZOMBIE_EXIT_DELIVERY_MAX_QUIET_MS = 90_000` so `isSameSessionMainLoopBusy()` only suppresses `ZOMBIE_STALE` within the fresh exit-delivery window and never conceals stale zombies (`>= 90s` quiet) when Wakeup, Auto-Escalate, or `vitals_get_diagnostics` refreshes session activity timestamps. Exposed optional `exitDeliveryPending` on `ModelDiagnosticsTaskSummary` (with runtime type-guard validation and accurate read-only guidance during the brief delivery grace window).
+- **`HistoryLedger` Terminal Anti-Regression Guard (`src/server/analytics/history-ledger.ts`)**: Hardened `buildUpsertedTask()` so already-terminal (`DONE` / `FAILED`) records are never downgraded back to non-terminal / `ZOMBIE_STALE` by undated or older `taskKind: "unknown"` samples without verifiable restart evidence (`startedAt > existing.finishedAt`).
+
 ## [2.1.0] - 2026-12-25
 
 ### Added

@@ -992,6 +992,7 @@ export interface ModelDiagnosticsTaskSummary {
   wakeupNeeded: boolean;
   wakeupReason?: WakeupReason;
   probeConfidence: ProbeConfidence;
+  exitDeliveryPending?: boolean;
   quietDurationMs: number;
   logBytes: number;
   logExists: boolean;
@@ -2548,6 +2549,7 @@ function isModelDiagnosticsTaskSummary(value: unknown): value is ModelDiagnostic
     typeof value.wakeupNeeded === "boolean" &&
     (value.wakeupReason === undefined || isWakeupReason(value.wakeupReason)) &&
     isProbeConfidence(value.probeConfidence) &&
+    (value.exitDeliveryPending === undefined || typeof value.exitDeliveryPending === "boolean") &&
     isFiniteNonNegativeNumber(value.quietDurationMs) &&
     isFiniteNonNegativeNumber(value.logBytes) &&
     typeof value.logExists === "boolean" &&

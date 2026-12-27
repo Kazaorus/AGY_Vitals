@@ -165,10 +165,10 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(task3?.logExists).toBe(true);
     expect(task3?.logBytes).toBeGreaterThan(0);
 
-    // Disk-only task-99 becomes silent when quietDurationMs >= silentThresholdMs
+    // Stale future disk-only task-99 (stepIndex > maxSeenStepIndex and quietDurationMs >= silentThresholdMs)
+    // is suppressed as a likely forked/copied orphan instead of synthesized as silent/ZOMBIE_STALE.
     const task99 = telemetry.tasks.find((t) => t.taskKey === `${CONV_ID}/task-99`);
-    expect(task99?.status).toBe("silent");
-    expect(task99?.quietDurationMs).toBeGreaterThanOrEqual(15_000);
+    expect(task99).toBeUndefined();
 
     // Missing undelivered directory returns 0 cleanly
     await fs.rm(path.join(sysGen, "messages", "undelivered"), { recursive: true, force: true });
@@ -1479,5 +1479,187 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(snapLate.tasks.find((t) => t.taskKey === `${CONV_ID}/task-4`)?.quietDurationMs).toBe(
       30_000,
     );
+  });
+
+  it("filters orphan task-<N>.log files whose step slot is occupied or already passed in transcript", async () => {
+    const brainRoot = await makeTempDir("agy-fork-occupied-");
+    const brainDir = path.join(brainRoot, CONV_ID);
+    const tasksDir = path.join(brainDir, ".system_generated", "tasks");
+    await fs.mkdir(tasksDir, { recursive: true });
+
+    const nowMs = Date.parse("2026-12-27T01:05:00.000Z");
+    for (const step of [283, 349, 376, 399]) {
+      const logPath = path.join(tasksDir, `task-${step}.log`);
+      await fs.writeFile(logPath, `copied orphan log ${step}\n`, "utf8");
+      await fs.utimes(logPath, nowMs / 1000, nowMs / 1000);
+    }
+
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 282,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-27T01:00:00.000Z",
+        content: "<USER_REQUEST>Fork point</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 284,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-27T01:00:05.000Z",
+        content: "Resuming after fork.",
+      }),
+      JSON.stringify({
+        step_index: 349,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-27T01:01:00.000Z",
+        content: "Regular system message occupying step 349.",
+      }),
+      JSON.stringify({
+        step_index: 376,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-27T01:02:00.000Z",
+        content: "Regular planner step occupying step 376.",
+      }),
+      JSON.stringify({
+        step_index: 399,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-27T01:03:00.000Z",
+        content: "Completed non-background step occupying step 399.",
+      }),
+      JSON.stringify({
+        step_index: 455,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-27T01:04:00.000Z",
+        content: "Current head.",
+      }),
+    ]);
+
+    expect(state.seenStepIndices.has(282)).toBe(true);
+    expect(state.seenStepIndices.has(349)).toBe(true);
+    expect(state.seenStepIndices.has(376)).toBe(true);
+    expect(state.seenStepIndices.has(399)).toBe(true);
+    expect(state.seenStepIndices.has(283)).toBe(false);
+
+    const telemetry = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      brainRoot,
+      state,
+      nowMs,
+      silentThresholdMs: 30_000,
+    });
+    expect(telemetry.tasks).toHaveLength(0);
+  });
+
+  it("filters future copied orphan logs that are silent or predate lastEventTs while keeping fresh transient logs", async () => {
+    const brainRoot = await makeTempDir("agy-fork-future-");
+    const brainDir = path.join(brainRoot, CONV_ID);
+    const tasksDir = path.join(brainDir, ".system_generated", "tasks");
+    await fs.mkdir(tasksDir, { recursive: true });
+
+    const lastEventMs = Date.parse("2026-12-27T01:00:10.000Z");
+    const nowMs = Date.parse("2026-12-27T01:00:12.000Z");
+
+    // Stale relative to silentThresholdMs (quiet = 40s >= 30s)
+    const staleLog = path.join(tasksDir, "task-349.log");
+    await fs.writeFile(staleLog, "old copied log\n", "utf8");
+    const staleMs = nowMs - 40_000;
+    await fs.utimes(staleLog, staleMs / 1000, staleMs / 1000);
+
+    // Predates lastEventTs by > 5s (even though quiet = 8s < 30s)
+    const predatingLog = path.join(tasksDir, "task-350.log");
+    await fs.writeFile(predatingLog, "copied before fork\n", "utf8");
+    const predatingMs = lastEventMs - 6_000;
+    await fs.utimes(predatingLog, predatingMs / 1000, predatingMs / 1000);
+
+    // Fresh transient log (quiet = 1s < 30s and mtime >= lastEventMs - 5s)
+    const freshLog = path.join(tasksDir, "task-351.log");
+    await fs.writeFile(freshLog, "fresh output\n", "utf8");
+    const freshMs = nowMs - 1_000;
+    await fs.utimes(freshLog, freshMs / 1000, freshMs / 1000);
+
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 282,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(lastEventMs).toISOString(),
+        content: "<USER_REQUEST>Fork head</USER_REQUEST>",
+      }),
+    ]);
+
+    const telemetry = await scanSessionFilesystemTelemetry({
+      conversationId: CONV_ID,
+      brainDir,
+      brainRoot,
+      state,
+      nowMs,
+      silentThresholdMs: 30_000,
+    });
+    expect(telemetry.tasks.map((t) => t.taskKey)).toEqual([`${CONV_ID}/task-351`]);
+    expect(telemetry.tasks[0]?.taskKind).toBe("unknown");
+  });
+
+  it("prunes seenStepIndices >= rollback stepIndex on USER_INPUT rollback and keeps the new USER_INPUT step", () => {
+    const state = createTranscriptSessionState(CONV_ID);
+    parseTranscriptLines(state, [
+      JSON.stringify({
+        step_index: 1,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-27T01:00:00.000Z",
+        content: "<USER_REQUEST>First</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 5,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-27T01:00:05.000Z",
+        content: "Step 5",
+      }),
+      JSON.stringify({
+        step_index: 10,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-27T01:00:10.000Z",
+        content: "Step 10",
+      }),
+      JSON.stringify({
+        step_index: 12,
+        source: "SYSTEM",
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: "2026-12-27T01:00:12.000Z",
+        content: "Step 12",
+      }),
+      // Rollback to step 5
+      JSON.stringify({
+        step_index: 5,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-27T01:01:00.000Z",
+        content: "<USER_REQUEST>Rewound to 5</USER_REQUEST>",
+      }),
+    ]);
+
+    expect(Array.from(state.seenStepIndices).sort((a, b) => a - b)).toEqual([1, 5]);
   });
 });
