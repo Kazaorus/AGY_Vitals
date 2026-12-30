@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/client";
+import { EXTENSION_ID } from "@modelcontextprotocol/ext-apps/server";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ServerRuntimeConfig } from "../../src/server/cli";
@@ -38,6 +39,7 @@ async function createConnectedFixture(options?: {
   env?: NodeJS.ProcessEnv;
   html?: string;
   appHtmlOverride?: string;
+  clientCapabilities?: ConstructorParameters<typeof Client>[1];
 }): Promise<{
   client: Client;
   config: ServerRuntimeConfig;
@@ -64,7 +66,16 @@ async function createConnectedFixture(options?: {
   };
 
   const server = createVitalsServer(config, { enableChokidar: false });
-  const client = new Client({ name: "agy-vitals-test-client", version: "1.0.0" });
+  const client = new Client(
+    { name: "agy-vitals-test-client", version: "1.0.0" },
+    options?.clientCapabilities ?? {
+      capabilities: {
+        extensions: {
+          [EXTENSION_ID]: { mimeTypes: [APP_RESOURCE_MIME] },
+        },
+      },
+    },
+  );
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -796,5 +807,60 @@ describe("AGY Vitals MCP server end-to-end", () => {
     expect(Buffer.byteLength(JSON.stringify(deleteRes), "utf8")).toBeLessThan(
       MAX_RULES_PAYLOAD_BYTES,
     );
+  });
+
+  it("exposes ONLY vitals_get_diagnostics to non-UI MCP clients and blocks direct calls to UI/app-only tools", async () => {
+    const { client } = await createConnectedFixture({
+      clientCapabilities: { capabilities: {} },
+    });
+
+    const { tools } = await client.listTools();
+    expect(tools).toHaveLength(1);
+    expect(tools[0]?.name).toBe(MCP_TOOL_NAMES.GET_DIAGNOSTICS);
+
+    for (const blockedTool of [MCP_TOOL_NAMES.RESCUE_KILL_TREE, MCP_TOOL_NAMES.OPEN_SESSION]) {
+      let rejected = false;
+      try {
+        const res = await client.callTool({
+          name: blockedTool,
+          arguments:
+            blockedTool === MCP_TOOL_NAMES.RESCUE_KILL_TREE
+              ? { taskKey: "conv-1/task-1", conversationId: "conv-1", targetPids: [12345] }
+              : {},
+        });
+        if (res.isError === true) {
+          rejected = true;
+        }
+      } catch {
+        rejected = true;
+      }
+      expect(rejected, `Expected ${blockedTool} to be blocked on non-UI client`).toBe(true);
+    }
+
+    const diagRes = await client.callTool({
+      name: MCP_TOOL_NAMES.GET_DIAGNOSTICS,
+      arguments: { scope: "global" },
+    });
+    expect(diagRes.isError).not.toBe(true);
+    expect(isModelDiagnosticsResult(diagRes.structuredContent)).toBe(true);
+    const text = (diagRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+    expect(text.split("\n")[0]).toMatch(/^AGY Vitals Diagnostics \(global/);
+    expect(text).not.toContain("AGY Vitals panel");
+    expect(text).not.toContain("Kill Tree");
+  });
+
+  it("treats clients advertising com.google.antigravity/ui as UI-capable hosts with all 22 tools", async () => {
+    const { client } = await createConnectedFixture({
+      clientCapabilities: {
+        capabilities: {
+          extensions: {
+            "com.google.antigravity/ui": {},
+          },
+        },
+      },
+    });
+
+    const { tools } = await client.listTools();
+    expect(tools).toHaveLength(22);
   });
 });

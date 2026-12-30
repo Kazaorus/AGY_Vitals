@@ -29,7 +29,7 @@
 
 **AGY Vitals** 100% 基于 **Antigravity 2.0 官方原生扩展路径**（SEP-1865 MCP Apps、Lifecycle Hooks、`rules/AGENTS.md`、`skills/` 与 `ConversationService`）构建——**零宿主二进制篡改、零 CDP DOM 注入、零外部常驻守护进程、部署包零 `node_modules/`**，App 升级不失效。
 
-> **`v2.1.1`（`v2.1.x`）更新**：修复 **会话分叉/截断残留孤儿 `task-N.log` 导致的假 `ZOMBIE_STALE` 误报**、限制 `isSameSessionMainLoopBusy()` 在 `vitals_get_diagnostics` 中的 **观察者自隐藏效应**（`90s` 退出交付上界 + `exitDeliveryPending` 透传），并为 `HistoryLedger` 终态记录增加防回退守卫；延续 `v2.1.0` 的 **跨界代理边界防护与误报收敛**（`wsl_vm` / `remote_ssh` / `container_proxy` + `NotificationTimeoutSeconds` 动态宽限 + 有界 `2 KB` 日志尾根因分类）、**历史账本与 `<HEREDOC>` 指纹修复** 及 **按需只读 WSL2 Guest 侧 `/proc` 轻量探针**（零外部守护进程、零新增设置开关、兼容 Linux 6.18 `anon_pipe_read`，确诊死锁放行安全 `Kill Tree` 且绝不触碰 `vmmemWSL`）。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
+> **`v2.1.2`（`v2.1.x`）更新**：新增面向 **Antigravity CLI（`agy`）/ Antigravity for VS Code / Antigravity IDE** 等非 UI 宿主的 **纯文本降级与跨端安全兼容**——在不声明 `io.modelcontextprotocol/ui` 的宿主上双层隐藏并阻断全部 18 个 `app`-only 工具（含 `vitals_rescue_kill_tree`）及 3 个 UI 入口，自动从 `${PLUGIN_DATA}` 推导宿主专属 `<app_data_dir>/brain`，并强化 `< 50 KB` 脱敏纯文本 `vitals_get_diagnostics` 输出与非 UI 排障指引；延续 `v2.1.1` 的分叉会话孤儿日志三层过滤、`ZOMBIE_STALE` `90s` 忙时上界与账本终态防回退守卫，以及 `v2.1.0` 的跨界代理边界防护与按需只读 WSL2 Guest `/proc` 探针。完整变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
@@ -195,19 +195,22 @@ flowchart TD
 | **`["model", "app"]`（4 个）** | `vitals_open_session`、`vitals_open_global`、`vitals_show_snapshot`、`vitals_get_diagnostics`                                                                                                                                                                                                                                                                                                                                                       | 安全只读 UI 入口与 `< 50 KB` 脱敏模型诊断查询                                                                   |
 | **`["app"]` 独占（18 个）**    | `vitals_list_tasks`、`vitals_read_log_tail`、`vitals_retry_conversation`、`vitals_get_host_diagnostics`、`vitals_ping_lane`、`vitals_get_prefs`、`vitals_update_prefs`、`vitals_rescue_kill_tree`、`vitals_record_escalation`、`vitals_reset_escalation`、`vitals_get_analytics`、`vitals_clear_analytics`、`vitals_list_rules`、`vitals_save_rule_pack`、`vitals_save_local_rule`、`vitals_toggle_rule`、`vitals_delete_rule`、`vitals_test_rules` | 仅限 MCP App 面板调用的遥测分页、设置持久化、整树终止、熔断管理、历史洞察与防呆规则包管理——**对模型完全不可见** |
 
+> **非 UI 宿主自动安全降级**：在不声明 `io.modelcontextprotocol/ui`（或 `com.google.antigravity/ui`）的非 UI MCP 客户端上——例如 **Antigravity CLI（`agy`）**、**Antigravity for VS Code** 与 **Antigravity IDE**——AGY Vitals 会在 `tools/list` 与 `tools/call` 双层自动隐藏并阻断全部 **18 个 `app`-only 工具**（含 `vitals_rescue_kill_tree`）及 **3 个 UI 入口工具**，仅保留只读纯文本 `vitals_get_diagnostics`，并自动从 `${PLUGIN_DATA}` 推导对应宿主的 `<app_data_dir>/brain`。
+
 ---
 
 ## 快速开始
 
 ### 环境要求
 
-- **Google Antigravity 2.0**
+- **Google Antigravity App（Antigravity 2.0）**：完整交互式监测 UI、一键安全救援（`Kill Tree`）、会话唤醒、诊断上下文药丸、可靠性统计洞察与自定义防呆规则包工作台仅支持 Antigravity App。
+- **Antigravity CLI（`agy`）/ Antigravity for VS Code / Antigravity IDE（非 UI MCP 宿主）**：以**自动纯文本降级模式**运行——保留源头 Lifecycle Hooks + `rules/AGENTS.md` + `skills/vitals-triage` + 只读纯文本 `vitals_get_diagnostics`（自动从 `${PLUGIN_DATA}` 推导宿主专属 `<app_data_dir>/brain`），并出于安全自动隐藏且阻断全部 18 个 `app`-only 工具（含 `vitals_rescue_kill_tree`）及 3 个 UI 入口工具。
 - **Node.js `>= 22.22.0`**（推荐 Node 24 LTS）
 - **Windows 10/11**（完整支持 Windows 进程树探针与五道护栏终止；Linux/macOS 自动运行于优雅降级模式）
 
 ### 方式一：从 GitHub Release 直接安装（零 `node_modules`）
 
-1. 前往 [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases) 下载最新版 `agy-vitals-v*.zip`（例如 `agy-vitals-v2.1.1.zip`）。
+1. 前往 [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases) 下载最新版 `agy-vitals-v*.zip`（例如 `agy-vitals-v2.1.2.zip`）。
 2. 解压至插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\agy-vitals\`
    - **macOS / Linux**：`~/.gemini/config/plugins/agy-vitals/`
@@ -251,7 +254,7 @@ npm run deploy:uninstall
 ```bash
 npm run typecheck   # TypeScript 7.0 严格类型检查
 npm run lint        # Biome 2 静态检查与格式化核验
-npm test            # Vitest 5 全量测试（62 个测试文件 / 639 项测试覆盖 shared/server/hooks/scripts/integration/ui）
+npm test            # Vitest 5 全量测试（62 个测试文件 / 648 项测试覆盖 shared/server/hooks/scripts/integration/ui）
 npm run build       # 构建 ESM Server、< 20 KB CJS Hook、单文件 UI HTML 并校验 dist-plugin/ 门禁
 ```
 

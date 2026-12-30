@@ -4,6 +4,21 @@ All notable changes to **AGY Vitals** (`agy-vitals`) are documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.2] - 2026-12-30
+
+### Security
+
+- **Dual-Layer MCP UI Capability Gating for Non-UI Hosts (`src/server/mcp/create-server.ts`, `src/server/mcp/register-tools.ts`)**: Added `isUiCapableClient(server)` checking `io.modelcontextprotocol/ui` (via `@modelcontextprotocol/ext-apps/server`'s `getUiCapability()`) and `com.google.antigravity/ui` during MCP initialization (`capabilities.tools.listChanged: true`). On non-UI MCP clients such as **Antigravity CLI (`agy`)**, **Antigravity for VS Code**, and **Antigravity IDE** (which do not render `ui://` iframes and ignore `_meta.ui.visibility`), AGY Vitals now automatically disables all **18 `app`-only tools** (including `vitals_rescue_kill_tree`) and all **3 UI entrypoint tools** (`vitals_open_session`, `vitals_open_global`, `vitals_show_snapshot`) on `oninitialized` with a single batched `sendToolListChanged()`, plus enforces a synchronous call-time guard in every UI-dependent handler to block race-window invocations. Read-only `vitals_get_diagnostics` stays available across all hosts.
+
+### Fixed
+
+- **Host-Aware `brainRoot` Resolution from `${PLUGIN_DATA}` (`src/server/telemetry/brain-scanner.ts`, `src/server/telemetry/telemetry-service.ts`, `src/server/telemetry/transcript-parser.ts`)**: Updated `resolveDefaultBrainRoot(env, dataDir)` to resolve in priority order: (1) explicit `AGY_VITALS_BRAIN_ROOT` / `--brain-root`, (2) sibling `../../brain` derived from `--data-dir` (`${PLUGIN_DATA}`) strictly when its parent directory is `plugin_data` (automatically matching `~/.gemini/antigravity/brain`, `~/.gemini/antigravity-cli/brain`, and `~/.gemini/antigravity-ide/brain` without mis-resolving arbitrary temp directories), and (3) fallback to `~/.gemini/antigravity/brain`. Added `"antigravity-cli"` and `"antigravity-ide"` to `IGNORED_DIR_NAMES` in `transcript-parser.ts`.
+
+### Improved
+
+- **Enriched Redacted Plain-Text `vitals_get_diagnostics` Output & Non-UI Guidance (`src/server/diagnostics/model-diagnostics.ts`)**: Preserved the existing single-line header summary in `content[0].text` while appending concise, fully redacted, severity-sorted plain-text task lines (health state, `taskKey`, title, `rootCause`, quiet duration, PID/ports, WSL guest verdict, suggested actions, and bounded log tails) strictly under the `50 KB` envelope budget. Passed `hostUiSupported` from MCP capability negotiation so non-UI hosts receive plain-text remediation steps instead of UI-panel button prompts.
+- **Bilingual Platform Compatibility Documentation (`README.md`, `README.zh-CN.md`)**: Clarified that full interactive monitoring, safe rescue UI, wakeup, context pills, insights, and rule workbench require **Google Antigravity App (Antigravity 2.0)**, while CLI / VS Code / Antigravity IDE automatically run in plain-text safety degradation mode.
+
 ## [2.1.1] - 2026-12-27
 
 ### Fixed

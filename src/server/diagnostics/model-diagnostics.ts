@@ -30,6 +30,7 @@ export interface BuildModelDiagnosticsOptions {
   request?: ModelDiagnosticsRequest;
   metaConversationId?: string;
   brainRoot: string;
+  hostUiSupported?: boolean;
   readLogTailFn?: (logPath: string) => Promise<string | undefined>;
 }
 
@@ -118,10 +119,18 @@ function resolveSessionSubtreeIds(
   return visited;
 }
 
-function buildReadOnlyTaskActions(task: TelemetryTask, healthState: HealthState): string[] {
+function buildReadOnlyTaskActions(
+  task: TelemetryTask,
+  healthState: HealthState,
+  hostUiSupported = true,
+): string[] {
   const actions: string[] = [];
   if (healthState === "NEEDS_APPROVAL" || task.isApprovalPending === true) {
-    actions.push("Wait for the user to approve or reject the pending command in Antigravity UI.");
+    actions.push(
+      hostUiSupported
+        ? "Wait for the user to approve or reject the pending command in Antigravity UI."
+        : "Wait for the user to approve or reject the pending command in the host UI or CLI prompt.",
+    );
     return actions;
   }
 
@@ -129,12 +138,16 @@ function buildReadOnlyTaskActions(task: TelemetryTask, healthState: HealthState)
     switch (task.health?.rootCause) {
       case "GRANDCHILD_HANDLE_LEAK":
         actions.push(
-          "Grandchild process likely holds inherited stdout/stderr pipes; rewrite detached launches to redirect stdout/stderr or use Start-Process -Wait, and ask the user to terminate stuck processes from the AGY Vitals panel.",
+          hostUiSupported
+            ? "Grandchild process likely holds inherited stdout/stderr pipes; rewrite detached launches to redirect stdout/stderr or use Start-Process -Wait, and ask the user to terminate stuck processes from the AGY Vitals panel."
+            : "Grandchild process likely holds inherited stdout/stderr pipes; rewrite detached launches to redirect stdout/stderr or use Start-Process -Wait, and confirm with the user before terminating the stuck process tree manually.",
         );
         break;
       case "STDIN_BLOCKED":
         actions.push(
-          "Process appears blocked awaiting stdin input; pass non-interactive flags (--yes / --no-input) or redirect stdin from NUL, and ask the user to terminate the stalled process in AGY Vitals.",
+          hostUiSupported
+            ? "Process appears blocked awaiting stdin input; pass non-interactive flags (--yes / --no-input) or redirect stdin from NUL, and ask the user to terminate the stalled process in AGY Vitals."
+            : "Process appears blocked awaiting stdin input; pass non-interactive flags (--yes / --no-input) or redirect stdin from NUL, and confirm with the user before terminating the stalled process manually.",
         );
         break;
       case "STDOUT_BUFFERING":
@@ -154,13 +167,17 @@ function buildReadOnlyTaskActions(task: TelemetryTask, healthState: HealthState)
         break;
       default:
         actions.push(
-          "Inspect log tail and listening ports; ask the user to terminate stuck processes via the AGY Vitals UI before retrying.",
+          hostUiSupported
+            ? "Inspect log tail and listening ports; ask the user to terminate stuck processes via the AGY Vitals UI before retrying."
+            : "Inspect log tail and listening ports; confirm with the user before terminating stuck processes manually and retrying.",
         );
         break;
     }
   } else if (healthState === "ZOMBIE_STALE") {
     actions.push(
-      "OS process appears exited while session state stayed running; review log tail and continue the workflow or ask the user to wake/retry the session.",
+      hostUiSupported
+        ? "OS process appears exited while session state stayed running; review log tail and continue the workflow or ask the user to wake/retry the session."
+        : "OS process appears exited while session state stayed running; review log tail and continue the workflow or ask the user to retry/resume the session.",
     );
   } else if ((healthState === "DONE" || healthState === "FAILED") && task.health?.wakeupNeeded) {
     actions.push(
@@ -194,7 +211,9 @@ function buildReadOnlyTaskActions(task: TelemetryTask, healthState: HealthState)
         break;
       case "stdin_blocked":
         actions.push(
-          "WSL2 guest confirmed stdin/TTY read wait with zero CPU/I/O growth; consider Kill Tree on the Win32 client subtree.",
+          hostUiSupported
+            ? "WSL2 guest confirmed stdin/TTY read wait with zero CPU/I/O growth; consider Kill Tree on the Win32 client subtree."
+            : "WSL2 guest confirmed stdin/TTY read wait with zero CPU/I/O growth; confirm with the user before terminating the Win32 client subtree manually.",
         );
         break;
       default:
@@ -228,6 +247,16 @@ function extractTailLines(rawText: string | undefined, maxLines: number): string
   return lines.slice(-maxLines);
 }
 
+function formatQuietDuration(quietDurationMs: number): string {
+  const totalSec = Math.max(0, Math.round(quietDurationMs / 1000));
+  if (totalSec < 60) {
+    return `${totalSec}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `${mins}m${secs}s` : `${mins}m`;
+}
+
 function formatModelDiagnosticsText(result: ModelDiagnosticsResult): string {
   const parts = [
     `AGY Vitals Diagnostics (${result.scope}${result.fallbackToGlobal ? "/fallback" : ""})`,
@@ -241,7 +270,42 @@ function formatModelDiagnosticsText(result: ModelDiagnosticsResult): string {
   if (result.truncated) {
     parts.push("truncated=true");
   }
-  return parts.join(" | ");
+
+  const lines: string[] = [parts.join(" | ")];
+
+  for (const task of result.tasks) {
+    const taskFields = [
+      `[${task.healthState}] ${task.taskKey}`,
+      task.title,
+      ...(task.rootCause ? [`cause=${task.rootCause}`] : []),
+      `quiet=${formatQuietDuration(task.quietDurationMs)}`,
+      ...(task.processTreeSummary?.rootPid !== undefined
+        ? [`pid=${task.processTreeSummary.rootPid}`]
+        : []),
+      ...(task.listeningPorts.length > 0 ? [`ports=${task.listeningPorts.join(",")}`] : []),
+      ...(task.wslGuestSummary?.probeStatus === "ok" && task.wslGuestSummary.verdict
+        ? [`wsl=${task.wslGuestSummary.verdict}`]
+        : []),
+    ];
+    lines.push(`- ${taskFields.join(" | ")}`);
+
+    if (task.suggestedNextActions.length > 0) {
+      lines.push(`  action: ${task.suggestedNextActions.join(" ")}`);
+    }
+
+    if (task.logTailLines && task.logTailLines.length > 0) {
+      lines.push("  tail:");
+      for (const tailLine of task.logTailLines) {
+        lines.push(`    ${tailLine}`);
+      }
+    }
+  }
+
+  if (result.suggestedNextActions.length > 0) {
+    lines.push(`Next: ${result.suggestedNextActions.join(" ")}`);
+  }
+
+  return lines.join("\n");
 }
 
 function envelopeByteLength(result: ModelDiagnosticsResult): number {
@@ -334,7 +398,7 @@ function trimDiagnosticsToBudget(result: ModelDiagnosticsResult): ModelDiagnosti
 export async function buildModelDiagnosticsEnvelope(
   options: BuildModelDiagnosticsOptions,
 ): Promise<ModelDiagnosticsEnvelope> {
-  const { snapshot, request, metaConversationId, brainRoot } = options;
+  const { snapshot, request, metaConversationId, brainRoot, hostUiSupported = true } = options;
   const requestedScope = request?.scope;
   const preferredConversationId =
     request?.conversationId?.trim() || metaConversationId?.trim() || snapshot.focusedConversationId;
@@ -471,7 +535,7 @@ export async function buildModelDiagnosticsEnvelope(
         ? { discrepancyLabel: redactLogForCopy(task.dualSource.discrepancy.label) }
         : {}),
       ...(logTailLines ? { logTailLines } : {}),
-      suggestedNextActions: buildReadOnlyTaskActions(task, healthState),
+      suggestedNextActions: buildReadOnlyTaskActions(task, healthState, hostUiSupported),
     });
   }
 
@@ -497,12 +561,16 @@ export async function buildModelDiagnosticsEnvelope(
   }
   if (healthCounts.SUSPECTED_DEADLOCK > 0) {
     globalActions.push(
-      `${healthCounts.SUSPECTED_DEADLOCK} task(s) are suspected deadlocked; inspect root causes and ask the user to terminate stuck process trees in AGY Vitals before retrying.`,
+      hostUiSupported
+        ? `${healthCounts.SUSPECTED_DEADLOCK} task(s) are suspected deadlocked; inspect root causes and ask the user to terminate stuck process trees in AGY Vitals before retrying.`
+        : `${healthCounts.SUSPECTED_DEADLOCK} task(s) are suspected deadlocked; inspect root causes and confirm with the user before terminating stuck process trees manually.`,
     );
   }
   if (healthCounts.ZOMBIE_STALE > 0) {
     globalActions.push(
-      `${healthCounts.ZOMBIE_STALE} zombie/stale task(s) detected; verify log tails and proceed or ask the user to wake the session.`,
+      hostUiSupported
+        ? `${healthCounts.ZOMBIE_STALE} zombie/stale task(s) detected; verify log tails and proceed or ask the user to wake the session.`
+        : `${healthCounts.ZOMBIE_STALE} zombie/stale task(s) detected; verify log tails and proceed or ask the user to retry/resume the session.`,
     );
   }
   if (

@@ -239,6 +239,29 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(resolveDefaultBrainRoot({ USERPROFILE: "C:\\Users\\demo" })).toContain(
       path.join(".gemini", "antigravity", "brain"),
     );
+
+    // Host-aware plugin_data derivation across Antigravity App, CLI, and IDE
+    const envWithFallbackHome = { USERPROFILE: "C:\\Users\\demo" };
+    for (const hostDir of ["antigravity", "antigravity-cli", "antigravity-ide"]) {
+      const hostDataDir = path.join(os.tmpdir(), ".gemini", hostDir, "plugin_data", "agy-vitals");
+      expect(resolveDefaultBrainRoot(envWithFallbackHome, hostDataDir)).toBe(
+        path.join(os.tmpdir(), ".gemini", hostDir, "brain"),
+      );
+    }
+
+    // Explicit env override still wins over dataDir derivation
+    expect(
+      resolveDefaultBrainRoot(
+        { AGY_VITALS_BRAIN_ROOT: brainRoot },
+        path.join(os.tmpdir(), ".gemini", "antigravity-cli", "plugin_data", "agy-vitals"),
+      ),
+    ).toBe(path.resolve(brainRoot));
+
+    // Arbitrary temp directory (not under plugin_data/) safely falls back to default brain root
+    const arbitraryTempDir = path.join(os.tmpdir(), "agy-arbitrary-temp-data");
+    expect(resolveDefaultBrainRoot(envWithFallbackHome, arbitraryTempDir)).toBe(
+      path.join("C:\\Users\\demo", ".gemini", "antigravity", "brain"),
+    );
   }, 30_000);
 
   it("attributes parallel run_command calls in a single PLANNER_RESPONSE to their exact task-<step> without cross-talk", () => {
@@ -395,6 +418,8 @@ describe("TranscriptParser and BrainScanner", () => {
     expect(
       extractWorkspaceBasename("C:\\Users\\Alice\\.gemini\\antigravity\\brain\\conv-1"),
     ).toBeUndefined();
+    expect(extractWorkspaceBasename("C:\\Users\\Alice\\antigravity-cli")).toBeUndefined();
+    expect(extractWorkspaceBasename("C:\\Users\\Alice\\antigravity-ide")).toBeUndefined();
     expect(
       extractSessionTitleFromUserInput("<USER_REQUEST>  /swarm   Verify phase 2  </USER_REQUEST>"),
     ).toBe("Verify phase 2");

@@ -29,7 +29,7 @@ When running asynchronous background commands or multi-agent workflows in **Goog
 
 **AGY Vitals** solves these problems end-to-end using **100% official Antigravity 2.0 extension paths** (SEP-1865 MCP Apps, Lifecycle Hooks, `rules/AGENTS.md`, `skills/`, and `ConversationService`) — **zero Electron host patching, zero CDP DOM injection, zero external daemon, and zero `node_modules/` in the deployed plugin bundle**.
 
-> **What's New in `v2.1.1` (`v2.1.x`):** Fixes **forked/truncated-transcript orphan `task-N.log` false `ZOMBIE_STALE` alerts**, caps the `isSameSessionMainLoopBusy()` **observer-effect self-concealment** during `vitals_get_diagnostics` (`90s` exit-delivery cap + `exitDeliveryPending` passthrough), and guards `HistoryLedger` terminal records against non-terminal regression — building on `v2.1.0`'s **cross-boundary proxy guard** (`wsl_vm` / `remote_ssh` / `container_proxy` + `NotificationTimeoutSeconds` grace + bounded `2 KB` log-tail classifier), **History Ledger & `<HEREDOC>` fingerprint fixes**, and **on-demand read-only WSL2 Guest `/proc` probe** (zero daemon, zero new Settings switches, Linux 6.18 `anon_pipe_read` ready, safe `Kill Tree` excluding `vmmemWSL`). See [CHANGELOG.md](CHANGELOG.md) for the full release history.
+> **What's New in `v2.1.2` (`v2.1.x`):** Adds **non-UI MCP host plain-text degradation & safety compatibility** for **Antigravity CLI (`agy`)**, **Antigravity for VS Code**, and **Antigravity IDE** — automatically hiding/blocking all 18 `app`-only tools (including `vitals_rescue_kill_tree`) and 3 UI entrypoints on hosts without `io.modelcontextprotocol/ui`, auto-deriving each host's `<app_data_dir>/brain` from `${PLUGIN_DATA}`, and enriching redacted plain-text `vitals_get_diagnostics` output (`< 50 KB`) — building on `v2.1.1`'s forked-session orphan log filter, `90s` `ZOMBIE_STALE` busy-gate cap, and `HistoryLedger` anti-regression guard, and `v2.1.0`'s cross-boundary proxy guard & on-demand read-only WSL2 Guest `/proc` probe. See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
 ---
 
@@ -195,19 +195,22 @@ flowchart TD
 | **`["model", "app"]` (4 tools)** | `vitals_open_session`, `vitals_open_global`, `vitals_show_snapshot`, `vitals_get_diagnostics`                                                                                                                                                                                                                                                                                                                                                       | Safe read-only UI entrypoints and `< 50 KB` redacted model diagnostics                                                                                                |
 | **`["app"]` Only (18 tools)**    | `vitals_list_tasks`, `vitals_read_log_tail`, `vitals_retry_conversation`, `vitals_get_host_diagnostics`, `vitals_ping_lane`, `vitals_get_prefs`, `vitals_update_prefs`, `vitals_rescue_kill_tree`, `vitals_record_escalation`, `vitals_reset_escalation`, `vitals_get_analytics`, `vitals_clear_analytics`, `vitals_list_rules`, `vitals_save_rule_pack`, `vitals_save_local_rule`, `vitals_toggle_rule`, `vitals_delete_rule`, `vitals_test_rules` | UI-exclusive telemetry, pagination, persistence, process tree termination, escalation accounting, analytics ledger, and rule pack management — **hidden from models** |
 
+> **Non-UI Host Safety Degradation:** On MCP clients that do not advertise `io.modelcontextprotocol/ui` (or `com.google.antigravity/ui`) — such as **Antigravity CLI (`agy`)**, **Antigravity for VS Code**, and **Antigravity IDE** — AGY Vitals automatically hides and blocks all **18 `app`-only tools** (including `vitals_rescue_kill_tree`) and all **3 UI entrypoint tools** at both `tools/list` and `tools/call`. Only read-only plain-text `vitals_get_diagnostics` remains exposed, with host-specific `<app_data_dir>/brain` auto-derived from `${PLUGIN_DATA}`.
+
 ---
 
 ## Quick Start
 
 ### Requirements
 
-- **Google Antigravity 2.0**
+- **Google Antigravity App (Antigravity 2.0)** — required for the full interactive monitoring UI, safe rescue (`Kill Tree`), session wakeup, Context Pill attachment, Reliability Insights, and Hygiene Rule Packs workbench.
+- **Antigravity CLI (`agy`) / Antigravity for VS Code / Antigravity IDE (Non-UI MCP Hosts)** — supported in **automatic plain-text degradation mode**: source-level Lifecycle Hooks + `rules/AGENTS.md` + `skills/vitals-triage` + read-only plain-text `vitals_get_diagnostics` (with `<app_data_dir>/brain` auto-derived from `${PLUGIN_DATA}`). The 18 `app`-only tools (including `vitals_rescue_kill_tree`) and 3 UI entrypoint tools are automatically hidden and blocked for safety.
 - **Node.js `>= 22.22.0`** (Node 24 LTS recommended)
 - **Windows 10/11** for full OS process-tree probing and termination (Linux/macOS supported in graceful fallback mode)
 
 ### Option 1: Install from GitHub Release (Zero `node_modules`)
 
-1. Download the latest `agy-vitals-v*.zip` archive (e.g. `agy-vitals-v2.1.1.zip`) from [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases).
+1. Download the latest `agy-vitals-v*.zip` archive (e.g. `agy-vitals-v2.1.2.zip`) from [GitHub Releases](https://github.com/Kazaorus/AGY_Vitals/releases).
 2. Extract the archive directly into:
    - **Windows**: `%USERPROFILE%\.gemini\config\plugins\agy-vitals\`
    - **macOS / Linux**: `~/.gemini/config/plugins/agy-vitals/`
@@ -251,7 +254,7 @@ npm run deploy:uninstall
 ```bash
 npm run typecheck   # TypeScript 7.0 strict type checking
 npm run lint        # Biome 2 lint & formatting verification
-npm test            # Vitest 5 full suite (62 test files / 639 tests across shared, server, hooks, scripts, integration, UI)
+npm test            # Vitest 5 full suite (62 test files / 648 tests across shared, server, hooks, scripts, integration, UI)
 npm run build       # Builds server ESM, < 20 KB hook CJS, single-file UI HTML, and validates dist-plugin/ gates
 ```
 

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/client";
+import { EXTENSION_ID } from "@modelcontextprotocol/ext-apps/server";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ServerRuntimeConfig } from "../../src/server/cli";
@@ -11,6 +12,7 @@ import { registerLocalePack, resetLocaleRegistryForTests } from "../../src/share
 import {
   type AnalyticsClearResult,
   type AnalyticsQueryResult,
+  APP_RESOURCE_MIME,
   type BridgeEvent,
   DEFAULT_UI_PREFS,
   EVENTS_LOG_FILENAME,
@@ -136,7 +138,10 @@ async function createConnectedTelemetryServer(options?: {
     telemetryService,
     autoStartTelemetry: false,
   });
-  const client = new Client({ name: "telemetry-e2e-client", version: "1.0.0" });
+  const client = new Client(
+    { name: "telemetry-e2e-client", version: "1.0.0" },
+    { capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [APP_RESOURCE_MIME] } } } },
+  );
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -440,7 +445,10 @@ describe("Phase 2 Telemetry MCP tools end-to-end", () => {
       { telemetryService: service, autoStartTelemetry: true },
     );
 
-    const client = new Client({ name: "close-test-client", version: "1.0.0" });
+    const client = new Client(
+      { name: "close-test-client", version: "1.0.0" },
+      { capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [APP_RESOURCE_MIME] } } } },
+    );
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 
@@ -479,7 +487,10 @@ describe("Phase 5 UI preferences MCP tools & hasPendingApproval E2E", () => {
         telemetryService,
         autoStartTelemetry: false,
       });
-      const client = new Client({ name: "p5-prefs-client", version: "1.0.0" });
+      const client = new Client(
+        { name: "p5-prefs-client", version: "1.0.0" },
+        { capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [APP_RESOURCE_MIME] } } } },
+      );
       const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
       await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
       return {
@@ -713,7 +724,10 @@ describe("Phase 7 locale preferences & dynamic locale allowlist E2E", () => {
         telemetryService,
         autoStartTelemetry: false,
       });
-      const client = new Client({ name: "p7-prefs-client", version: "1.0.0" });
+      const client = new Client(
+        { name: "p7-prefs-client", version: "1.0.0" },
+        { capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [APP_RESOURCE_MIME] } } } },
+      );
       const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
       await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
       return {

@@ -256,7 +256,7 @@ export class TelemetryService {
     const env = options.env ?? process.env;
     this.brainRoot = options.brainRoot
       ? path.resolve(options.brainRoot)
-      : resolveDefaultBrainRoot(env);
+      : resolveDefaultBrainRoot(env, options.dataDir);
     this.explicitSilentThresholdMs = options.silentThresholdMs;
     this.idlePauseMs = options.idlePauseMs ?? TELEMETRY_IDLE_PAUSE_MS;
     this.nowFn = options.nowFn;
@@ -983,6 +983,7 @@ export class TelemetryService {
   async getModelDiagnostics(
     request?: ModelDiagnosticsRequest,
     metaConversationId?: string,
+    options?: { hostUiSupported?: boolean },
   ): Promise<ModelDiagnosticsEnvelope> {
     this.touchActivityIfActive();
     const targetConversationId = request?.conversationId?.trim() || metaConversationId?.trim();
@@ -995,6 +996,7 @@ export class TelemetryService {
       request,
       metaConversationId,
       brainRoot: this.brainRoot,
+      hostUiSupported: options?.hostUiSupported,
     });
   }
 

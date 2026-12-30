@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { EXTENSION_ID } from "@modelcontextprotocol/ext-apps/server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   buildAllArtifacts,
@@ -256,7 +257,10 @@ describe("AGY Vitals end-to-end build, hook, stdio MCP server, and deploy pipeli
       },
     });
 
-    const client = new Client({ name: "agy-vitals-e2e-client", version: "1.0.0" });
+    const client = new Client(
+      { name: "agy-vitals-e2e-client", version: "1.0.0" },
+      { capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [APP_RESOURCE_MIME] } } } },
+    );
     await client.connect(transport);
 
     try {
@@ -600,7 +604,10 @@ describe("AGY Vitals end-to-end build, hook, stdio MCP server, and deploy pipeli
       },
     });
 
-    const client = new Client({ name: "agy-vitals-p10-e2e-client", version: "1.0.0" });
+    const client = new Client(
+      { name: "agy-vitals-p10-e2e-client", version: "1.0.0" },
+      { capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [APP_RESOURCE_MIME] } } } },
+    );
     await client.connect(transport);
 
     try {

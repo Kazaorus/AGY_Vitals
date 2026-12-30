@@ -402,6 +402,8 @@ const WORKSPACE_ROOT_MARKERS = new Set([".planning", ".agents", "src", "tests", 
 const IGNORED_DIR_NAMES = new Set([
   ".gemini",
   "antigravity",
+  "antigravity-cli",
+  "antigravity-ide",
   "brain",
   "scratch",
   ".system_generated",

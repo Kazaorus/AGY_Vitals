@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/client";
+import { EXTENSION_ID } from "@modelcontextprotocol/ext-apps/server";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ServerRuntimeConfig } from "../../src/server/cli";
@@ -15,6 +16,7 @@ import {
 } from "../../src/server/probe";
 import { TelemetryService } from "../../src/server/telemetry/telemetry-service";
 import {
+  APP_RESOURCE_MIME,
   DEFAULT_UI_PREFS,
   EVENTS_LOG_FILENAME,
   HEALTH_SNAP_FILENAME,
@@ -157,7 +159,10 @@ async function createConnectedPhase3Server(options: {
     telemetryService,
     autoStartTelemetry: false,
   });
-  const client = new Client({ name: "phase3-integration-client", version: "1.0.0" });
+  const client = new Client(
+    { name: "phase3-integration-client", version: "1.0.0" },
+    { capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [APP_RESOURCE_MIME] } } } },
+  );
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);

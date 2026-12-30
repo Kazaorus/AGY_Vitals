@@ -44,13 +44,21 @@ export interface ScanSessionCatalogOptions {
 }
 
 /**
- * Resolves the local Antigravity brain root directory, honoring `AGY_VITALS_BRAIN_ROOT` override.
+ * Resolves the local Antigravity brain root directory, honoring `AGY_VITALS_BRAIN_ROOT` override
+ * and deriving `<app_data_dir>/brain` when `dataDir` resides under a host `plugin_data/` directory.
  */
-export function resolveDefaultBrainRoot(env?: NodeJS.ProcessEnv): string {
+export function resolveDefaultBrainRoot(env?: NodeJS.ProcessEnv, dataDir?: string): string {
   const source = env ?? process.env;
   const override = source.AGY_VITALS_BRAIN_ROOT?.trim();
   if (override) {
     return path.resolve(override);
+  }
+  const trimmedDataDir = dataDir?.trim();
+  if (trimmedDataDir) {
+    const resolvedDataDir = path.resolve(trimmedDataDir);
+    if (path.basename(path.dirname(resolvedDataDir)).toLowerCase() === "plugin_data") {
+      return path.resolve(resolvedDataDir, "..", "..", "brain");
+    }
   }
   const homeDir = source.USERPROFILE?.trim() || source.HOME?.trim() || os.homedir();
   return path.join(homeDir, ".gemini", "antigravity", "brain");

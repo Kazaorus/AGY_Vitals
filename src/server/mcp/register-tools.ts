@@ -1,4 +1,4 @@
-import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
+import { getUiCapability, registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
@@ -42,6 +42,7 @@ import { UiPrefsValidationFailure } from "../bridge/state-bridge";
 import type { ServerRuntimeConfig } from "../cli";
 import { buildHostDiagnosticsReport } from "../diagnostics/host-diagnostics";
 import { MAX_RULE_PACK_JSON_BYTES } from "../rules/index";
+import { safeLogStderr } from "../safe-stderr";
 import { TelemetryService } from "../telemetry/telemetry-service";
 import { fitTelemetrySnapshotUnderBudget } from "./telemetry-budget";
 
@@ -674,6 +675,30 @@ function formatRescueKillText(result: RescueKillTreeResult): string {
   return `${parts.join(" | ")} — ${result.summary}`;
 }
 
+const ANTIGRAVITY_UI_EXTENSION_ID = "com.google.antigravity/ui";
+
+/**
+ * Returns true when the connected MCP client advertises UI support via
+ * `io.modelcontextprotocol/ui` or `com.google.antigravity/ui`.
+ */
+export function isUiCapableClient(server: McpServer): boolean {
+  const capabilities = server.server.getClientCapabilities();
+  if (!capabilities) {
+    return false;
+  }
+  if (getUiCapability(capabilities)) {
+    return true;
+  }
+  const extensions = capabilities.extensions;
+  return (
+    extensions !== undefined &&
+    extensions !== null &&
+    typeof extensions === "object" &&
+    ANTIGRAVITY_UI_EXTENSION_ID in extensions &&
+    extensions[ANTIGRAVITY_UI_EXTENSION_ID] !== undefined
+  );
+}
+
 /**
  * Registers all 4 model-visible tools (`aux_pane`, `global`, `inline`, and read-only `vitals_get_diagnostics`)
  * and 18 app-only diagnostics, scheduling, telemetry, log tail, retry, preferences, rescue, escalation,
@@ -691,6 +716,28 @@ export function registerVitalsTools(
       dataDir: config.dataDir,
       env: config.env,
     });
+  const uiDependentTools: Array<ReturnType<typeof registerAppTool>> = [];
+  const registerUiOnlyTool = ((...args: Parameters<typeof registerAppTool>) => {
+    const [targetServer, toolName, toolConfig, cb] = args;
+    const guardedCb = (async (...cbArgs: Parameters<typeof cb>) => {
+      if (!isUiCapableClient(server)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text" as const,
+              text: `Tool ${toolName} requires an MCP Apps UI-capable host (io.modelcontextprotocol/ui). Use vitals_get_diagnostics for read-only plain-text diagnostics on non-UI hosts.`,
+            },
+          ],
+        };
+      }
+      return await (cb as (...inner: unknown[]) => unknown)(...cbArgs);
+    }) as typeof cb;
+    const registered = registerAppTool(targetServer, toolName, toolConfig, guardedCb);
+    uiDependentTools.push(registered);
+    return registered;
+  }) as typeof registerAppTool;
+
   let latestHostContextProbe: HostContextProbeKeys | undefined;
   const setLatestHostContextProbe = (probe: HostContextProbeKeys): void => {
     latestHostContextProbe = probe;
@@ -702,7 +749,7 @@ export function registerVitalsTools(
   ): void => {
     latestHostContextProbe = captureHostContextProbeKeys(extra, toolName, resolvedConversationId);
   };
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.OPEN_SESSION,
     {
@@ -735,7 +782,7 @@ export function registerVitalsTools(
       ),
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.OPEN_GLOBAL,
     {
@@ -767,7 +814,7 @@ export function registerVitalsTools(
       ),
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.SHOW_SNAPSHOT,
     {
@@ -792,7 +839,7 @@ export function registerVitalsTools(
       ),
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.GET_HOST_DIAGNOSTICS,
     {
@@ -824,7 +871,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.PING_LANE,
     {
@@ -863,7 +910,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.LIST_TASKS,
     {
@@ -916,7 +963,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.READ_LOG_TAIL,
     {
@@ -949,7 +996,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.RETRY_CONVERSATION,
     {
@@ -980,7 +1027,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.GET_PREFS,
     {
@@ -1005,7 +1052,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.UPDATE_PREFS,
     {
@@ -1072,7 +1119,13 @@ export function registerVitalsTools(
     async (args, extra) => {
       const metaConversationId = extractMetaConversationId(extra);
       recordHostContextProbe(extra, MCP_TOOL_NAMES.GET_DIAGNOSTICS, metaConversationId);
-      const envelope = await resolvedTelemetryService.getModelDiagnostics(args, metaConversationId);
+      const envelope = await resolvedTelemetryService.getModelDiagnostics(
+        args,
+        metaConversationId,
+        {
+          hostUiSupported: isUiCapableClient(server),
+        },
+      );
       const response = {
         content: envelope.content,
         structuredContent: toStructuredRecord(envelope.structuredContent),
@@ -1086,7 +1139,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.RESCUE_KILL_TREE,
     {
@@ -1115,7 +1168,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.RECORD_ESCALATION,
     {
@@ -1152,7 +1205,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.RESET_ESCALATION,
     {
@@ -1182,7 +1235,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.GET_ANALYTICS,
     {
@@ -1222,7 +1275,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.CLEAR_ANALYTICS,
     {
@@ -1256,7 +1309,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.LIST_RULES,
     {
@@ -1286,7 +1339,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.SAVE_RULE_PACK,
     {
@@ -1320,7 +1373,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.SAVE_LOCAL_RULE,
     {
@@ -1351,7 +1404,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.TOGGLE_RULE,
     {
@@ -1383,7 +1436,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.DELETE_RULE,
     {
@@ -1414,7 +1467,7 @@ export function registerVitalsTools(
     },
   );
 
-  registerAppTool(
+  registerUiOnlyTool(
     server,
     MCP_TOOL_NAMES.TEST_RULES,
     {
@@ -1445,4 +1498,27 @@ export function registerVitalsTools(
       return response;
     },
   );
+
+  const previousOnInitialized = server.server.oninitialized;
+  server.server.oninitialized = () => {
+    previousOnInitialized?.();
+    if (!isUiCapableClient(server)) {
+      let changed = false;
+      for (const tool of uiDependentTools) {
+        if (tool.enabled) {
+          tool.enabled = false;
+          changed = true;
+        }
+      }
+      if (changed && server.isConnected()) {
+        try {
+          void Promise.resolve(server.server.sendToolListChanged()).catch((error: unknown) => {
+            safeLogStderr("Failed to send tools/list_changed notification", String(error));
+          });
+        } catch (error: unknown) {
+          safeLogStderr("Failed to send tools/list_changed notification", String(error));
+        }
+      }
+    }
+  };
 }

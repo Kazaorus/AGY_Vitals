@@ -466,4 +466,91 @@ describe("buildModelDiagnosticsEnvelope (RESC-05)", () => {
     (invalid.tasks[0] as unknown as Record<string, unknown>).exitDeliveryPending = "yes";
     expect(isModelDiagnosticsResult(invalid)).toBe(false);
   });
+
+  it("renders rich redacted plain-text summary preserving line 1 compatibility and adapts actions for non-UI hosts", async () => {
+    const deadlockTask = makeTask({
+      taskKey: "conv-a/task-dl",
+      conversationId: "conv-a",
+      title: "Run C:\\Users\\Alice Doe\\job.py",
+      healthState: "SUSPECTED_DEADLOCK",
+      quietDurationMs: 125_000,
+    });
+    const wslTask = makeTask({
+      taskKey: "conv-a/task-wsl",
+      conversationId: "conv-a",
+      title: "WSL2 stdin wait",
+      health: {
+        healthState: "SUSPECTED_DEADLOCK",
+        rootCause: "STDIN_BLOCKED",
+        boundaryKind: "wsl_vm",
+        wakeupNeeded: true,
+        wakeupReason: "deadlock_detected",
+        probeMode: "win32_cim",
+        probeConfidence: "high",
+        listeningPorts: [],
+        consecutiveZeroGrowth: 2,
+        evaluatedAt: "2026-12-30T10:00:00Z",
+        wslGuest: {
+          probeStatus: "ok",
+          verdict: "stdin_blocked",
+          distro: "Ubuntu",
+          leafPid: 5510,
+          leafComm: "cat",
+          wchan: "pipe_read",
+          stdinKind: "pipe",
+          establishedTcpCount: 0,
+          sampledAt: "2026-12-30T10:00:00Z",
+          consecutiveZeroGrowth: 2,
+        },
+      },
+    });
+
+    const snapshot = makeSnapshot([
+      {
+        conversationId: "conv-a",
+        title: "Session A",
+        lastActivityAt: "2026-12-30T10:00:00Z",
+        undeliveredCount: 0,
+        subagents: [],
+        tasks: [deadlockTask, wslTask],
+      },
+    ]);
+
+    const env = await buildModelDiagnosticsEnvelope({
+      snapshot,
+      metaConversationId: "conv-a",
+      brainRoot: os.tmpdir(),
+      hostUiSupported: false,
+      readLogTailFn: async () =>
+        "line1 Bearer supersecret123\nline2 C:\\Users\\Alice Doe\\file.log",
+    });
+
+    const text = env.content[0].text;
+    const lines = text.split("\n");
+    expect(lines[0]).toBe(
+      "AGY Vitals Diagnostics (session) | tasks=2 | alerts=2 | deadlock=2 | zombie=0 | approval=0 | wakeup=2",
+    );
+    expect(text).toContain("[SUSPECTED_DEADLOCK] conv-a/task-dl");
+    expect(text).toContain("cause=STDIN_BLOCKED");
+    expect(text).toContain("quiet=2m5s");
+    expect(text).toContain("pid=1234");
+    expect(text).toContain("ports=8080");
+    expect(text).toContain("wsl=stdin_blocked");
+    expect(text).toContain("tail:");
+    expect(text).toContain("Next:");
+
+    // Redaction check on plain-text output
+    expect(text).not.toContain("Alice Doe");
+    expect(text).not.toContain("supersecret123");
+
+    // Non-UI guidance must not tell the user to click AGY Vitals panel or Kill Tree button
+    expect(text).not.toContain("AGY Vitals panel");
+    expect(text).not.toContain("in AGY Vitals");
+    expect(text).not.toContain("Kill Tree");
+    expect(env.structuredContent.suggestedNextActions.join(" ")).not.toContain("AGY Vitals");
+    expect(env.structuredContent.suggestedNextActions.join(" ")).toContain("manually");
+    expect(Buffer.byteLength(JSON.stringify(env), "utf8")).toBeLessThan(
+      MAX_MODEL_DIAGNOSTICS_BYTES,
+    );
+  });
 });

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/client";
+import { EXTENSION_ID } from "@modelcontextprotocol/ext-apps/server";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ServerRuntimeConfig } from "../../src/server/cli";
@@ -9,7 +10,7 @@ import { createVitalsServer } from "../../src/server/mcp/create-server";
 import { FallbackNoopProbe } from "../../src/server/probe";
 import { TelemetryService } from "../../src/server/telemetry/telemetry-service";
 import { TelemetryWatcher } from "../../src/server/telemetry/telemetry-watcher";
-import { isTelemetrySnapshot, MCP_TOOL_NAMES } from "../../src/shared/index";
+import { APP_RESOURCE_MIME, isTelemetrySnapshot, MCP_TOOL_NAMES } from "../../src/shared/index";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
@@ -124,7 +125,10 @@ async function createServerFixture(options?: {
       ? { autoStartTelemetry: options.autoStartTelemetry }
       : {}),
   });
-  const client = new Client({ name: "idle-lifecycle-test-client", version: "1.0.0" });
+  const client = new Client(
+    { name: "idle-lifecycle-test-client", version: "1.0.0" },
+    { capabilities: { extensions: { [EXTENSION_ID]: { mimeTypes: [APP_RESOURCE_MIME] } } } },
+  );
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
 

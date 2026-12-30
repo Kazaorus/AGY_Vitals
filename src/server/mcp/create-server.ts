@@ -32,7 +32,9 @@ export function createVitalsServer(
     {
       capabilities: {
         resources: {},
-        tools: {},
+        tools: {
+          listChanged: true,
+        },
       },
     },
   );
